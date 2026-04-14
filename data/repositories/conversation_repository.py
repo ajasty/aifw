@@ -25,7 +25,7 @@ class ConversationRepository:
         inherits_project_defaults: bool,
         allow_remote_file_tools: bool = False,
         apply_global_agent_instructions: bool = False,
-        disabled_global_executor_keys: list[str] | None = None,
+        disabled_executor_keys: list[str] | None = None,
         remote_conversation_id: str | None = None,
         archived: bool = False,
         model_cache: str | None = None,
@@ -59,7 +59,7 @@ class ConversationRepository:
                     1 if inherits_project_defaults else 0,
                     1 if allow_remote_file_tools else 0,
                     1 if apply_global_agent_instructions else 0,
-                    json.dumps(_normalize_string_list(disabled_global_executor_keys), sort_keys=True),
+                    json.dumps(_normalize_string_list(disabled_executor_keys), sort_keys=True),
                     _clean_optional_text(remote_conversation_id),
                     timestamp,
                     timestamp,
@@ -108,7 +108,7 @@ class ConversationRepository:
         inherits_project_defaults: bool,
         allow_remote_file_tools: bool,
         apply_global_agent_instructions: bool,
-        disabled_global_executor_keys: list[str] | None = None,
+        disabled_executor_keys: list[str] | None = None,
     ) -> Conversation:
         return self._update_fields(
             conversation_id,
@@ -123,22 +123,22 @@ class ConversationRepository:
                 "allow_remote_file_tools": 1 if allow_remote_file_tools else 0,
                 "apply_global_agent_instructions": 1 if apply_global_agent_instructions else 0,
                 "disabled_global_executor_keys_json": json.dumps(
-                    _normalize_string_list(disabled_global_executor_keys),
+                    _normalize_string_list(disabled_executor_keys),
                     sort_keys=True,
                 ),
             },
         )
 
-    def update_disabled_global_executor_keys(
+    def update_disabled_executor_keys(
         self,
         conversation_id: int,
-        disabled_global_executor_keys: list[str],
+        disabled_executor_keys: list[str],
     ) -> Conversation:
         return self._update_fields(
             conversation_id,
             {
                 "disabled_global_executor_keys_json": json.dumps(
-                    _normalize_string_list(disabled_global_executor_keys),
+                    _normalize_string_list(disabled_executor_keys),
                     sort_keys=True,
                 ),
             },
@@ -215,7 +215,7 @@ class ConversationRepository:
             inherits_project_defaults=bool(row["inherits_project_defaults"]),
             allow_remote_file_tools=bool(row["allow_remote_file_tools"]),
             apply_global_agent_instructions=bool(row["apply_global_agent_instructions"]),
-            disabled_global_executor_keys=_load_string_list(row["disabled_global_executor_keys_json"]),
+            disabled_executor_keys=_load_string_list(row["disabled_global_executor_keys_json"]),
             remote_conversation_id=str(row["remote_conversation_id"]) if row["remote_conversation_id"] else None,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),

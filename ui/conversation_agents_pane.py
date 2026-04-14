@@ -25,6 +25,7 @@ class ConversationAgentsPane(QWidget):
     add_agent_requested = pyqtSignal(int)
     remove_agent_requested = pyqtSignal(int)
     activate_agent_requested = pyqtSignal(int)
+    respond_as_agent_requested = pyqtSignal(int)
     disable_executor_requested = pyqtSignal(str)
     enable_executor_requested = pyqtSignal(str)
 
@@ -50,8 +51,18 @@ class ConversationAgentsPane(QWidget):
         self._agent_list.currentItemChanged.connect(self._on_selection_changed)
         self._agent_list.itemDoubleClicked.connect(self._activate_selected_agent)
 
+        self._respond_button = QPushButton("Reply as Selected")
+        self._respond_button.setToolTip("Trigger a manual reply from the selected agent using the current conversation state.")
+        self._respond_button.clicked.connect(self._emit_respond_selected)
+
         self._remove_button = QPushButton("Remove Selected")
         self._remove_button.clicked.connect(self._emit_remove_selected)
+
+        actions_row = QHBoxLayout()
+        actions_row.setContentsMargins(0, 0, 0, 0)
+        actions_row.setSpacing(8)
+        actions_row.addWidget(self._respond_button)
+        actions_row.addWidget(self._remove_button)
 
         self._add_combo = QComboBox()
         self._add_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -71,7 +82,7 @@ class ConversationAgentsPane(QWidget):
         layout.addWidget(self._title_label)
         layout.addWidget(self._subtitle_label)
         layout.addWidget(self._agent_list, 1)
-        layout.addWidget(self._remove_button)
+        layout.addLayout(actions_row)
         layout.addLayout(add_row)
 
         self._sync_controls()
@@ -133,9 +144,14 @@ class ConversationAgentsPane(QWidget):
             self._add_combo.addItem("No more agents available", None)
 
         self._subtitle_label.setText(
-            "Agent changes are disabled while a response is in progress."
+            "Agent changes and manual replies are disabled while a response is in progress."
             if busy
-            else "Double-click an agent participant to make it active."
+            else (
+                "Double-click an agent participant to make it active. "
+                "When multiple agents are present, Reply as Selected triggers a manual turn."
+                if len(agent_instances) > 1
+                else "Double-click an agent participant to make it active."
+            )
         )
         self._capture_selection_state()
         self._sync_controls()
@@ -167,8 +183,6 @@ class ConversationAgentsPane(QWidget):
         value = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(value, dict) or value.get("kind") != "executor":
             return
-        if str(value.get("scope") or "") != "global":
-            return
         executor_key = str(value.get("executor_key") or "").strip()
         if not executor_key:
             return
@@ -176,6 +190,12 @@ class ConversationAgentsPane(QWidget):
             self.disable_executor_requested.emit(executor_key)
             return
         self.enable_executor_requested.emit(executor_key)
+
+    def _emit_respond_selected(self) -> None:
+        agent_id = self.selected_agent_id()
+        if agent_id is None:
+            return
+        self.respond_as_agent_requested.emit(agent_id)
 
     def _activate_selected_agent(self, item: QListWidgetItem) -> None:
         value = item.data(Qt.ItemDataRole.UserRole)
@@ -260,18 +280,19 @@ class ConversationAgentsPane(QWidget):
 
     def _sync_controls(self) -> None:
         selected_agent_id = self.selected_agent_id()
+        can_respond = self._agent_count() > 1 and selected_agent_id is not None and not self._busy
         removable = self._agent_count() > 1 and selected_agent_id is not None and not self._busy
         button_text = "Remove Selected"
         item = self._agent_list.currentItem()
         if item is not None:
             value = item.data(Qt.ItemDataRole.UserRole)
             if isinstance(value, dict) and value.get("kind") == "executor":
-                if str(value.get("scope") or "") == "global":
-                    removable = not self._busy and bool(str(value.get("executor_key") or "").strip())
-                    button_text = "Disable Selected" if bool(value.get("enabled", True)) else "Enable Selected"
-                else:
-                    removable = False
+                removable = not self._busy and bool(str(value.get("executor_key") or "").strip())
+                button_text = "Disable Selected" if bool(value.get("enabled", True)) else "Enable Selected"
+                can_respond = False
         addable = self._add_combo.currentData() is not None and not self._busy
+        self._respond_button.setVisible(self._agent_count() > 1)
+        self._respond_button.setEnabled(can_respond)
         self._remove_button.setText(button_text)
         self._remove_button.setEnabled(removable)
         self._add_combo.setEnabled(addable)
@@ -298,7 +319,7 @@ class ConversationAgentsPane(QWidget):
         label = executor.name.strip() or executor.client_id
         suffix = " [unsafe]" if executor.unsafe_full_access else ""
         status_suffix = ""
-        if executor.scope == "global" and not executor.enabled_for_conversation:
+        if not executor.enabled_for_conversation:
             status_suffix = " [disabled]"
         item = QListWidgetItem(f"Executor ({label}){suffix}{status_suffix}")
         item.setData(
@@ -320,8 +341,9 @@ class ConversationAgentsPane(QWidget):
             else "none declared"
         )
         description_text = executor.description.strip() or "Connected executor"
+        attached_text = executor.target_path_label.strip() or executor.scope
         item.setToolTip(
-            f"{description_text}\n\nTools: {tool_text}\nRoots: {roots_text}\nScope: {executor.scope}"
+            f"{description_text}\n\nTools: {tool_text}\nRoots: {roots_text}\nScope: {executor.scope}\nAttached at: {attached_text}"
         )
         return item
 

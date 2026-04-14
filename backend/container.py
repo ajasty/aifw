@@ -14,6 +14,7 @@ from data.repositories.message_repository import MessageRepository
 from data.repositories.project_repository import ProjectRepository
 from data.repositories.tool_request_repository import ToolRequestRepository
 from data.repositories.tree_repository import TreeRepository
+from services.agent_address_service import AgentAddressService
 from services.agent_consult_service import AgentConsultService
 from services.agent_service import AgentService
 from services.chat_session_service import ChatSessionService
@@ -36,6 +37,7 @@ class BackendServices:
     agent_repository: AgentRepository
     agent_instance_repository: AgentInstanceRepository
     agent_service: AgentService
+    agent_address_service: AgentAddressService
     agent_consult_service: AgentConsultService
     project_repository: ProjectRepository
     tree_repository: TreeRepository
@@ -92,6 +94,14 @@ def build_backend_services(
         settings_service,
         llm_provider=llm_provider,
     )
+    agent_address_service = AgentAddressService(
+        agent_service,
+        conversation_service,
+        workspace_service,
+        settings_service,
+        message_repository,
+        conversation_repository,
+    )
     agent_consult_service = AgentConsultService(
         agent_service,
         conversation_service,
@@ -108,6 +118,7 @@ def build_backend_services(
     tool_request_service = ToolRequestService(
         tool_request_repository,
         conversation_repository,
+        tree_repository,
     )
 
     return BackendServices(
@@ -119,6 +130,7 @@ def build_backend_services(
         agent_repository=agent_repository,
         agent_instance_repository=agent_instance_repository,
         agent_service=agent_service,
+        agent_address_service=agent_address_service,
         agent_consult_service=agent_consult_service,
         project_repository=project_repository,
         tree_repository=tree_repository,

@@ -265,7 +265,8 @@
   function applyMessage(message) {
     const stickToBottom = nearBottom();
     const article = ensureMessageElement(message);
-    article.className = `message ${message.role || ""} ${message.status || ""}`.trim();
+    const visualRole = message.visual_role || message.role || "";
+    article.className = `message ${visualRole} ${message.status || ""}`.trim();
     if ((message.role || "") === "tool") {
       article.classList.add("tool-message");
       article.classList.toggle("tool-hidden", !state.showToolMessages);
@@ -276,7 +277,7 @@
     const timestamp = article.querySelector(".message-timestamp");
     const body = article.querySelector(".message-body");
 
-    role.textContent = formatRole(message.role);
+    role.textContent = (message.display_role || "").trim() || formatRole(message.role);
     status.textContent = message.status || "complete";
     timestamp.textContent = formatMetaLine(message);
     body.innerHTML = message.html || "";

@@ -7,9 +7,11 @@ from typing import Any
 
 from data.db import utc_now
 from data.repositories.conversation_repository import ConversationRepository
+from data.repositories.tree_repository import TreeRepository
 from data.repositories.tool_request_repository import ToolRequestRepository
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_NAMES
+from models.conversation import Conversation
 from models.tool_request import ExecutorRegistration, ToolRequest
 from patch_tools import extract_patch_paths
 
@@ -95,9 +97,11 @@ class ToolRequestService:
         self,
         tool_request_repository: ToolRequestRepository,
         conversation_repository: ConversationRepository,
+        tree_repository: TreeRepository,
     ) -> None:
         self._tool_request_repository = tool_request_repository
         self._conversation_repository = conversation_repository
+        self._tree_repository = tree_repository
 
     def create_request(
         self,
@@ -253,11 +257,33 @@ class ToolRequestService:
         )
 
     def executor_matches_conversation(self, registration: ExecutorRegistration, conversation_id: int) -> bool:
+        return (
+            self.executor_targets_conversation(registration, conversation_id)
+            and self.executor_is_enabled_for_conversation(registration, conversation_id)
+        )
+
+    def executor_targets_conversation(self, registration: ExecutorRegistration, conversation_id: int) -> bool:
+        conversation = self._conversation_repository.get(conversation_id)
+        if conversation is None:
+            return False
         if registration.scope == "global":
-            return self._conversation_allows_global_executor(conversation_id, registration)
-        if not registration.conversation_ids:
             return True
-        return conversation_id in registration.conversation_ids
+        target_node_id = registration.target_node_id
+        if target_node_id is None:
+            return False
+        if registration.scope == "conversation":
+            return target_node_id == conversation.tree_node_id
+        if registration.scope not in {"project", "category"}:
+            return False
+        return target_node_id in self._conversation_path_node_ids(conversation)
+
+    def executor_is_enabled_for_conversation(self, registration: ExecutorRegistration, conversation_id: int) -> bool:
+        conversation = self._conversation_repository.get(conversation_id)
+        if conversation is None:
+            return False
+        disabled = {str(item or "").strip() for item in conversation.disabled_executor_keys}
+        identity = _registration_identity_key(registration)
+        return identity not in disabled
 
     def sanitize_registration(
         self,
@@ -265,6 +291,7 @@ class ToolRequestService:
         client_id: str,
         name: str,
         conversation_ids: list[int],
+        target_node_id: int | None,
         allowed_roots: list[str],
         unsafe_full_access: bool,
         supported_tools: list[str],
@@ -274,13 +301,16 @@ class ToolRequestService:
     ) -> ExecutorRegistration:
         resolved_name = str(name or "").strip() or f"executor-{client_id[:8]}"
         resolved_scope = _normalize_executor_scope(scope)
-        deduped_conversations = sorted({int(value) for value in conversation_ids})
-        if resolved_scope == "global":
-            deduped_conversations = []
-        else:
-            for conversation_id in deduped_conversations:
-                if self._conversation_repository.get(conversation_id) is None:
-                    raise LookupError(f"Conversation {conversation_id} was not found")
+        resolved_target_node_id = self._resolve_target_node_id(
+            scope=resolved_scope,
+            target_node_id=target_node_id,
+            conversation_ids=conversation_ids,
+        )
+        if resolved_target_node_id is not None:
+            target_node = self._tree_repository.get(resolved_target_node_id)
+            if target_node is None:
+                raise LookupError(f"Workspace target node {resolved_target_node_id} was not found")
+            resolved_scope = str(target_node.node_type)
         normalized_roots = self._normalize_roots(allowed_roots)
         deduped_tools = sorted({str(value).strip() for value in supported_tools if str(value).strip()})
         if not deduped_tools:
@@ -300,9 +330,13 @@ class ToolRequestService:
         return ExecutorRegistration(
             client_id=client_id,
             name=resolved_name,
-            conversation_ids=deduped_conversations,
             allowed_roots=normalized_roots,
             scope=resolved_scope,
+            target_node_id=resolved_target_node_id,
+            target_path_label=self._registration_target_path_label(
+                scope=resolved_scope,
+                target_node_id=resolved_target_node_id,
+            ),
             executor_key=_clean_optional_text(executor_key),
             description=str(description or "").strip(),
             unsafe_full_access=bool(unsafe_full_access),
@@ -326,18 +360,6 @@ class ToolRequestService:
         if registration.unsafe_full_access:
             fallback_tools.add("shell.exec")
         return normalized in fallback_tools
-
-    def _conversation_allows_global_executor(
-        self,
-        conversation_id: int,
-        registration: ExecutorRegistration,
-    ) -> bool:
-        conversation = self._conversation_repository.get(conversation_id)
-        if conversation is None:
-            return False
-        disabled = {str(item or "").strip() for item in conversation.disabled_global_executor_keys}
-        identity = _registration_identity_key(registration)
-        return identity not in disabled
 
     def executor_request_mismatch_reason(
         self,
@@ -453,6 +475,75 @@ class ToolRequestService:
         deadline = datetime.now(tz=UTC) + timedelta(seconds=bounded)
         return deadline.isoformat(timespec="milliseconds")
 
+    def _resolve_target_node_id(
+        self,
+        *,
+        scope: str,
+        target_node_id: int | None,
+        conversation_ids: list[int],
+    ) -> int | None:
+        if scope == "global":
+            if target_node_id is not None:
+                raise ValueError("Global executor registrations cannot also specify a target node.")
+            if conversation_ids:
+                raise ValueError("Global executor registrations cannot also specify conversation IDs.")
+            return None
+
+        if target_node_id is not None and conversation_ids:
+            raise ValueError("Provide either target_node_id or conversation_ids, not both.")
+
+        if target_node_id is not None:
+            node = self._tree_repository.get(int(target_node_id))
+            if node is None:
+                raise LookupError(f"Workspace target node {target_node_id} was not found")
+            if node.node_type not in {"project", "category", "conversation"}:
+                raise ValueError(f"Executors cannot attach to node type '{node.node_type}'.")
+            if node.node_type == "conversation":
+                conversation = self._conversation_repository.get_by_tree_node_id(node.id)
+                if conversation is None:
+                    raise LookupError(f"Conversation target node {node.id} was not found")
+            return node.id
+
+        deduped_conversations = sorted({int(value) for value in conversation_ids})
+        if not deduped_conversations:
+            raise ValueError("Executor registration requires a target node, --conversation-id, or --global.")
+        if len(deduped_conversations) > 1:
+            raise ValueError("Executor registration currently supports a single attached target.")
+        conversation = self._conversation_repository.get(deduped_conversations[0])
+        if conversation is None:
+            raise LookupError(f"Conversation {deduped_conversations[0]} was not found")
+        return conversation.tree_node_id
+
+    def _registration_target_path_label(
+        self,
+        *,
+        scope: str,
+        target_node_id: int | None,
+    ) -> str:
+        if scope == "global":
+            return "Global"
+        if target_node_id is None:
+            return ""
+        parts: list[str] = []
+        current = self._tree_repository.get(target_node_id)
+        while current is not None:
+            title = str(current.title or "").strip()
+            if title:
+                parts.append(title)
+            if current.parent_id is None:
+                break
+            current = self._tree_repository.get(current.parent_id)
+        parts.reverse()
+        return " / ".join(parts)
+
+    def _conversation_path_node_ids(self, conversation: Conversation) -> set[int]:
+        path_ids: set[int] = {conversation.tree_node_id}
+        current = self._tree_repository.get(conversation.tree_node_id)
+        while current is not None and current.parent_id is not None:
+            path_ids.add(current.parent_id)
+            current = self._tree_repository.get(current.parent_id)
+        return path_ids
+
 
 def _extract_candidate_paths(arguments_json: dict[str, Any]) -> list[str]:
     results: list[str] = []
@@ -523,7 +614,9 @@ def _path_is_within_roots(raw_path: str, roots: list[str]) -> bool:
 
 def _normalize_executor_scope(value: object) -> str:
     normalized = str(value or "").strip().lower()
-    return "global" if normalized == "global" else "conversation"
+    if normalized in {"global", "project", "category", "conversation"}:
+        return normalized
+    return "conversation"
 
 
 def _clean_optional_text(value: object) -> str | None:

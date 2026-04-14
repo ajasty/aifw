@@ -1099,7 +1099,7 @@ def _http_error_message(exc: urllib.error.HTTPError, *, default_prefix: str) -> 
 
 
 def _classify_tool_phase(tool_calls: list[_ExternalToolCall]) -> str:
-    if any(call.name == "agent.consult" for call in tool_calls):
+    if any(call.name in {"agent.consult", "agent.address"} for call in tool_calls):
         return "consulting_agent"
     return "running_tools"
 

@@ -22,6 +22,7 @@ The backend is the shared source of truth for:
 - remote tool requests for executor clients
 - shared backend settings
 - backend-managed agent consultation
+- backend-managed cross-conversation agent handoff
 - LLM request execution through OpenAI, Ollama, or an external provider
 
 The intended deployment model is:
@@ -57,6 +58,9 @@ Currently auto-exposed executor tools are:
 - `email.list_messages`
 - `email.read_message`
 - `email.read_attachment`
+- `email.delete_messages`
+- `email.copy_messages`
+- `email.move_messages`
 - `email.write_message`
 - `email.create_mailbox`
 - `email.rename_mailbox`
@@ -584,7 +588,9 @@ Returned by `executor.register` and `executor.heartbeat`:
 {
   "client_id": "executor-client-id",
   "name": "builder-host",
-  "conversation_ids": [100, 101],
+  "scope": "category",
+  "target_node_id": 45,
+  "target_path_label": "Project A / Backend",
   "allowed_roots": ["/workspace/project-a"],
   "unsafe_full_access": false,
   "supported_tools": ["file.read", "file.patch"],
@@ -672,7 +678,8 @@ Params:
 ```json
 {
   "name": "builder-host",
-  "conversation_ids": [100],
+  "scope": "conversation",
+  "target_node_id": 25,
   "allowed_roots": ["/workspace/project-a"],
   "unsafe_full_access": false,
   "supported_tools": ["file.read", "symbol_lookup", "search_code_lexical", "browser.get_url"]
@@ -685,7 +692,12 @@ Rules:
   only advertise rootless browser tools
 - in safe mode, `"/"` is interpreted as the executor's first allowed root when
   validating request paths
-- an empty `conversation_ids` list means “all conversations”
+- `scope` can be `conversation`, `category`, `project`, or `global`
+- `target_node_id` is required for `conversation`, `category`, and `project`
+  scope and omitted for `global`
+- `global` acts as the parent of all projects, so a global executor is
+  available in every conversation unless that conversation disables it
+- category and project executors are available in all descendant conversations
 - `supported_tools` now controls which tool requests are routed to the executor
   and which known executor tools are exposed to models for that conversation
 - routing is argument-aware: a safe executor may advertise `file.read`, but a
@@ -1487,6 +1499,51 @@ Result:
 }
 ```
 
+### `agents.address`
+
+Deliver an agent-authored task message into another conversation for a specific
+agent participant there. This persists a visible message in the destination
+conversation and returns structured delivery metadata.
+
+Params:
+
+```json
+{
+  "source_conversation_id": 100,
+  "target_conversation_ref": "Linux / net / firewall",
+  "target_agent_ref": "qwen-agent",
+  "task_text": "Write a script to list current TCP outgoing connections with destination country notes.",
+  "caller_agent_instance_id": 6
+}
+```
+
+`caller_agent_instance_id` is optional. `target_conversation_ref` may be
+replaced with `target_conversation_id`.
+
+Result:
+
+```json
+{
+  "delivery": {
+    "source_conversation_id": 100,
+    "source_path_label": "Linux / orchestration",
+    "caller_agent_id": 1,
+    "caller_agent_instance_id": 6,
+    "caller_agent_name": "Default",
+    "target_conversation_id": 112,
+    "target_conversation_title": "firewall",
+    "target_path_label": "Linux / net / firewall",
+    "target_agent_id": 9,
+    "target_agent_instance_id": 14,
+    "target_agent_name": "qwen-agent",
+    "target_agent_is_active": false,
+    "message_id": 845,
+    "text": "Write a script to list current TCP outgoing connections with destination country notes.",
+    "status": "delivered"
+  }
+}
+```
+
 ### `conversation.export_markdown`
 
 Params:
@@ -1613,9 +1670,39 @@ Followed by async events described below.
 
 Broadcasts to all clients:
 
-- `workspace.changed` with `reason = "chat_prepared"`
+- `conversation.changed` with `reason = "chat_prepared"`
 - `conversation.changed` with `reason = "stream_delta"` during streaming
-- `workspace.changed` with `reason = "chat_completed"`, `chat_cancelled`, or `chat_failed`
+- `conversation.changed` with `reason = "chat_completed"`, `chat_cancelled`, or `chat_failed`
+
+### `chat.respond_as_agent`
+
+Manually trigger the next assistant turn for a specific agent already present in
+the conversation roster. This does not persist a new human message; it creates
+the selected agent's streaming assistant message immediately and asks the model
+to respond using the current transcript state.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "agent_id": 2
+}
+```
+
+Immediate result:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201,
+  "assistant_message": Message,
+  "effective_config": EffectiveConversationConfig
+}
+```
+
+Followed by the same async `chat.*` events as `chat.send`.
 
 ### `chat.stop`
 
@@ -1674,7 +1761,7 @@ Notes:
 
 - creation is durable
 - later routing to executor clients is filtered by:
-  - conversation scope
+  - hierarchy attachment and per-conversation enablement
   - advertised `supported_tools`
   - request/argument compatibility for that executor, including safe-root
     validation when applicable
@@ -1849,10 +1936,6 @@ Current reasons include:
 - `conversation_updated`
 - `node_moved`
 - `node_deleted`
-- `chat_prepared`
-- `chat_completed`
-- `chat_cancelled`
-- `chat_failed`
 - `executor_registered`
 - `executor_unregistered`
 
@@ -1871,8 +1954,8 @@ Some reasons omit some IDs. Clients should code defensively.
 
 ### `tool.requested`
 
-Sent only to registered executor clients whose `conversation_ids` match the
-conversation for the request and whose advertised tool set plus safe/unsafe
+Sent only to registered executor clients whose hierarchy attachment includes the
+request conversation and whose advertised tool set plus safe/unsafe
 capabilities allow that specific request.
 
 Data:
@@ -1952,6 +2035,13 @@ Broadcast to all clients as a lightweight hint that a conversation is mutating.
 
 Current reason:
 
+- `chat_prepared`
+- `chat_completed`
+- `chat_cancelled`
+- `chat_failed`
+- `participants_updated`
+- `executors_updated`
+- `agent_addressed`
 - `stream_delta`
 - `tool_result`
 
@@ -1961,6 +2051,7 @@ Typical payload:
 {
   "reason": "stream_delta",
   "conversation_id": 100,
+  "node_id": 25,
   "stream_id": "stream-uuid"
 }
 ```

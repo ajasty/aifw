@@ -5,6 +5,7 @@ from email.message import EmailMessage
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from executors.email_executor import (
     EmailExecutorToolRunner,
@@ -67,7 +68,98 @@ class EmailExecutorTests(unittest.TestCase):
 
             self.assertIn("email.check_connection", tools)
             self.assertIn("email.list_messages", tools)
+            self.assertIn("email.delete_messages", tools)
+            self.assertIn("email.copy_messages", tools)
+            self.assertIn("email.move_messages", tools)
             self.assertIn("email.write_message", tools)
+
+    def test_delete_messages_marks_deleted_and_expunge(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = EmailExecutorToolRunner(
+                roots=[temp_dir],
+                unsafe_full_access=False,
+                default_root=Path(temp_dir),
+                email_config=load_email_executor_config(
+                    _write_email_config(Path(temp_dir) / "email.yaml")
+                ),
+            )
+            self.addCleanup(runner.close)
+            client = _FakeImapClient()
+
+            with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
+                result = runner.execute(
+                    "email.delete_messages",
+                    {"mailbox": "INBOX", "uids": ["101", "102"]},
+                )
+
+            self.assertEqual(client.selected_mailboxes, [("INBOX", False)])
+            self.assertEqual(client.uid_calls, [("store", "101,102", "+FLAGS.SILENT", "(\\Deleted)")])
+            self.assertEqual(client.expunge_calls, 1)
+            self.assertEqual(result["deleted_count"], 2)
+            self.assertTrue(result["expunged"])
+
+    def test_copy_messages_issues_uid_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = EmailExecutorToolRunner(
+                roots=[temp_dir],
+                unsafe_full_access=False,
+                default_root=Path(temp_dir),
+                email_config=load_email_executor_config(
+                    _write_email_config(Path(temp_dir) / "email.yaml")
+                ),
+            )
+            self.addCleanup(runner.close)
+            client = _FakeImapClient()
+
+            with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
+                result = runner.execute(
+                    "email.copy_messages",
+                    {
+                        "source_mailbox": "INBOX",
+                        "destination_mailbox": "Archive",
+                        "uid": "700",
+                    },
+                )
+
+            self.assertEqual(client.selected_mailboxes, [("INBOX", False)])
+            self.assertEqual(client.uid_calls, [("copy", "700", "Archive")])
+            self.assertEqual(client.expunge_calls, 0)
+            self.assertEqual(result["copied_count"], 1)
+
+    def test_move_messages_copies_then_deletes_then_expunge(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = EmailExecutorToolRunner(
+                roots=[temp_dir],
+                unsafe_full_access=False,
+                default_root=Path(temp_dir),
+                email_config=load_email_executor_config(
+                    _write_email_config(Path(temp_dir) / "email.yaml")
+                ),
+            )
+            self.addCleanup(runner.close)
+            client = _FakeImapClient()
+
+            with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
+                result = runner.execute(
+                    "email.move_messages",
+                    {
+                        "source_mailbox": "INBOX",
+                        "destination_mailbox": "Archive",
+                        "uids": "801,802",
+                    },
+                )
+
+            self.assertEqual(client.selected_mailboxes, [("INBOX", False)])
+            self.assertEqual(
+                client.uid_calls,
+                [
+                    ("copy", "801,802", "Archive"),
+                    ("store", "801,802", "+FLAGS.SILENT", "(\\Deleted)"),
+                ],
+            )
+            self.assertEqual(client.expunge_calls, 1)
+            self.assertEqual(result["moved_count"], 2)
+            self.assertEqual(result["destination_mailbox"], "Archive")
 
     def test_message_details_payload_extracts_bodies_and_attachments(self) -> None:
         message = EmailMessage()
@@ -107,6 +199,36 @@ class EmailExecutorTests(unittest.TestCase):
         )
 
         self.assertEqual(attachment.get_filename(), "hello.bin")
+
+
+class _FakeImapConnection:
+    def __init__(self, client: "_FakeImapClient") -> None:
+        self._client = client
+
+    def __enter__(self) -> "_FakeImapClient":
+        return self._client
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        del exc_type, exc, tb
+
+
+class _FakeImapClient:
+    def __init__(self) -> None:
+        self.selected_mailboxes: list[tuple[str, bool]] = []
+        self.uid_calls: list[tuple[str, ...]] = []
+        self.expunge_calls = 0
+
+    def select(self, mailbox: str, readonly: bool = True) -> tuple[str, list[bytes]]:
+        self.selected_mailboxes.append((mailbox, readonly))
+        return "OK", [b"selected"]
+
+    def uid(self, command: str, *args: str) -> tuple[str, list[bytes]]:
+        self.uid_calls.append((command, *args))
+        return "OK", [b"ok"]
+
+    def expunge(self) -> tuple[str, list[bytes]]:
+        self.expunge_calls += 1
+        return "OK", [b"expunged"]
 
 
 def _write_email_config(path: Path) -> Path:

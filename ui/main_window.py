@@ -120,6 +120,10 @@ class MainWindow(QMainWindow):
         self._services.api_metrics_service.snapshot_changed.connect(self._apply_api_metrics_snapshot)
         self._services.backend_connection.event_received.connect(self._on_backend_event)
         self._apply_api_metrics_snapshot(self._api_metrics_snapshot)
+        self._preview_refresh_timer = QTimer(self)
+        self._preview_refresh_timer.setSingleShot(True)
+        self._preview_refresh_timer.setInterval(180)
+        self._preview_refresh_timer.timeout.connect(self._refresh_selected_preview)
         self.refresh_workspace()
         self._services.api_metrics_service.start()
 
@@ -820,6 +824,31 @@ class MainWindow(QMainWindow):
         for window in self._chat_windows.values():
             window.refresh_from_database(force_full=False)
 
+    def _refresh_selected_preview(self) -> None:
+        node = self._current_node()
+        if node is None:
+            self._preview.setHtml(self._welcome_html())
+            self._sync_action_state()
+            return
+        self._show_preview(node.id)
+
+    def _schedule_selected_preview_refresh(
+        self,
+        *,
+        conversation_id: int | None = None,
+        node_id: int | None = None,
+    ) -> None:
+        node = self._current_node()
+        if node is None or node.node_type != "conversation":
+            return
+        selected_conversation = self._tree_model.conversation_from_index(self._tree_view.currentIndex())
+        selected_conversation_id = selected_conversation.id if selected_conversation is not None else None
+        if conversation_id is not None and selected_conversation_id != conversation_id:
+            return
+        if node_id is not None and node.id != node_id:
+            return
+        self._preview_refresh_timer.start()
+
     def _show_workspace_toolbar(self) -> None:
         self._workspace_toolbar.show()
         self._workspace_toolbar.raise_()
@@ -829,10 +858,35 @@ class MainWindow(QMainWindow):
         self._update_window_title()
 
     def _on_backend_event(self, event_name: str, data: object) -> None:
-        if event_name != "workspace.changed" or not isinstance(data, dict):
+        if not isinstance(data, dict):
             return
-        if data.get("reason") in {"agent_created", "agent_updated", "executor_registered", "executor_unregistered"}:
+        reason = str(data.get("reason") or "")
+        conversation_id = int(data.get("conversation_id") or 0) if data.get("conversation_id") is not None else None
+        node_id = int(data.get("node_id") or 0) if data.get("node_id") is not None else None
+
+        if event_name == "conversation.changed":
+            self._schedule_selected_preview_refresh(conversation_id=conversation_id, node_id=node_id)
+            return
+
+        if event_name != "workspace.changed":
+            return
+
+        if reason in {"agent_created", "agent_updated", "executor_registered", "executor_unregistered"}:
             QTimer.singleShot(0, lambda: self._agent_editor_dock.refresh_agents(preserve_draft=True))
+        if reason in {"agent_created", "agent_updated"}:
+            self._schedule_selected_preview_refresh()
+            return
+        if reason in {"executor_registered", "executor_unregistered"}:
+            return
+        if reason == "conversation_updated":
+            scope = str(data.get("scope") or "").strip().lower()
+            if scope and scope != "metadata":
+                self._schedule_selected_preview_refresh(conversation_id=conversation_id, node_id=node_id)
+                return
+        if reason in {"chat_prepared", "chat_completed", "chat_cancelled", "chat_failed"}:
+            self._schedule_selected_preview_refresh(conversation_id=conversation_id, node_id=node_id)
+            return
+
         selected_node_id = self._services.window_state_service.get_selected_tree_node_id()
         QTimer.singleShot(0, lambda: self.refresh_workspace(selected_node_id=selected_node_id))
 
@@ -967,7 +1021,7 @@ class MainWindow(QMainWindow):
         return previewable[-limit:]
 
     def _conversation_preview_message_html(self, message) -> str:
-        role = str(message.role or "").strip().lower()
+        role = self._conversation_preview_visual_role(message)
         speaker = self._conversation_preview_speaker_label(message)
         accent = "#2f7a4d" if role == "user" else "#3f79ff"
         status = str(message.status or "complete").strip().lower()
@@ -1009,6 +1063,16 @@ class MainWindow(QMainWindow):
         if str(getattr(message, "role", "") or "").strip().lower() == "user":
             return "User"
         return str(getattr(message, "agent_name_snapshot", "") or "").strip() or "Assistant"
+
+    @staticmethod
+    def _conversation_preview_visual_role(message) -> str:
+        structured = dict(getattr(message, "content_structured_json", None) or {})
+        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+        if participant_kind == "human":
+            return "user"
+        if participant_kind == "agent":
+            return "assistant"
+        return str(getattr(message, "role", "") or "").strip().lower()
 
     @staticmethod
     def _conversation_preview_meta_text(message) -> str:

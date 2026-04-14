@@ -1,4 +1,5 @@
 from workspace_protocol.codec import (
+    agent_address_result_from_dict,
     agent_from_dict,
     agent_instance_from_dict,
     agent_token_usage_summary_from_dict,
@@ -20,6 +21,7 @@ from workspace_protocol.codec import (
 
 
 __all__ = [
+    "agent_address_result_from_dict",
     "agent_from_dict",
     "agent_instance_from_dict",
     "agent_token_usage_summary_from_dict",

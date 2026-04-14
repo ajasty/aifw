@@ -245,10 +245,7 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
 
 
 class MemoryExecutorApp(BaseExecutorApp):
-    description = "Headless global memory executor for category-scoped file-backed memories"
-
-    def supports_conversation_target(self) -> bool:
-        return False
+    description = "Headless memory executor for category-scoped file-backed memories"
 
     def create_runner(
         self,
@@ -271,17 +268,18 @@ class MemoryExecutorApp(BaseExecutorApp):
         roots: list[str],
         resolved,
     ) -> dict[str, object]:
-        del resolved
-        return {
-            "name": str(args.name or "").strip() or "Memory",
-            "conversation_ids": [],
-            "allowed_roots": roots,
-            "unsafe_full_access": bool(args.unsafe_full_access),
-            "supported_tools": runner.supported_tools(),
-            "scope": "global",
-            "executor_key": "memory",
-            "description": "Category-scoped file-backed memories that can optionally read parent-category memories.",
-        }
+        payload = super().build_registration_payload(
+            args=args,
+            runner=runner,
+            roots=roots,
+            resolved=resolved,
+        )
+        payload["name"] = str(args.name or "").strip() or "Memory"
+        payload["executor_key"] = "memory"
+        payload["description"] = (
+            "Category-scoped file-backed memories that can optionally read parent-category memories."
+        )
+        return payload
 
     def registration_label(
         self,
@@ -289,10 +287,7 @@ class MemoryExecutorApp(BaseExecutorApp):
         registration: dict[str, object],
         resolved,
     ) -> str:
-        del resolved
-        executor = registration.get("executor", {}) if isinstance(registration, dict) else {}
-        name = str(executor.get("name") or "").strip() or "Memory"
-        return f"Global executor '{name}' attached"
+        return super().registration_label(registration=registration, resolved=resolved)
 
 
 def _workspace_slug(kind: str, node_id: int, title: str) -> str:

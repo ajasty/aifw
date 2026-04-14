@@ -332,9 +332,12 @@ def _event_affects_conversation(event_name: str, payload: dict[str, object], con
         return True
     if event_name != "workspace.changed":
         return False
+    reason = str(payload.get("reason") or "").strip()
     affected_ids = payload.get("conversation_ids")
     if isinstance(affected_ids, list):
         return conversation_id in {int(item) for item in affected_ids if item is not None}
+    if reason in {"executor_registered", "executor_unregistered"}:
+        return True
     return False
 
 

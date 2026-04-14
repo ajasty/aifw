@@ -34,9 +34,10 @@ class ToolRequest:
 class ExecutorRegistration:
     client_id: str
     name: str
-    conversation_ids: list[int]
     allowed_roots: list[str]
     scope: str = "conversation"
+    target_node_id: int | None = None
+    target_path_label: str = ""
     executor_key: str | None = None
     description: str = ""
     enabled_for_conversation: bool = True
@@ -90,7 +91,7 @@ class Conversation:
     inherits_project_defaults: bool
     allow_remote_file_tools: bool
     apply_global_agent_instructions: bool
-    disabled_global_executor_keys: list[str]
+    disabled_executor_keys: list[str]
     remote_conversation_id: str | None
     created_at: str
     updated_at: str

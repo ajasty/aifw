@@ -152,7 +152,27 @@ class AgentConsultResult:
     status: str = "completed"
 
 
+@dataclass(slots=True)
+class AgentAddressResult:
+    source_conversation_id: int
+    source_path_label: str
+    caller_agent_id: int
+    caller_agent_instance_id: int
+    caller_agent_name: str
+    target_conversation_id: int
+    target_conversation_title: str
+    target_path_label: str
+    target_agent_id: int
+    target_agent_instance_id: int
+    target_agent_name: str
+    target_agent_is_active: bool
+    message_id: int
+    text: str
+    status: str = "delivered"
+
+
 __all__ = [
+    "AgentAddressResult",
     "AgentConsultResult",
     "AgentTokenUsageSummary",
     "BackendGlobalSettings",

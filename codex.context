@@ -300,6 +300,10 @@ New message behavior:
 - user messages persist
   - `participant_kind = "human"`
   - `participant_name = <global user display name>`
+- agent-authored handoff messages can also persist as `role = "user"`
+  - `participant_kind = "agent"`
+  - `participant_name = <sending agent name>`
+  - `agent_name_snapshot = <sending agent name>`
 - assistant messages persist
   - `participant_kind = "agent"`
   - `participant_name = <active agent name>`
@@ -314,7 +318,7 @@ When building model-visible history:
 
 The model instructions also get an identity note saying:
 - who the human is
-- that assistant messages labeled as agents were written by named agents
+- that participant labels, not raw role alone, distinguish human vs agent authors
 - which agent is currently responding
 
 This means agents can see other agents' prior messages, and they can distinguish
@@ -420,6 +424,7 @@ Key JSON methods relevant to the current system:
 - `agents.create`
 - `agents.update`
 - `agents.archive`
+- `agents.address`
 - `agents.consult`
 - `workspace.load`
 - `workspace.get_state_token`
@@ -428,6 +433,7 @@ Key JSON methods relevant to the current system:
 - `conversation.set_agent_roster`
 - `conversation.update_settings`
 - `chat.send`
+- `chat.respond_as_agent`
 - `chat.stop`
 - `executor.register`
 - `executor.heartbeat`
@@ -478,6 +484,22 @@ Current consult tool behavior:
   - consult response id
   - usage
 
+Cross-Conversation Agent Addressing
+-----------------------------------
+- `services/agent_address_service.py`
+- backend primitive for delivering an agent-authored task into another
+  conversation
+- resolves the destination by conversation id or slash-separated workspace path
+- resolves the target agent by exact name when unique, or exact instance label
+- persists the delivered task as:
+  - `role = "user"`
+  - `participant_kind = "agent"`
+  - `participant_name = <sending agent>`
+- exposed to models as backend tool `agent.address` when at least one other
+  conversation exists in the workspace
+- current implementation records the handoff and returns success/failure; it
+  does not automatically run the destination conversation's target agent
+
 Synchronization and Refresh
 ---------------------------
 The app now has an explicit split between:
@@ -496,6 +518,8 @@ Current backend state-token surfaces:
     - matching executor roster signature for that conversation
 - `workspace.get_state_token`
   - cheap global/shared token
+  - intentionally excludes conversation-local churn such as roster changes,
+    message streaming, and per-conversation executor toggles
   - derived from:
     - app settings count/max `updated_at`
     - project count/max `updated_at`
@@ -610,16 +634,23 @@ Remote executor orchestration is backend-owned and durable.
 Current executor model:
 - executors register over the same HTTP backend session model as clients
 - registrations include:
-  - conversation/path scope
+  - an attachment target in the workspace hierarchy
+    - conversation
+    - category
+    - project
+    - `Global`, which is treated as the parent of all projects
   - tool list
   - allowed roots
   - safe vs unsafe mode
   - executor display name
+- attached executors are available to all descendant conversations in that
+  hierarchy unless disabled in a specific conversation's participants pane
 - safe executors are path-restricted
 - safe mode treats `"/"` as an alias for the executor's first allowed root
 - unsafe executors can expose `shell.exec`
 - tool routing is filtered twice:
-  - first by conversation scope and advertised `supported_tools`
+  - first by hierarchy attachment, per-conversation disable state, and
+    advertised `supported_tools`
   - then by whether the concrete request arguments are valid for that executor
     (for example, safe-root path checks)
 
@@ -631,6 +662,8 @@ Current headless executor facts:
   separate YAML config for IMAP/SMTP login and host details
 - it imports backend host/port defaults from `runtime_config.py`
 - it can be launched directly as a standalone headless process
+- it can attach to a conversation, category, project, or `Global`
+- `--global` attaches the executor at `Global`
 - it defaults safe mode roots to the current working directory when `--root` is
   not provided
 - `file_executor.py --index_repo` forces repo-memory indexing at startup for
@@ -660,6 +693,9 @@ Supported executor tools:
 - `email.list_messages`
 - `email.read_message`
 - `email.read_attachment`
+- `email.delete_messages`
+- `email.copy_messages`
+- `email.move_messages`
 - `email.write_message`
 - `email.create_mailbox`
 - `email.rename_mailbox`
@@ -761,7 +797,9 @@ Participants pane:
   - any matching executors for the conversation
   - agent participants
 - double-clicking an agent makes it active
-- add/remove is disabled while a response is in progress
+- when more than one agent is present, a `Reply as Selected` button can manually
+  trigger the selected agent's next turn using the current transcript state
+- add/remove/manual reply is disabled while a response is in progress
 
 Conversation settings dialog:
 - still edits the conversation base layer

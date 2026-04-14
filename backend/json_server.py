@@ -297,6 +297,62 @@ _EXECUTOR_FUNCTION_TOOLS = (
         },
     ),
     ProviderFunctionTool(
+        name="email.delete_messages",
+        description="Delete one or more messages from a mailbox on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "mailbox": {"type": "string", "description": "Mailbox containing the messages. Defaults to INBOX."},
+                "uid": {"type": "string", "description": "Single IMAP UID to delete."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to delete. May be an array or comma-separated string.",
+                },
+                "expunge": {
+                    "type": "boolean",
+                    "description": "Expunge immediately after marking deleted. Defaults to true.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.copy_messages",
+        description="Copy one or more messages from one mailbox to another on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["destination_mailbox"],
+            "properties": {
+                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
+                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
+                "uid": {"type": "string", "description": "Single IMAP UID to copy."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to copy. May be an array or comma-separated string.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.move_messages",
+        description="Move one or more messages from one mailbox to another on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["destination_mailbox"],
+            "properties": {
+                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
+                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
+                "uid": {"type": "string", "description": "Single IMAP UID to move."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to move. May be an array or comma-separated string.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
         name="email.write_message",
         description="Send an email through a connected email executor using SMTP.",
         parameters_json_schema={
@@ -360,7 +416,7 @@ _EXECUTOR_FUNCTION_TOOLS = (
     ),
     ProviderFunctionTool(
         name="memory.lookup",
-        description="Search category-scoped memories from a connected global memory executor.",
+        description="Search category-scoped memories from a connected memory executor.",
         parameters_json_schema={
             "type": "object",
             "properties": {
@@ -951,6 +1007,8 @@ class WorkspaceJSONServer:
             return self._agents_update(params)
         if method == "agents.archive":
             return self._agents_archive(params)
+        if method == "agents.address":
+            return self._agents_address(params)
         if method == "agents.consult":
             return self._agents_consult(params)
         if method == "workspace.load":
@@ -1034,8 +1092,8 @@ class WorkspaceJSONServer:
             return serialize_dataclass(conversation)
         if method == "conversation.set_agent_roster":
             return self._conversation_set_agent_roster(params)
-        if method == "conversation.set_disabled_global_executors":
-            return self._conversation_set_disabled_global_executors(params)
+        if method in {"conversation.set_disabled_executors", "conversation.set_disabled_global_executors"}:
+            return self._conversation_set_disabled_executors(params)
         if method == "conversation.update_settings":
             return self._conversation_update_settings(params)
         if method == "conversation.export_markdown":
@@ -1075,6 +1133,8 @@ class WorkspaceJSONServer:
             return self._tool_submit_error(client_id, params)
         if method == "chat.send":
             return self._chat_send(client_id, params)
+        if method == "chat.respond_as_agent":
+            return self._chat_respond_as_agent(client_id, params)
         if method == "chat.stop":
             return self._chat_stop(params)
         raise ValueError(f"Unknown method: {method}")
@@ -1085,9 +1145,10 @@ class WorkspaceJSONServer:
         executor_signature = ",".join(
             sorted(
                 (
-                    f"{executor.client_id}:{executor.name}:{executor.scope}:{executor.executor_key or ''}:{int(executor.enabled_for_conversation)}:{int(executor.unsafe_full_access)}:"
-                    f"{','.join(str(value) for value in executor.conversation_ids)}:"
-                    f"{','.join(executor.allowed_roots)}:{','.join(sorted(executor.supported_tools))}:{executor.description}"
+                    f"{executor.client_id}:{executor.name}:{executor.scope}:{executor.target_node_id or 0}:"
+                    f"{executor.target_path_label}:{executor.executor_key or ''}:{int(executor.enabled_for_conversation)}:"
+                    f"{int(executor.unsafe_full_access)}:{','.join(executor.allowed_roots)}:"
+                    f"{','.join(sorted(executor.supported_tools))}:{executor.description}"
                 )
                 for executor in executors
             )
@@ -1178,6 +1239,27 @@ class WorkspaceJSONServer:
             context_mode=_optional_str(params.get("context_mode")) or "isolated",
         )
         return {"consultation": serialize_dataclass(consultation)}
+
+    def _agents_address(self, params: dict[str, object]) -> dict[str, object]:
+        delivery = self.backend.agent_address_service.address(
+            source_conversation_id=_require_int(params, "source_conversation_id"),
+            target_conversation_id=_optional_int(params.get("target_conversation_id")),
+            target_conversation_ref=_optional_str(params.get("target_conversation_ref")),
+            target_agent_ref=_require_str(params, "target_agent_ref"),
+            task_text=_require_str(params, "task_text"),
+            caller_agent_instance_id=_optional_int(params.get("caller_agent_instance_id")),
+        )
+        target_conversation = self.backend.conversation_service.get_conversation(delivery.target_conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_addressed",
+                "conversation_id": delivery.target_conversation_id,
+                "node_id": target_conversation.tree_node_id if target_conversation is not None else None,
+                "message_id": delivery.message_id,
+            },
+        )
+        return {"delivery": serialize_dataclass(delivery)}
 
     def _workspace_create_project(self, params: dict[str, object]) -> dict[str, object]:
         project, root_node = self.backend.workspace_service.create_project(
@@ -1297,7 +1379,13 @@ class WorkspaceJSONServer:
         )
         self.broadcast_event(
             "workspace.changed",
-            {"reason": "conversation_updated", "project_id": conversation.project_id, "conversation_id": conversation.id, "node_id": conversation.tree_node_id},
+            {
+                "reason": "conversation_updated",
+                "scope": "metadata",
+                "project_id": conversation.project_id,
+                "conversation_id": conversation.id,
+                "node_id": conversation.tree_node_id,
+            },
         )
         return {"conversation": serialize_dataclass(conversation)}
 
@@ -1312,20 +1400,28 @@ class WorkspaceJSONServer:
             active_agent_id=_require_int(params, "active_agent_id"),
         )
         self.broadcast_event(
-            "workspace.changed",
-            {"reason": "conversation_updated", "project_id": conversation.project_id, "conversation_id": conversation.id, "node_id": conversation.tree_node_id},
+            "conversation.changed",
+            {
+                "reason": "participants_updated",
+                "conversation_id": conversation.id,
+                "node_id": conversation.tree_node_id,
+            },
         )
         return {"agent_instances": [serialize_agent_instance(item) for item in agent_instances]}
 
-    def _conversation_set_disabled_global_executors(self, params: dict[str, object]) -> dict[str, object]:
+    def _conversation_set_disabled_executors(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
-        conversation = self.backend.conversation_service.update_disabled_global_executor_keys(
+        conversation = self.backend.conversation_service.update_disabled_executor_keys(
             conversation_id,
             _list_of_str(params.get("disabled_executor_keys")),
         )
         self.broadcast_event(
-            "workspace.changed",
-            {"reason": "conversation_updated", "project_id": conversation.project_id, "conversation_id": conversation.id, "node_id": conversation.tree_node_id},
+            "conversation.changed",
+            {
+                "reason": "executors_updated",
+                "conversation_id": conversation.id,
+                "node_id": conversation.tree_node_id,
+            },
         )
         return {"conversation": serialize_dataclass(conversation)}
 
@@ -1334,6 +1430,7 @@ class WorkspaceJSONServer:
             client_id=client_id,
             name=_optional_str(params.get("name")) or "",
             conversation_ids=_list_of_ints(params.get("conversation_ids")),
+            target_node_id=_optional_int(params.get("target_node_id")),
             allowed_roots=_list_of_str(params.get("allowed_roots")),
             unsafe_full_access=bool(params.get("unsafe_full_access", False)),
             supported_tools=_list_of_str(params.get("supported_tools")),
@@ -1349,7 +1446,8 @@ class WorkspaceJSONServer:
             {
                 "reason": "executor_registered",
                 "client_id": client_id,
-                "conversation_ids": list(registration.conversation_ids),
+                "scope": registration.scope,
+                "target_node_id": registration.target_node_id,
             },
             persist=False,
         )
@@ -1396,7 +1494,8 @@ class WorkspaceJSONServer:
             {
                 "reason": "executor_unregistered",
                 "client_id": client_id,
-                "conversation_ids": list(executor.conversation_ids),
+                "scope": executor.scope,
+                "target_node_id": executor.target_node_id,
             },
             persist=False,
         )
@@ -1473,8 +1572,20 @@ class WorkspaceJSONServer:
     def _chat_send(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
-        self.backend.conversation_service.auto_title_from_first_user_message(conversation_id, text)
+        original_conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        titled_conversation = self.backend.conversation_service.auto_title_from_first_user_message(conversation_id, text)
         prepared = self.backend.chat_session_service.prepare_send(conversation_id, text)
+        if original_conversation is not None and titled_conversation.title != original_conversation.title:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "conversation_updated",
+                    "scope": "metadata",
+                    "project_id": titled_conversation.project_id,
+                    "conversation_id": titled_conversation.id,
+                    "node_id": titled_conversation.tree_node_id,
+                },
+            )
         backend_tools = self._build_backend_function_tools(
             conversation_id=conversation_id,
             caller_agent_instance_id=prepared.active_agent_instance.id,
@@ -1518,7 +1629,7 @@ class WorkspaceJSONServer:
             self._streams[stream.stream_id] = stream
 
         self.broadcast_event(
-            "workspace.changed",
+            "conversation.changed",
             {
                 "reason": "chat_prepared",
                 "conversation_id": conversation_id,
@@ -1541,6 +1652,80 @@ class WorkspaceJSONServer:
             "assistant_message_id": prepared.assistant_message.id,
             "user_message_id": prepared.user_message.id,
             "user_message": serialize_dataclass(prepared.user_message),
+            "assistant_message": serialize_dataclass(prepared.assistant_message),
+            "effective_config": serialize_effective_config(prepared.effective_config),
+        }
+
+    def _chat_respond_as_agent(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        agent_id = _require_int(params, "agent_id")
+        prepared = self.backend.chat_session_service.prepare_manual_agent_response(
+            conversation_id,
+            agent_id=agent_id,
+        )
+        backend_tools = self._build_backend_function_tools(
+            conversation_id=conversation_id,
+            caller_agent_instance_id=prepared.target_agent_instance.id,
+        )
+        request = ProviderStreamRequest(
+            api_key=self.backend.settings_service.get_resolved_api_key(),
+            model=prepared.effective_config.model,
+            messages=prepared.request_messages,
+            latest_user_text=prepared.latest_user_text,
+            instructions=self._augment_instructions_with_backend_tools(
+                prepared.instructions,
+                backend_tools=backend_tools,
+            ),
+            temperature=prepared.temperature,
+            reasoning_effort=prepared.reasoning_effort,
+            previous_response_id=prepared.previous_response_id,
+            conversation_id=conversation_id,
+            assistant_message_id=prepared.assistant_message.id,
+            backend_tools=backend_tools,
+            backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
+                requested_by_client_id=client_id,
+                conversation_id=conversation_id,
+                caller_agent_instance_id=prepared.target_agent_instance.id,
+                assistant_message_id=prepared.assistant_message.id,
+                tool_name=tool_name,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            ),
+        )
+        stream = ActiveStream(
+            stream_id=uuid.uuid4().hex,
+            client_id=client_id,
+            conversation_id=conversation_id,
+            agent_instance_id=prepared.target_agent_instance.id,
+            assistant_message_id=prepared.assistant_message.id,
+            stop_event=threading.Event(),
+            started_monotonic=time.monotonic(),
+            last_activity_monotonic=time.monotonic(),
+        )
+        with self._streams_lock:
+            self._streams[stream.stream_id] = stream
+
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "chat_prepared",
+                "conversation_id": conversation_id,
+                "node_id": prepared.conversation.tree_node_id,
+                "assistant_message_id": prepared.assistant_message.id,
+            },
+        )
+
+        worker = threading.Thread(
+            target=self._run_chat_stream,
+            args=(stream, request, prepared.conversation.tree_node_id),
+            daemon=True,
+            name=f"workspace-chat-{stream.stream_id[:8]}",
+        )
+        worker.start()
+        return {
+            "stream_id": stream.stream_id,
+            "conversation_id": conversation_id,
+            "assistant_message_id": prepared.assistant_message.id,
             "assistant_message": serialize_dataclass(prepared.assistant_message),
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
@@ -1596,7 +1781,11 @@ class WorkspaceJSONServer:
 
     def _list_global_executors(self) -> list[ExecutorRegistration]:
         registrations = self._list_registered_executors()
-        matching = [registration for registration in registrations if registration.scope == "global"]
+        matching = [
+            self._decorate_executor_registration(registration)
+            for registration in registrations
+            if registration.scope == "global"
+        ]
         return sorted(
             matching,
             key=lambda registration: (
@@ -1610,12 +1799,11 @@ class WorkspaceJSONServer:
         matching = [
             registration
             for registration in registrations
-            if registration.scope == "global"
-            or self.backend.tool_request_service.executor_matches_conversation(registration, conversation_id)
+            if self.backend.tool_request_service.executor_targets_conversation(registration, conversation_id)
         ]
         decorated = [
             replace(
-                registration,
+                self._decorate_executor_registration(registration),
                 enabled_for_conversation=self.backend.tool_request_service.executor_matches_conversation(
                     registration,
                     conversation_id,
@@ -1626,7 +1814,7 @@ class WorkspaceJSONServer:
         return sorted(
             decorated,
             key=lambda registration: (
-                0 if registration.scope == "global" else 1,
+                _executor_scope_sort_order(registration.scope),
                 str(registration.name or "").strip().lower(),
                 registration.client_id,
             ),
@@ -1642,7 +1830,7 @@ class WorkspaceJSONServer:
         return sorted(
             matching,
             key=lambda registration: (
-                0 if registration.scope == "global" else 1,
+                _executor_scope_sort_order(registration.scope),
                 str(registration.name or "").strip().lower(),
                 registration.client_id,
             ),
@@ -1659,11 +1847,27 @@ class WorkspaceJSONServer:
         return sorted(
             matching,
             key=lambda registration: (
-                0 if registration.scope == "global" else 1,
+                _executor_scope_sort_order(registration.scope),
                 str(registration.name or "").strip().lower(),
                 registration.client_id,
             ),
         )
+
+    def _decorate_executor_registration(self, registration: ExecutorRegistration) -> ExecutorRegistration:
+        return replace(
+            registration,
+            target_path_label=self._executor_target_path_label(registration),
+        )
+
+    def _executor_target_path_label(self, registration: ExecutorRegistration) -> str:
+        if registration.scope == "global":
+            return "Global"
+        if registration.target_node_id is None:
+            return ""
+        path = self.backend.workspace_service.get_node_path(registration.target_node_id)
+        if not path:
+            return ""
+        return " / ".join(node.title for node in path)
 
     def _list_executors_for_request(self, tool_request: ToolRequest) -> list[ExecutorRegistration]:
         matching, _ = self._matching_executors_for_request(
@@ -1810,9 +2014,9 @@ class WorkspaceJSONServer:
         arguments: dict[str, object],
         matching_executors: list[ExecutorRegistration],
     ) -> dict[str, object]:
-        del tool_name
+        del matching_executors
         payload = dict(arguments)
-        if any(registration.scope == "global" for registration in matching_executors):
+        if tool_name in MEMORY_TOOL_NAMES:
             payload.setdefault("chat_context", self._build_chat_context(conversation_id))
         return payload
 
@@ -1934,6 +2138,44 @@ class WorkspaceJSONServer:
                 },
             )
             )
+        if self._can_address_other_conversations(conversation_id):
+            tools.append(
+                ProviderFunctionTool(
+                    name="agent.address",
+                    description=(
+                        "Send a task into another conversation for a specific agent participant there. "
+                        "Use this when the human asks you to tell another chat's agent to do something. "
+                        "Provide the destination as a slash-separated workspace path like "
+                        "'Project / Category / Conversation' or as a numeric conversation id. "
+                        "Provide the target agent as an exact agent name when unique in that conversation, "
+                        "or as an exact label like 'Researcher [instance:12]'."
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "required": ["target_conversation", "target_agent", "task"],
+                        "properties": {
+                            "target_conversation": {
+                                "type": "string",
+                                "description": (
+                                    "Destination conversation path like 'Project / Category / Conversation' "
+                                    "or a numeric conversation id."
+                                ),
+                            },
+                            "target_agent": {
+                                "type": "string",
+                                "description": (
+                                    "Exact agent name in that conversation when unique, or an exact label "
+                                    "like 'Researcher [instance:12]'."
+                                ),
+                            },
+                            "task": {
+                                "type": "string",
+                                "description": "The instruction to deliver to that agent in the destination conversation.",
+                            },
+                        },
+                    },
+                )
+            )
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
         return tools
 
@@ -1958,6 +2200,14 @@ class WorkspaceJSONServer:
                         "Available consultation targets: " + ", ".join(str(item) for item in target_labels),
                     ]
                 )
+        if any(tool.name == "agent.address" for tool in backend_tools):
+            lines.extend(
+                [
+                    "A cross-conversation agent handoff tool is available.",
+                    "Use `agent.address` when the human asks you to tell a named agent in a different conversation to do something.",
+                    "Pass the destination chat as its workspace path or conversation id, and the target agent by exact name when unique.",
+                ]
+            )
         file_tools = [tool.name for tool in backend_tools if tool.name.startswith("file.")]
         if file_tools:
             lines.extend(
@@ -1980,14 +2230,14 @@ class WorkspaceJSONServer:
             lines.extend(
                 [
                     "Connected email tools are available for mailbox browsing, message reads, attachment reads, and sending mail.",
-                    "Use `email.list_messages` before `email.read_message` when you need to narrow down which message to inspect.",
+                    "Use `email.list_messages` before `email.read_message` or message copy/move/delete operations when you need to narrow down which message UIDs to act on.",
                 ]
             )
         memory_tools = [tool.name for tool in backend_tools if tool.name in MEMORY_TOOL_NAMES]
         if memory_tools:
             lines.extend(
                 [
-                    "A global memory executor is available for category-scoped saved memories.",
+                    "A connected memory executor is available for category-scoped saved memories.",
                     "Use `memory.lookup` before `memory.write` when you want to reuse or confirm an existing memory.",
                     "Use `memory.write` only for durable facts or preferences that should be remembered beyond this reply.",
                 ]
@@ -2060,6 +2310,15 @@ class WorkspaceJSONServer:
     ) -> str:
         if tool_name == "agent.consult":
             return self._execute_agent_consult_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                caller_agent_instance_id=caller_agent_instance_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
+        if tool_name == "agent.address":
+            return self._execute_agent_address_tool(
                 requested_by_client_id=requested_by_client_id,
                 conversation_id=conversation_id,
                 caller_agent_instance_id=caller_agent_instance_id,
@@ -2160,6 +2419,89 @@ class WorkspaceJSONServer:
             )
             return error_text
 
+    def _execute_agent_address_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        caller_agent_instance_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        if stop_requested and stop_requested():
+            return "Tool agent.address cancelled because the response was stopped."
+
+        target_conversation = _optional_str(arguments.get("target_conversation")) or ""
+        target_agent = _optional_str(arguments.get("target_agent")) or ""
+        task_text = _optional_str(arguments.get("task")) or ""
+        if not target_conversation.strip():
+            return "Tool agent.address requires a non-empty target_conversation."
+        if not target_agent.strip():
+            return "Tool agent.address requires a non-empty target_agent."
+        if not task_text.strip():
+            return "Tool agent.address requires a non-empty task."
+
+        try:
+            delivery = self.backend.agent_address_service.address(
+                source_conversation_id=conversation_id,
+                target_conversation_ref=target_conversation,
+                target_agent_ref=target_agent,
+                task_text=task_text,
+                caller_agent_instance_id=caller_agent_instance_id,
+            )
+            result_text = self._format_agent_address_result(delivery=delivery)
+            target_conversation_record = self.backend.conversation_service.get_conversation(delivery.target_conversation_id)
+            self.broadcast_event(
+                "conversation.changed",
+                {
+                    "reason": "agent_addressed",
+                    "conversation_id": delivery.target_conversation_id,
+                    "node_id": target_conversation_record.tree_node_id if target_conversation_record is not None else None,
+                    "message_id": delivery.message_id,
+                },
+            )
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="agent.address",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=result_text,
+                structured_json={
+                    "kind": "agent_address",
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "target_conversation_id": delivery.target_conversation_id,
+                    "target_conversation_title": delivery.target_conversation_title,
+                    "target_path_label": delivery.target_path_label,
+                    "target_agent_id": delivery.target_agent_id,
+                    "target_agent_instance_id": delivery.target_agent_instance_id,
+                    "target_agent_name": delivery.target_agent_name,
+                    "target_agent_is_active": delivery.target_agent_is_active,
+                    "delivered_message_id": delivery.message_id,
+                    "task_text": delivery.text,
+                    "status": delivery.status,
+                },
+            )
+            return result_text
+        except Exception as exc:
+            error_text = f"Tool agent.address failed: {exc}"
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="agent.address",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=error_text,
+                structured_json={
+                    "kind": "agent_address",
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "target_conversation": target_conversation,
+                    "target_agent": target_agent,
+                    "task_text": task_text,
+                    "error": str(exc),
+                },
+            )
+            return error_text
+
     def _resolve_agent_consult_target(
         self,
         *,
@@ -2208,6 +2550,30 @@ class WorkspaceJSONServer:
             consultation_text.strip() or "(No answer returned.)",
         ]
         return "\n".join(lines).strip()
+
+    @staticmethod
+    def _format_agent_address_result(*, delivery) -> str:
+        status_line = (
+            "Target agent is currently active in that conversation."
+            if delivery.target_agent_is_active
+            else "Target agent is not currently active there; the handoff was recorded in the chat."
+        )
+        lines = [
+            f"Delivered task to {delivery.target_agent_name}",
+            f"Destination: {delivery.target_path_label}",
+            f"Conversation id: {delivery.target_conversation_id}",
+            f"Message id: {delivery.message_id}",
+            status_line,
+            "",
+            "Task:",
+            delivery.text.strip(),
+        ]
+        return "\n".join(lines).strip()
+
+    def _can_address_other_conversations(self, conversation_id: int) -> bool:
+        snapshot = self.backend.workspace_service.load_workspace()
+        conversation_ids = [conversation.id for conversation in snapshot.conversations_by_tree_node.values()]
+        return any(item != conversation_id for item in conversation_ids)
 
     def _persist_inline_tool_message(
         self,
@@ -2438,7 +2804,7 @@ class WorkspaceJSONServer:
                 },
             )
             self.broadcast_event(
-                "workspace.changed",
+                "conversation.changed",
                 {"reason": "chat_completed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
             )
         except UserCancelledError:
@@ -2464,7 +2830,7 @@ class WorkspaceJSONServer:
                 },
             )
             self.broadcast_event(
-                "workspace.changed",
+                "conversation.changed",
                 {"reason": "chat_cancelled", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
             )
         except Exception as exc:
@@ -2490,7 +2856,7 @@ class WorkspaceJSONServer:
                     },
                 )
                 self.broadcast_event(
-                    "workspace.changed",
+                    "conversation.changed",
                     {"reason": "chat_completed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
                 )
                 return
@@ -2515,7 +2881,7 @@ class WorkspaceJSONServer:
                 },
             )
             self.broadcast_event(
-                "workspace.changed",
+                "conversation.changed",
                 {"reason": "chat_failed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
             )
         finally:
@@ -2953,6 +3319,19 @@ def _classify_progress_phase(*, event_type: object, item: object | None = None, 
     if normalized.endswith(".completed") or normalized.endswith(".done"):
         return "finalizing"
     return "thinking"
+
+
+def _executor_scope_sort_order(scope: object) -> int:
+    normalized = str(scope or "").strip().lower()
+    if normalized == "global":
+        return 0
+    if normalized == "project":
+        return 1
+    if normalized == "category":
+        return 2
+    if normalized == "conversation":
+        return 3
+    return 9
 
 
 def _require_int(params: dict[str, object], name: str) -> int:

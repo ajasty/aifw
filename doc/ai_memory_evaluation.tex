@@ -1,0 +1,89 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  citecolor=blue,
+  pdftitle={Evaluation of a Model-Centric Memory Coprocessor},
+  pdfauthor={OpenAI}
+}
+\setlength{\parskip}{0.7em}
+\setlength{\parindent}{0pt}
+
+\title{Evaluation of a Model-Centric Memory Coprocessor Using Recent Research}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Overall}
+
+The idea is strong, but the latest literature supports a hybrid version of it, not a latent-only memory substrate.
+
+On the positive side, recent work shows that compressed, model-side memory can make the default path much cheaper than replaying long text histories. Titans and ATLAS learn long-term memory modules for very long contexts, and Memory3 explicitly externalizes knowledge into a memory format intended to be cheaper than both parameters and text-RAG. Separate 2026 papers such as NextMem, G-MemLLM, and LatentMem make the more specific point you care about: compact latent codes, gated slot updates, quantization, and reconstructable latent memory are now plausible engineering targets rather than vague theory.
+
+The correction is that the strongest conversational-memory systems are still not pure latent stores. MemMachine preserves raw episodes and finds that retrieval and contextualization changes matter more than ingestion tricks; SEEM uses provenance-anchored event frames plus reverse provenance expansion; E-mem and MemCoT both move toward reconstructing richer context at query time instead of trusting pre-compressed memory alone. The best reading of the 2026 landscape is that latent memory is becoming a strong fast path, but recoverable provenance is still what makes memory reliable.
+
+This is not a cosmetic problem. LoCoMo was built because very long-term conversational memory remained weak even with long-context LLMs and RAG; its conversations average about 300 turns and 9K tokens across up to 35 sessions. LongMemEval then showed a roughly 30\% accuracy drop for commercial assistants and long-context LLMs on sustained interactive memory, across information extraction, multi-session reasoning, temporal reasoning, knowledge updates, and abstention.
+
+The ``small specialist model'' part is also aligned with current research. A recent comparative study decomposes agent memory into extraction, management, storage, and retrieval, and cost-focused systems argue against using the main model for every extraction and update step because that raises cost and compounds extraction error over time. So a dedicated writer or curator is sensible, provided it writes into a reader-aligned interface rather than generic embeddings.
+
+\section*{Against Your Three Requirements}
+
+\subsection*{Cheap normal use: supported}
+
+Default latent retrieval is a credible fast path. Titans, ATLAS, and Memory3 all point in the direction of bounded-cost memory that can compete with or beat plain long-context baselines, while Mem0 reports large reductions in p95 latency and token cost for multi-session memory. So ``routine reasoning without expensive replay'' is not the risky part of the proposal.
+
+\subsection*{Structured persistence and updating: supported, but not as naked vector mutation}
+
+The latest work does not treat updates as freeform edits to anonymous latent blobs. G-MemLLM uses GRU-style preserve or overwrite gates over latent slots; LatentMem composes agent-specific latent memories from an experience bank; Oblivion uses decay-driven accessibility and reinforcement; WISE and MEMOIR both argue that continual updates work better with side or residual memories plus routing, because direct parameter edits and pure retrieval each fail part of the reliability, generalization, and locality trade-off. The implication is that scope, type, timestamp, and validity should stay explicit in metadata and routing, while the latent code carries compressed content.
+
+\subsection*{Occasional expensive replay: not just supported, probably necessary}
+
+The best current systems increasingly treat high-precision reasoning as context reconstruction, not just better top-$k$ retrieval. SEEM's reverse provenance expansion, E-mem's episodic context reconstruction, MemCoT's zoom-in and zoom-out search, and MemMachine's raw-episode retention all point the same way: when accuracy, causality, or temporal detail matters, a replay path back to richer evidence is needed. For exact recall, replay should usually mean ``follow provenance back to source episodes and reassemble context,'' not ``decode a latent vector in isolation.''
+
+\section*{Core Technical Answer}
+
+The current best answer is not ``store only hidden states.'' It is:
+
+\begin{quote}
+\texttt{packet = \{scope, type, time/validity, retrieval\_key, latent\_code, provenance\_ptrs, decay\_state, confidence, version\}}
+\end{quote}
+
+That is, separate memory into three layers. First, an explicit address layer for retrieval and control. Second, a model-coupled latent code for cheap default use. Third, provenance backpointers for reconstruction. Coconut is the clearest proof that hidden states can function as native reasoning state rather than text. NextMem shows latent memory can be autoencoded, quantized, and reconstructed. G-MemLLM and GradMem show that a model can read and write compact memory states through learned or optimized memory tokens. But the 2026 comparative survey of agent-memory systems also concludes that retaining raw dialogue context is essential to avoid semantic loss, and explicitly calls compression without losing usability plus bidirectional consolidation and reconstruction an open challenge.
+
+That gives the practical division of labor you want. The retrieval key is what makes packets addressable at scale. The latent code is what makes them native to model reasoning. The provenance pointers are what make them reconstructable and auditable. If one dense vector is forced to do all three jobs, at least one of retrieval, update locality, or faithful replay is usually lost. That is exactly the pressure visible across WISE, MEMOIR, and the 2026 survey.
+
+A good training recipe follows from that separation. The writer and reader pair should be optimized with at least four pressures: downstream task-use loss, reconstruction loss against facts or source spans, update-locality or temporal-validity loss so new facts supersede old ones cleanly, and a compression objective such as sparsity or quantization. That direction is consistent with NextMem's reconstruction-plus-quantization design, G-MemLLM's gated updates, GradMem's explicit WRITE objective, and the side-memory logic in WISE and MEMOIR.
+
+\section*{Main Cautions}
+
+First, latent packets are likely to be model-family or checkpoint-specific unless you deliberately maintain an alignment layer. Cross-model hidden-state transfer is becoming possible, but current evidence relies on learned affine alignment between models rather than plug-and-play portability. The practical implication is that long-lived latent stores should be versioned like compiled artifacts, not treated like universal records.
+
+Second, latent-only memory is weakly auditable. Early 2026 work on continuous latent reasoning argues that removing the token-level audit trail creates a new attack surface, precisely because internal trajectories are no longer inspectable in language. Even if full latent reasoning is not adopted, the lesson carries over: a durable memory system with no provenance path is hard to debug, govern, or secure.
+
+Third, the best benchmark results so far still favor hierarchical, structured, provenance-heavy systems over pure latent memory on long-horizon conversational tasks. Much of the latent-packet evidence is very recent arXiv work, while the strongest LoCoMo and LongMemEval-style results in early 2026 still come from systems that preserve raw context or event structure and reconstruct from it when needed.
+
+\section*{Bottom Line}
+
+The most defensible current formulation is:
+
+\begin{quote}
+A memory coprocessor with explicit scope and type control, model-coupled latent packets as the fast path, and provenance-backed episodic storage as the truth path.
+\end{quote}
+
+That is strongly supported as a research direction. The only part to reject, based on the latest evidence, is making the dense latent representation the only durable memory representation. The next useful step is to specify the packet interface and the writer and reader training losses against one target backbone.
+
+\section*{Notes on Sources}
+
+This LaTeX file is based on the prior research-backed response and is formatted as a clean editable source file. It does not embed inline citations, but it preserves the substantive conclusions from the reviewed recent literature.
+
+\end{document}

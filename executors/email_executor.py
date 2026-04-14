@@ -69,6 +69,9 @@ EMAIL_TOOL_NAMES = [
     "email.list_messages",
     "email.read_message",
     "email.read_attachment",
+    "email.delete_messages",
+    "email.copy_messages",
+    "email.move_messages",
     "email.write_message",
     "email.create_mailbox",
     "email.rename_mailbox",
@@ -102,6 +105,12 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
             return self._read_message(arguments)
         if tool_name == "email.read_attachment":
             return self._read_attachment(arguments)
+        if tool_name == "email.delete_messages":
+            return self._delete_messages(arguments)
+        if tool_name == "email.copy_messages":
+            return self._copy_messages(arguments)
+        if tool_name == "email.move_messages":
+            return self._move_messages(arguments)
         if tool_name == "email.write_message":
             return self._write_message(arguments)
         if tool_name == "email.create_mailbox":
@@ -221,6 +230,55 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
             result["content_base64"] = base64.b64encode(returned_bytes).decode("ascii")
             result["encoding"] = "base64"
         return result
+
+    def _delete_messages(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        mailbox = _mailbox_name(arguments.get("mailbox"), default=self._email_config.defaults.mailbox)
+        uids = _message_uid_list(arguments)
+        expunge = _as_bool(arguments.get("expunge"), default=True)
+        with _imap_connection(self._email_config) as client:
+            _select_mailbox(client, mailbox, readonly=False)
+            _mark_messages_deleted(client, uids)
+            if expunge:
+                _expunge_mailbox(client, mailbox)
+        return {
+            "mailbox": mailbox,
+            "uids": uids,
+            "deleted_count": len(uids),
+            "expunged": expunge,
+        }
+
+    def _copy_messages(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        source_mailbox = _mailbox_name(arguments.get("source_mailbox"), default=self._email_config.defaults.mailbox)
+        destination_mailbox = _required_text(arguments.get("destination_mailbox"), name="destination_mailbox")
+        uids = _message_uid_list(arguments)
+        with _imap_connection(self._email_config) as client:
+            _select_mailbox(client, source_mailbox, readonly=False)
+            _copy_messages_to_mailbox(client, uids, destination_mailbox)
+        return {
+            "source_mailbox": source_mailbox,
+            "destination_mailbox": destination_mailbox,
+            "uids": uids,
+            "copied_count": len(uids),
+        }
+
+    def _move_messages(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        source_mailbox = _mailbox_name(arguments.get("source_mailbox"), default=self._email_config.defaults.mailbox)
+        destination_mailbox = _required_text(arguments.get("destination_mailbox"), name="destination_mailbox")
+        if source_mailbox == destination_mailbox:
+            raise RuntimeError("email.move_messages requires destination_mailbox to differ from source_mailbox.")
+        uids = _message_uid_list(arguments)
+        with _imap_connection(self._email_config) as client:
+            _select_mailbox(client, source_mailbox, readonly=False)
+            _copy_messages_to_mailbox(client, uids, destination_mailbox)
+            _mark_messages_deleted(client, uids)
+            _expunge_mailbox(client, source_mailbox)
+        return {
+            "source_mailbox": source_mailbox,
+            "destination_mailbox": destination_mailbox,
+            "uids": uids,
+            "moved_count": len(uids),
+            "expunged": True,
+        }
 
     def _write_message(self, arguments: dict[str, Any]) -> dict[str, Any]:
         to_addrs = _address_list(arguments.get("to"))
@@ -487,10 +545,32 @@ class _CloseableSmtpConnection:
                 pass
 
 
-def _select_mailbox(client: imaplib.IMAP4, mailbox: str) -> None:
-    status, payload = client.select(mailbox, readonly=True)
+def _select_mailbox(client: imaplib.IMAP4, mailbox: str, *, readonly: bool = True) -> None:
+    status, payload = client.select(mailbox, readonly=readonly)
     if status != "OK":
         raise RuntimeError(_imap_error_text(payload, default=f"Failed to select mailbox {mailbox}."))
+
+
+def _mark_messages_deleted(client: imaplib.IMAP4, uids: list[str]) -> None:
+    uid_set = _uid_set(uids)
+    status, payload = client.uid("store", uid_set, "+FLAGS.SILENT", "(\\Deleted)")
+    if status != "OK":
+        raise RuntimeError(_imap_error_text(payload, default=f"Failed to mark messages deleted for UIDs {uid_set}."))
+
+
+def _copy_messages_to_mailbox(client: imaplib.IMAP4, uids: list[str], destination_mailbox: str) -> None:
+    uid_set = _uid_set(uids)
+    status, payload = client.uid("copy", uid_set, destination_mailbox)
+    if status != "OK":
+        raise RuntimeError(
+            _imap_error_text(payload, default=f"Failed to copy messages {uid_set} to mailbox {destination_mailbox}.")
+        )
+
+
+def _expunge_mailbox(client: imaplib.IMAP4, mailbox: str) -> None:
+    status, payload = client.expunge()
+    if status != "OK":
+        raise RuntimeError(_imap_error_text(payload, default=f"Failed to expunge mailbox {mailbox}."))
 
 
 def _fetch_message_summary(client: imaplib.IMAP4, uid: str) -> dict[str, Any]:
@@ -664,6 +744,31 @@ def _decode_capability(value: bytes | str) -> str:
 
 def _mailbox_name(value: object, *, default: str) -> str:
     return _required_text(_optional_text(value) or default, name="mailbox")
+
+
+def _message_uid_list(arguments: dict[str, Any]) -> list[str]:
+    raw_uids = arguments.get("uids")
+    if raw_uids is None:
+        return [_required_text(arguments.get("uid"), name="uid")]
+    if isinstance(raw_uids, str):
+        items = [part.strip() for part in raw_uids.split(",") if part.strip()]
+    elif isinstance(raw_uids, list):
+        items = [str(item or "").strip() for item in raw_uids if str(item or "").strip()]
+    else:
+        raise RuntimeError("email message operations require uids to be a string or array of strings.")
+    if not items:
+        raise RuntimeError("email message operations require at least one uid.")
+    unique_items: list[str] = []
+    for item in items:
+        if item not in unique_items:
+            unique_items.append(item)
+    return unique_items
+
+
+def _uid_set(uids: list[str]) -> str:
+    if not uids:
+        raise RuntimeError("email message operations require at least one uid.")
+    return ",".join(uids)
 
 
 def _required_text(value: object, *, name: str) -> str:

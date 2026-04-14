@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from services.tool_request_service import ToolRequestService
-from workspace_protocol.entities import Conversation, ExecutorRegistration, ToolRequest
+from workspace_protocol.entities import Conversation, ExecutorRegistration, ToolRequest, TreeNode
 
 
 class _ConversationRepositoryStub:
@@ -17,13 +17,52 @@ class _ConversationRepositoryStub:
             return None
         return self._conversation
 
+    def get_by_tree_node_id(self, tree_node_id: int) -> Conversation | None:
+        if self._conversation is None:
+            return None
+        if self._conversation.tree_node_id != tree_node_id:
+            return None
+        return self._conversation
+
+
+class _TreeRepositoryStub:
+    def __init__(self, nodes: list[TreeNode]) -> None:
+        self._nodes = {node.id: node for node in nodes}
+
+    def get(self, node_id: int) -> TreeNode | None:
+        return self._nodes.get(node_id)
+
 
 class ToolRequestServiceTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.project_node = TreeNode(
+            id=5,
+            project_id=1,
+            parent_id=None,
+            node_type="project",
+            title="Workspace",
+            sort_order=0,
+        )
+        self.category_node = TreeNode(
+            id=11,
+            project_id=1,
+            parent_id=5,
+            node_type="category",
+            title="Inbox",
+            sort_order=0,
+        )
+        self.conversation_node = TreeNode(
+            id=31,
+            project_id=1,
+            parent_id=11,
+            node_type="conversation",
+            title="mvls",
+            sort_order=0,
+        )
         self.conversation = Conversation(
             id=21,
             project_id=1,
-            tree_node_id=21,
+            tree_node_id=31,
             title="mvls",
             model_override=None,
             response_profile_override=None,
@@ -33,20 +72,24 @@ class ToolRequestServiceTests(unittest.TestCase):
             inherits_project_defaults=True,
             allow_remote_file_tools=False,
             apply_global_agent_instructions=False,
-            disabled_global_executor_keys=[],
+            disabled_executor_keys=[],
             remote_conversation_id=None,
             created_at="",
             updated_at="",
             archived=False,
         )
-        self.service = ToolRequestService(None, _ConversationRepositoryStub(self.conversation))  # type: ignore[arg-type]
+        self.service = ToolRequestService(  # type: ignore[arg-type]
+            None,
+            _ConversationRepositoryStub(self.conversation),
+            _TreeRepositoryStub([self.project_node, self.category_node, self.conversation_node]),
+        )
 
     def test_executor_request_mismatch_reason_reports_root_violation(self) -> None:
         registration = ExecutorRegistration(
             client_id="executor-1",
             name="arch",
-            conversation_ids=[21],
             allowed_roots=["/mnt/vent/Work/src/linux"],
+            target_node_id=31,
             unsafe_full_access=False,
             supported_tools=["file.read"],
         )
@@ -102,8 +145,8 @@ class ToolRequestServiceTests(unittest.TestCase):
         registration = ExecutorRegistration(
             client_id="executor-1",
             name="arch",
-            conversation_ids=[21],
             allowed_roots=["/mnt/vent/Work/src/linux"],
+            target_node_id=31,
             unsafe_full_access=False,
             supported_tools=[],
         )
@@ -115,7 +158,6 @@ class ToolRequestServiceTests(unittest.TestCase):
         registration = ExecutorRegistration(
             client_id="memory-client",
             name="Memory",
-            conversation_ids=[],
             allowed_roots=["/tmp/memory"],
             scope="global",
             executor_key="memory",
@@ -124,14 +166,39 @@ class ToolRequestServiceTests(unittest.TestCase):
 
         self.assertTrue(self.service.executor_matches_conversation(registration, 21))
 
-    def test_global_executor_is_blocked_when_disabled_for_conversation(self) -> None:
-        self.conversation.disabled_global_executor_keys = ["memory"]
+    def test_category_executor_matches_descendant_conversation(self) -> None:
         registration = ExecutorRegistration(
             client_id="memory-client",
             name="Memory",
-            conversation_ids=[],
             allowed_roots=["/tmp/memory"],
-            scope="global",
+            scope="category",
+            target_node_id=11,
+            executor_key="memory",
+            supported_tools=["memory.lookup"],
+        )
+
+        self.assertTrue(self.service.executor_matches_conversation(registration, 21))
+
+    def test_project_executor_matches_descendant_conversation(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="project-file",
+            name="Project Files",
+            allowed_roots=["/tmp/project"],
+            scope="project",
+            target_node_id=5,
+            supported_tools=["file.read"],
+        )
+
+        self.assertTrue(self.service.executor_matches_conversation(registration, 21))
+
+    def test_attached_executor_is_blocked_when_disabled_for_conversation(self) -> None:
+        self.conversation.disabled_executor_keys = ["memory"]
+        registration = ExecutorRegistration(
+            client_id="memory-client",
+            name="Memory",
+            allowed_roots=["/tmp/memory"],
+            scope="category",
+            target_node_id=11,
             executor_key="memory",
             supported_tools=["memory.lookup"],
         )

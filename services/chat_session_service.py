@@ -32,6 +32,22 @@ class PreparedChatSession:
     provider_name: str
 
 
+@dataclass(slots=True)
+class PreparedAgentResponseSession:
+    conversation: Conversation
+    target_agent: Agent
+    target_agent_instance: AgentInstance
+    assistant_message: Message
+    request_messages: list[dict[str, str]]
+    latest_user_text: str
+    instructions: str
+    temperature: float | None
+    reasoning_effort: str | None
+    previous_response_id: str | None
+    effective_config: EffectiveConversationConfig
+    provider_name: str
+
+
 class ChatSessionService:
     def __init__(
         self,
@@ -128,6 +144,82 @@ class ChatSessionService:
             temperature=effective_config.temperature,
             reasoning_effort=effective_config.reasoning_effort,
             previous_response_id=previous_response_id,
+            effective_config=effective_config,
+            provider_name=resolved_provider.provider_name,
+        )
+
+    def prepare_manual_agent_response(
+        self,
+        conversation_id: int,
+        *,
+        agent_id: int,
+    ) -> PreparedAgentResponseSession:
+        snapshot = self._conversation_service.get_snapshot(conversation_id)
+        conversation = snapshot.conversation
+        target_agent_instance = next(
+            (item for item in snapshot.agent_instances if item.agent_id == agent_id),
+            None,
+        )
+        if target_agent_instance is None:
+            raise LookupError(f"Agent {agent_id} is not part of conversation {conversation_id}")
+        target_agent = next((item for item in snapshot.agents if item.id == agent_id), None)
+        if target_agent is None:
+            raise LookupError(f"Agent {agent_id} was not found")
+        if target_agent.archived:
+            raise ValueError(f"Agent '{target_agent.name}' is archived and cannot respond.")
+
+        effective_config = self._conversation_service.get_effective_config_for_agent(
+            conversation_id,
+            agent_id=target_agent.id,
+            conversation=snapshot.conversation,
+            project=snapshot.project,
+            path=snapshot.path,
+            agent_instances=snapshot.agent_instances,
+            agents=snapshot.agents,
+        )
+        resolved_provider = resolve_provider_for_model(self._llm_provider, effective_config.model)
+        if (
+            resolved_provider.provider_name == "ollama"
+            and ollama_reasoning_requests_thinking(resolved_provider.model, effective_config.reasoning_effort)
+            and not self._conversation_service.model_supports_reasoning_effort(effective_config.model)
+        ):
+            raise ValueError(
+                f"Model '{effective_config.model}' does not advertise Ollama thinking support. "
+                "Use the instant/fast profile or switch to a thinking-capable model."
+            )
+        human_name = self._settings_service.get_user_display_name()
+        request_messages = self._build_response_input(snapshot.messages)
+        manual_prompt = self._manual_response_prompt(agent_name=target_agent.name)
+        request_messages.append({"role": "user", "content": manual_prompt})
+
+        assistant_message = self._message_repository.create(
+            conversation_id=conversation_id,
+            role="assistant",
+            content_markdown="",
+            status="streaming",
+            agent_instance_id=target_agent_instance.id,
+            agent_name_snapshot=target_agent.name,
+            content_structured_json=self._participant_metadata(kind="agent", name=target_agent.name),
+        )
+        self._conversation_repository.touch(conversation_id)
+        refreshed = self._conversation_repository.get(conversation_id)
+        if refreshed is None:
+            raise LookupError(f"Conversation {conversation_id} disappeared during response setup")
+        return PreparedAgentResponseSession(
+            conversation=refreshed,
+            target_agent=target_agent,
+            target_agent_instance=target_agent_instance,
+            assistant_message=assistant_message,
+            request_messages=request_messages,
+            latest_user_text=manual_prompt,
+            instructions=self._compose_manual_response_instructions(
+                base_instructions=effective_config.instruction_text,
+                human_name=human_name,
+                active_agent_name=target_agent.name,
+            ),
+            temperature=effective_config.temperature,
+            reasoning_effort=effective_config.reasoning_effort,
+            previous_response_id=None,
             effective_config=effective_config,
             provider_name=resolved_provider.provider_name,
         )
@@ -269,7 +361,7 @@ class ChatSessionService:
             [
                 "Conversation participant identities:",
                 f"- Human participant: {human_name or 'User'}",
-                "- Agent participants: assistant messages marked as agents were authored by named conversation agents.",
+                "- Messages can identify either human or agent participants; use those participant labels instead of assuming all user turns are human.",
                 f"- You are currently responding as the agent '{active_agent_name}'.",
                 "- Use these participant labels to distinguish human input from prior agent-authored turns.",
             ]
@@ -278,6 +370,29 @@ class ChatSessionService:
         if not base:
             return identity_note
         return f"{base}\n\n{identity_note}"
+
+    @classmethod
+    def _compose_manual_response_instructions(
+        cls,
+        *,
+        base_instructions: str,
+        human_name: str,
+        active_agent_name: str,
+    ) -> str:
+        identity_note = cls._compose_model_instructions(
+            base_instructions=base_instructions,
+            human_name=human_name,
+            active_agent_name=active_agent_name,
+        )
+        manual_note = "\n".join(
+            [
+                "Manual response mode:",
+                "- You were explicitly asked to contribute the next reply using the current conversation state.",
+                "- Do not imply that a new human message arrived unless one is present in the transcript.",
+                "- Continue the conversation naturally as this agent.",
+            ]
+        ).strip()
+        return f"{identity_note}\n\n{manual_note}"
 
     @staticmethod
     def _participant_identity(message: Message) -> tuple[str, str]:
@@ -298,6 +413,17 @@ class ChatSessionService:
     def _build_error_note(error_text: str) -> str:
         detail = error_text.strip() or "Unknown error"
         return f"> Error: {detail}"
+
+    @staticmethod
+    def _manual_response_prompt(*, agent_name: str) -> str:
+        return "\n".join(
+            [
+                "[Manual agent response trigger]",
+                f"Respond now as the agent '{agent_name}' using the current conversation transcript.",
+                "Do not assume there was a new human message unless one already appears in the transcript.",
+                "Write the next assistant turn for this conversation.",
+            ]
+        ).strip()
 
     @staticmethod
     def _can_continue_remote_response(history: list[Message], *, agent_instance_id: int) -> bool:

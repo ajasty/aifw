@@ -424,7 +424,7 @@ def _build_function_call_outputs(
 
 
 def _classify_backend_tool_phase(function_calls: list[_OpenAIFunctionCall]) -> str:
-    if any(call.name == "agent.consult" for call in function_calls):
+    if any(call.name in {"agent.consult", "agent.address"} for call in function_calls):
         return "consulting_agent"
     return "running_tools"
 

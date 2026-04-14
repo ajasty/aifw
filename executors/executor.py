@@ -27,7 +27,7 @@ except ModuleNotFoundError:
     BACKEND_DEFAULT_HOST = "127.0.0.1"
     BACKEND_DEFAULT_PORT = 8765
 
-from conversation_locator import resolve_conversation
+from conversation_locator import ResolvedWorkspaceTarget, resolve_workspace_target
 from patch_tools import apply_apply_patch, extract_patch_paths, is_apply_patch_format
 from workspace_backend_config import load_workspace_backend_config
 from workspace_transport.headless import ExecutorJSONConnection
@@ -465,12 +465,12 @@ class BaseExecutorApp:
     def startup(self, *, args: argparse.Namespace, runner: BaseExecutorToolRunner) -> None:
         del args, runner
 
-    def supports_conversation_target(self) -> bool:
+    def supports_workspace_target(self) -> bool:
         return True
 
-    def requires_conversation(self, args: argparse.Namespace) -> bool:
+    def requires_workspace_target(self, args: argparse.Namespace) -> bool:
         del args
-        return self.supports_conversation_target()
+        return self.supports_workspace_target()
 
     def build_registration_payload(
         self,
@@ -478,13 +478,14 @@ class BaseExecutorApp:
         args: argparse.Namespace,
         runner: BaseExecutorToolRunner,
         roots: list[str],
-        resolved: ResolvedConversation | None,
+        resolved: ResolvedWorkspaceTarget | None,
     ) -> dict[str, object]:
         if resolved is None:
-            raise RuntimeError("This executor requires a conversation target.")
+            raise RuntimeError("This executor requires a workspace target or --global.")
         return {
             "name": str(args.name or "").strip() or socket.gethostname(),
-            "conversation_ids": [resolved.conversation_id],
+            "scope": resolved.node_type,
+            "target_node_id": resolved.node_id,
             "allowed_roots": roots,
             "unsafe_full_access": bool(args.unsafe_full_access),
             "supported_tools": runner.supported_tools(),
@@ -494,13 +495,15 @@ class BaseExecutorApp:
         self,
         *,
         registration: dict[str, object],
-        resolved: ResolvedConversation | None,
+        resolved: ResolvedWorkspaceTarget | None,
     ) -> str:
         executor = registration.get("executor", {}) if isinstance(registration, dict) else {}
         name = str(executor.get("name") or "").strip() or "executor"
-        if resolved is None:
-            return f"Executor '{name}' attached globally"
-        return f"Executor '{name}' attached to conversation {resolved.conversation_id}: {resolved.path_label}"
+        if resolved is None or resolved.node_type == "global":
+            return f"Executor '{name}' attached to Global"
+        if resolved.node_type == "conversation" and resolved.conversation_id is not None:
+            return f"Executor '{name}' attached to conversation {resolved.conversation_id}: {resolved.path_label}"
+        return f"Executor '{name}' attached to {resolved.node_type} {resolved.path_label}"
 
     def run(self, argv: list[str] | None = None) -> int:
         argv_list = list(argv) if argv is not None else sys.argv[1:]
@@ -514,11 +517,18 @@ class BaseExecutorApp:
         )
 
         parser = argparse.ArgumentParser(description=self.description)
-        if self.supports_conversation_target():
-            parser.add_argument("conversation", nargs="?", help="Conversation title or full workspace path")
+        if self.supports_workspace_target():
+            parser.add_argument("target", nargs="?", help="Conversation, category, or project title/path")
             parser.add_argument("--conversation-id", type=int, default=None, help="Join a conversation by numeric ID")
+            parser.add_argument("--node-id", type=int, default=None, help="Join a project/category/conversation by node ID")
+            parser.add_argument(
+                "--global",
+                dest="global_target",
+                action="store_true",
+                help="Attach at Global so the executor is available to all descendant conversations",
+            )
         else:
-            parser.set_defaults(conversation=None, conversation_id=None)
+            parser.set_defaults(target=None, conversation_id=None, node_id=None, global_target=False)
         parser.add_argument("--config", type=Path, default=pre_args.config, help="Optional YAML config path")
         parser.add_argument(
             "--host",
@@ -544,9 +554,17 @@ class BaseExecutorApp:
         global VERBOSE
         VERBOSE = bool(args.verbose)
 
-        needs_conversation = self.requires_conversation(args)
-        if needs_conversation and args.conversation_id is None and not (args.conversation or "").strip():
-            parser.error("Provide either a positional conversation name/path or --conversation-id.")
+        needs_target = self.requires_workspace_target(args)
+        selectors = [
+            bool(getattr(args, "global_target", False)),
+            getattr(args, "conversation_id", None) is not None,
+            getattr(args, "node_id", None) is not None,
+            bool(str(getattr(args, "target", "") or "").strip()),
+        ]
+        if sum(1 for item in selectors if item) > 1:
+            parser.error("Choose exactly one target selector: positional target, --conversation-id, --node-id, or --global.")
+        if needs_target and not any(selectors):
+            parser.error("Provide a target path, --conversation-id, --node-id, or --global.")
 
         roots = [str(Path(root).expanduser().resolve(strict=False)) for root in args.root]
         default_root = Path.cwd().resolve(strict=False)
@@ -575,13 +593,15 @@ class BaseExecutorApp:
         try:
             self.startup(args=args, runner=runner)
             connection.connect()
-            resolved: ResolvedConversation | None = None
-            if needs_conversation:
+            resolved: ResolvedWorkspaceTarget | None = None
+            if needs_target:
                 workspace = connection.request("workspace.load")
-                resolved = resolve_conversation(
+                resolved = resolve_workspace_target(
                     workspace,
+                    node_id=args.node_id,
                     conversation_id=args.conversation_id,
-                    conversation_ref=args.conversation,
+                    target_ref=args.target,
+                    global_target=bool(getattr(args, "global_target", False)),
                 )
             registration = connection.request(
                 "executor.register",

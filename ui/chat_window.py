@@ -237,8 +237,9 @@ class ChatWindow(QMainWindow):
         self._agents_pane.add_agent_requested.connect(self._add_agent_to_conversation)
         self._agents_pane.remove_agent_requested.connect(self._remove_agent_from_conversation)
         self._agents_pane.activate_agent_requested.connect(self._activate_agent_for_conversation)
-        self._agents_pane.disable_executor_requested.connect(self._disable_global_executor_for_conversation)
-        self._agents_pane.enable_executor_requested.connect(self._enable_global_executor_for_conversation)
+        self._agents_pane.respond_as_agent_requested.connect(self._respond_as_agent_in_conversation)
+        self._agents_pane.disable_executor_requested.connect(self._disable_executor_for_conversation)
+        self._agents_pane.enable_executor_requested.connect(self._enable_executor_for_conversation)
 
         chat_body = QWidget()
         chat_body_layout = QVBoxLayout(chat_body)
@@ -310,7 +311,6 @@ class ChatWindow(QMainWindow):
 
         self._composer.clear()
         self._active_stream_id = prepared.stream_id
-        self._notify_workspace_changed()
         self.refresh_from_database(force_full=False)
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.user_message))
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
@@ -571,14 +571,6 @@ class ChatWindow(QMainWindow):
             QMessageBox.warning(self, "Unable to Save Conversation Settings", str(exc))
             return
         self.refresh_from_database(force_full=False)
-        self._notify_workspace_changed()
-
-    def _notify_workspace_changed(self) -> None:
-        parent = self.parent()
-        refresh = getattr(parent, "refresh_workspace", None)
-        if callable(refresh):
-            selected_node_id = self._latest_snapshot.tree_node.id if self._latest_snapshot is not None else None
-            refresh(selected_node_id=selected_node_id)
 
     def _refresh_from_timer(self) -> None:
         try:
@@ -697,6 +689,32 @@ class ChatWindow(QMainWindow):
             return
         self._apply_agent_roster_change(ordered_agent_ids, active_agent_id=agent_id)
 
+    def _respond_as_agent_in_conversation(self, agent_id: int) -> None:
+        snapshot = self._require_snapshot_for_agents()
+        if snapshot is None:
+            return
+        if self._active_stream_id is not None:
+            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
+            return
+        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
+        if agent_id not in ordered_agent_ids:
+            return
+        try:
+            prepared = self._services.chat_session_service.respond_as_agent(
+                self._conversation_id,
+                agent_id=agent_id,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Trigger Reply", str(exc))
+            return
+
+        self._active_stream_id = prepared.stream_id
+        self.refresh_from_database(force_full=False)
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
+        self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
+        self._send_button.setEnabled(False)
+        self._stop_button.setEnabled(True)
+
     def _apply_agent_roster_change(self, agent_ids: list[int], *, active_agent_id: int) -> None:
         try:
             self._services.conversation_service.set_agent_roster(
@@ -708,15 +726,14 @@ class ChatWindow(QMainWindow):
             QMessageBox.warning(self, "Unable to Update Participants", str(exc))
             return
         self.refresh_from_database(force_full=False)
-        self._notify_workspace_changed()
 
-    def _disable_global_executor_for_conversation(self, executor_key: str) -> None:
-        self._set_global_executor_enabled(executor_key, enabled=False)
+    def _disable_executor_for_conversation(self, executor_key: str) -> None:
+        self._set_executor_enabled(executor_key, enabled=False)
 
-    def _enable_global_executor_for_conversation(self, executor_key: str) -> None:
-        self._set_global_executor_enabled(executor_key, enabled=True)
+    def _enable_executor_for_conversation(self, executor_key: str) -> None:
+        self._set_executor_enabled(executor_key, enabled=True)
 
-    def _set_global_executor_enabled(self, executor_key: str, *, enabled: bool) -> None:
+    def _set_executor_enabled(self, executor_key: str, *, enabled: bool) -> None:
         snapshot = self._require_snapshot_for_agents()
         if snapshot is None:
             return
@@ -726,13 +743,13 @@ class ChatWindow(QMainWindow):
         key = str(executor_key or "").strip()
         if not key:
             return
-        disabled = {str(item or "").strip() for item in snapshot.conversation.disabled_global_executor_keys}
+        disabled = {str(item or "").strip() for item in snapshot.conversation.disabled_executor_keys}
         if enabled:
             disabled.discard(key)
         else:
             disabled.add(key)
         try:
-            self._services.conversation_service.set_disabled_global_executors(
+            self._services.conversation_service.set_disabled_executors(
                 self._conversation_id,
                 disabled_executor_keys=sorted(item for item in disabled if item),
             )
@@ -740,7 +757,6 @@ class ChatWindow(QMainWindow):
             QMessageBox.warning(self, "Unable to Update Participants", str(exc))
             return
         self.refresh_from_database(force_full=False)
-        self._notify_workspace_changed()
 
     def _require_snapshot_for_agents(self) -> "ConversationSnapshot | None":
         if self._latest_snapshot is not None:
@@ -887,18 +903,14 @@ class ChatWindow(QMainWindow):
             reason = str(data.get("reason") or "")
             if reason in {"agent_created", "agent_updated"} and self._agents_pane.isVisible():
                 self._refresh_global_agents()
-            affected_conversation_ids = {
-                int(value)
-                for value in list(data.get("conversation_ids") or [])
-                if value is not None
-            }
             if reason in {"executor_registered", "executor_unregistered"}:
-                if not affected_conversation_ids or self._conversation_id in affected_conversation_ids:
+                if self._executor_event_affects_current_conversation(data):
                     self.refresh_from_database(force_full=False)
                 return
-            if conversation_id == self._conversation_id or reason in {
-                "agent_created",
-                "agent_updated",
+            if reason in {"agent_created", "agent_updated"}:
+                self.refresh_from_database(force_full=False)
+                return
+            if conversation_id == self._conversation_id and reason in {
                 "conversation_updated",
                 "chat_prepared",
                 "chat_completed",
@@ -911,6 +923,29 @@ class ChatWindow(QMainWindow):
             return
         if event_name == "conversation.changed" and conversation_id == self._conversation_id:
             self.refresh_from_database(force_full=False)
+
+    def _executor_event_affects_current_conversation(self, data: dict[str, object]) -> bool:
+        scope = str(data.get("scope") or "").strip().lower()
+        if not scope:
+            affected_conversation_ids = {
+                int(value)
+                for value in list(data.get("conversation_ids") or [])
+                if value is not None
+            }
+            return not affected_conversation_ids or self._conversation_id in affected_conversation_ids
+        if scope == "global":
+            return True
+        target_node_id = int(data.get("target_node_id") or 0) if data.get("target_node_id") is not None else None
+        if target_node_id is None:
+            return True
+        snapshot = self._latest_snapshot
+        if snapshot is None:
+            return True
+        if scope == "conversation":
+            return snapshot.tree_node.id == target_node_id
+        if scope in {"category", "project"}:
+            return any(node.id == target_node_id for node in snapshot.path)
+        return True
 
     def _handle_chat_started(self, data: dict[str, object]) -> None:
         stream_id = str(data.get("stream_id") or "")
@@ -967,7 +1002,6 @@ class ChatWindow(QMainWindow):
             self._send_button.setEnabled(True)
             self._stop_button.setEnabled(False)
             self.refresh_from_database(force_full=False)
-            self._notify_workspace_changed()
             return
         if stream_id and self._active_stream_id is None:
             self._active_stream_id = stream_id

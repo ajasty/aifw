@@ -205,10 +205,21 @@ cd utils/openai_workspace_client
 python3 executors/file_executor.py --secure "Project / Category / Conversation"
 ```
 
-You can also target a conversation directly by ID:
+Executors can also attach higher in the workspace hierarchy so they are
+available to all descendant conversations:
+
+```bash
+python3 executors/file_executor.py "Project / Category"
+python3 executors/file_executor.py "Project"
+python3 executors/file_executor.py --global
+```
+
+You can target a specific conversation by conversation ID, or any project,
+category, or conversation by node ID:
 
 ```bash
 python3 executors/file_executor.py --conversation-id 123
+python3 executors/file_executor.py --node-id 45
 ```
 
 Safe mode is the default. If you do not pass any `--root` values, the executor
@@ -222,22 +233,22 @@ python3 executors/file_executor.py --root /workspace/project-a --root /workspace
 Unsafe mode removes root restrictions and enables `shell.exec`:
 
 ```bash
-python3 executors/file_executor.py --unsafe-full-access --conversation-id 123
+python3 executors/file_executor.py --unsafe-full-access --global
 ```
 
 To make the executor use a specific backend config file for host/port defaults:
 
 ```bash
-python3 executors/file_executor.py --config /path/to/backend-config.yaml --conversation-id 123
+python3 executors/file_executor.py --config /path/to/backend-config.yaml --node-id 45
 ```
 
 You can selectively enable extra command tools without turning on full shell
 access:
 
 ```bash
-python3 executors/file_executor.py --enable git --conversation-id 123
-python3 executors/file_executor.py --enable build --conversation-id 123
-python3 executors/file_executor.py --enable git,build --conversation-id 123
+python3 executors/file_executor.py --enable git "Project / Category / Conversation"
+python3 executors/file_executor.py --enable build "Project / Category"
+python3 executors/file_executor.py --enable git,build --global
 ```
 
 For PDF and Office document navigation with structured `document.read` results

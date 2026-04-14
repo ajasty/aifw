@@ -4,6 +4,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from .contracts import (
+    AgentAddressResult,
     AgentConsultResult,
     AgentTokenUsageSummary,
     CategorySummary,
@@ -252,7 +253,12 @@ def agent_consult_result_from_dict(data: dict[str, object]) -> AgentConsultResul
     return AgentConsultResult(**data)
 
 
+def agent_address_result_from_dict(data: dict[str, object]) -> AgentAddressResult:
+    return AgentAddressResult(**data)
+
+
 __all__ = [
+    "agent_address_result_from_dict",
     "agent_consult_result_from_dict",
     "agent_from_dict",
     "agent_instance_from_dict",

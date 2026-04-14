@@ -14,6 +14,7 @@ from models.project import Project
 from models.tree_node import TreeNode
 from render.markdown import render_markdown
 from workspace_protocol.contracts import (
+    AgentAddressResult,
     AgentConsultResult,
     CategorySummary,
     ConversationSnapshot,
@@ -26,6 +27,7 @@ from workspace_protocol.contracts import (
 
 from .connection import JSONServerConnection
 from .model_codec import (
+    agent_address_result_from_dict,
     agent_from_dict,
     agent_instance_from_dict,
     category_settings_from_dict,
@@ -341,12 +343,43 @@ class RemoteAgentService:
         )
         return AgentConsultResult(**dict(payload["consultation"]))
 
+    def address(
+        self,
+        *,
+        source_conversation_id: int,
+        target_agent_ref: str,
+        task_text: str,
+        target_conversation_id: int | None = None,
+        target_conversation_ref: str | None = None,
+        caller_agent_instance_id: int | None = None,
+    ) -> AgentAddressResult:
+        payload = self._connection.request(
+            "agents.address",
+            {
+                "source_conversation_id": source_conversation_id,
+                "target_conversation_id": target_conversation_id,
+                "target_conversation_ref": target_conversation_ref,
+                "target_agent_ref": target_agent_ref,
+                "task_text": task_text,
+                "caller_agent_instance_id": caller_agent_instance_id,
+            },
+        )
+        return agent_address_result_from_dict(dict(payload["delivery"]))
+
 
 @dataclass(slots=True)
 class RemotePreparedChatSession:
     conversation_id: int
     stream_id: str
     user_message: Message
+    assistant_message: Message
+    effective_config: EffectiveConversationConfig
+
+
+@dataclass(slots=True)
+class RemotePreparedAgentResponse:
+    conversation_id: int
+    stream_id: str
     assistant_message: Message
     effective_config: EffectiveConversationConfig
 
@@ -361,6 +394,18 @@ class RemoteChatSessionService:
             conversation_id=int(payload["conversation_id"]),
             stream_id=str(payload["stream_id"]),
             user_message=message_from_dict(dict(payload["user_message"])),
+            assistant_message=message_from_dict(dict(payload["assistant_message"])),
+            effective_config=effective_config_from_dict(dict(payload["effective_config"])),
+        )
+
+    def respond_as_agent(self, conversation_id: int, *, agent_id: int) -> RemotePreparedAgentResponse:
+        payload = self._connection.request(
+            "chat.respond_as_agent",
+            {"conversation_id": conversation_id, "agent_id": agent_id},
+        )
+        return RemotePreparedAgentResponse(
+            conversation_id=int(payload["conversation_id"]),
+            stream_id=str(payload["stream_id"]),
             assistant_message=message_from_dict(dict(payload["assistant_message"])),
             effective_config=effective_config_from_dict(dict(payload["effective_config"])),
         )
@@ -485,15 +530,21 @@ class RemoteConversationService:
         )
         return [agent_instance_from_dict(item) for item in payload.get("agent_instances", [])]
 
-    def set_disabled_global_executors(self, conversation_id: int, *, disabled_executor_keys: list[str]) -> Conversation:
+    def set_disabled_executors(self, conversation_id: int, *, disabled_executor_keys: list[str]) -> Conversation:
         payload = self._connection.request(
-            "conversation.set_disabled_global_executors",
+            "conversation.set_disabled_executors",
             {
                 "conversation_id": conversation_id,
                 "disabled_executor_keys": list(disabled_executor_keys),
             },
         )
         return conversation_from_dict(dict(payload["conversation"]))
+
+    def set_disabled_global_executors(self, conversation_id: int, *, disabled_executor_keys: list[str]) -> Conversation:
+        return self.set_disabled_executors(
+            conversation_id,
+            disabled_executor_keys=disabled_executor_keys,
+        )
 
     def auto_title_from_first_user_message(self, conversation_id: int, user_text: str) -> Conversation:
         snapshot = self.get_snapshot(conversation_id)

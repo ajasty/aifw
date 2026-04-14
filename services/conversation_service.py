@@ -297,6 +297,8 @@ class ConversationService:
         return {
             "id": message.id,
             "role": message.role,
+            "visual_role": self._message_visual_role(message),
+            "display_role": self._message_display_role(message),
             "status": message.status,
             "created_at": message.created_at,
             "updated_at": message.updated_at,
@@ -320,7 +322,7 @@ class ConversationService:
         temperature_override: float | None,
         apply_global_agent_instructions: bool,
         allow_remote_file_tools: bool | None = None,
-        disabled_global_executor_keys: list[str] | None = None,
+        disabled_executor_keys: list[str] | None = None,
     ) -> Conversation:
         current = self._require_conversation(conversation_id)
         updated = self._conversation_repository.update_settings(
@@ -338,13 +340,14 @@ class ConversationService:
                 else allow_remote_file_tools
             ),
             apply_global_agent_instructions=apply_global_agent_instructions,
-            disabled_global_executor_keys=(
-                current.disabled_global_executor_keys
-                if disabled_global_executor_keys is None
-                else disabled_global_executor_keys
+            disabled_executor_keys=(
+                current.disabled_executor_keys
+                if disabled_executor_keys is None
+                else disabled_executor_keys
             ),
         )
-        self._tree_repository.update_title(updated.tree_node_id, updated.title)
+        if updated.title != current.title:
+            self._tree_repository.update_title(updated.tree_node_id, updated.title)
         effective = self.get_effective_conversation_config(conversation_id, conversation=updated)
         self._conversation_repository.update_effective_config_cache(
             conversation_id,
@@ -353,15 +356,15 @@ class ConversationService:
         )
         return self._conversation_repository.get(conversation_id) or updated
 
-    def update_disabled_global_executor_keys(
+    def update_disabled_executor_keys(
         self,
         conversation_id: int,
-        disabled_global_executor_keys: list[str],
+        disabled_executor_keys: list[str],
     ) -> Conversation:
         current = self._require_conversation(conversation_id)
-        updated = self._conversation_repository.update_disabled_global_executor_keys(
+        updated = self._conversation_repository.update_disabled_executor_keys(
             conversation_id,
-            disabled_global_executor_keys,
+            disabled_executor_keys,
         )
         effective = self.get_effective_conversation_config(conversation_id, conversation=updated)
         self._conversation_repository.update_effective_config_cache(
@@ -369,7 +372,6 @@ class ConversationService:
             model=effective.model,
             instruction_text=effective.instruction_text,
         )
-        self._tree_repository.update_title(updated.tree_node_id, updated.title or current.title)
         return self._conversation_repository.get(conversation_id) or updated
 
     def get_path(self, conversation_id: int) -> list[TreeNode]:
@@ -644,6 +646,25 @@ class ConversationService:
         if total:
             parts.append(f"total {total}")
         return " · ".join(parts)
+
+    @staticmethod
+    def _message_visual_role(message: Message) -> str:
+        structured = dict(message.content_structured_json or {})
+        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+        if participant_kind == "human":
+            return "user"
+        if participant_kind == "agent":
+            return "assistant"
+        return message.role
+
+    @classmethod
+    def _message_display_role(cls, message: Message) -> str:
+        participant_kind, _ = cls._participant_identity(message)
+        if participant_kind == "human":
+            return "Human"
+        if participant_kind == "agent":
+            return "Agent"
+        return str(message.role or "message").capitalize()
 
     @staticmethod
     def _connected_executor_tools(executors: list[ExecutorRegistration]) -> list[str]:
@@ -1077,7 +1098,7 @@ class ConversationService:
             [
                 "Conversation participant identities:",
                 f"- Human participant: {human_name or 'User'}",
-                "- Agent participants: assistant messages marked as agents were authored by named conversation agents.",
+                "- Messages can identify either human or agent participants; use those participant labels instead of assuming all user turns are human.",
                 f"- You are currently responding as the agent '{active_agent_name}'.",
                 "- Use these participant labels to distinguish human input from prior agent-authored turns.",
             ]
