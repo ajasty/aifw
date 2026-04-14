@@ -1,0 +1,28 @@
+# Example config for executors/email_executor.py
+
+imap:
+  host: "imap.example.com"
+  port: 993
+  security: "ssl"
+
+smtp:
+  host: "smtp.example.com"
+  port: 465
+  security: "ssl"
+
+auth:
+  username: "you@example.com"
+  password: "app-password-or-token"
+
+identity:
+  from_email: "you@example.com"
+  from_name: "Your Name"
+  reply_to: ""
+
+defaults:
+  mailbox: "INBOX"
+  sent_mailbox: "Sent"
+  list_limit: 25
+  body_limit_chars: 20000
+  attachment_limit_bytes: 65536
+  save_sent_copy: true

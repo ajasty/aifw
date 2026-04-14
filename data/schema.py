@@ -1,0 +1,702 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+
+SQLITE_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    default_model TEXT NULL,
+    default_response_profile TEXT NULL,
+    default_reasoning_effort TEXT NULL,
+    instruction_text TEXT NOT NULL DEFAULT '',
+    default_temperature REAL NULL,
+    inherit_by_default INTEGER NOT NULL DEFAULT 1,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tree_nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    parent_id INTEGER NULL,
+    node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation')),
+    title TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY(parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    tree_node_id INTEGER NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    model_override TEXT NULL,
+    response_profile_override TEXT NULL,
+    reasoning_effort_override TEXT NULL,
+    instruction_override TEXT NULL,
+    temperature_override REAL NULL,
+    inherits_project_defaults INTEGER NOT NULL DEFAULT 1,
+    allow_remote_file_tools INTEGER NOT NULL DEFAULT 0,
+    apply_global_agent_instructions INTEGER NOT NULL DEFAULT 0,
+    disabled_global_executor_keys_json TEXT NOT NULL DEFAULT '[]',
+    remote_conversation_id TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY(tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    model TEXT NULL,
+    response_profile TEXT NULL,
+    reasoning_effort TEXT NULL,
+    instruction_text TEXT NOT NULL DEFAULT '',
+    instruction_mode TEXT NOT NULL DEFAULT 'append' CHECK(instruction_mode IN ('override', 'append')),
+    temperature REAL NULL,
+    builtin_key TEXT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_agents_builtin_key
+ON agents(builtin_key);
+
+CREATE TABLE IF NOT EXISTS agent_instances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    agent_id INTEGER NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    openai_response_id TEXT NULL,
+    state_json TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE,
+    UNIQUE(conversation_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('system', 'user', 'assistant', 'tool')),
+    content_markdown TEXT NOT NULL DEFAULT '',
+    agent_instance_id INTEGER NULL,
+    agent_name_snapshot TEXT NULL,
+    content_structured_json TEXT NULL,
+    status TEXT NOT NULL CHECK(status IN ('complete', 'streaming', 'error')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS change_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_server_id TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'claimed', 'complete', 'error', 'timed_out', 'cancelled')),
+    requested_by_client_id TEXT NULL,
+    request_message_id INTEGER NULL,
+    assistant_message_id INTEGER NULL,
+    claimed_by_client_id TEXT NULL,
+    claimed_by_name TEXT NULL,
+    claimed_by_unsafe INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NULL,
+    error_text TEXT NULL,
+    lease_expires_at TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(request_message_id) REFERENCES messages(id) ON DELETE SET NULL,
+    FOREIGN KEY(assistant_message_id) REFERENCES messages(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tree_nodes_project_parent_order
+ON tree_nodes(project_id, parent_id, sort_order, id);
+
+CREATE INDEX IF NOT EXISTS idx_tree_nodes_type
+ON tree_nodes(node_type);
+
+CREATE INDEX IF NOT EXISTS idx_projects_archived
+ON projects(archived, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_conversations_project_archived
+ON conversations(project_id, archived, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_agents_archived
+ON agents(archived, updated_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_instances_conversation_order
+ON agent_instances(conversation_id, sort_order, id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_instances_active
+ON agent_instances(conversation_id, is_active, id);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
+ON messages(conversation_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_app_settings_updated
+ON app_settings(updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_change_events_created
+ON change_events(created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_tool_requests_conversation_status
+ON tool_requests(conversation_id, status, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_tool_requests_claimed
+ON tool_requests(claimed_by_client_id, status, lease_expires_at, id);
+"""
+
+
+MYSQL_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS projects (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        description LONGTEXT NULL,
+        default_model VARCHAR(255) NULL,
+        default_response_profile VARCHAR(64) NULL,
+        default_reasoning_effort VARCHAR(64) NULL,
+        instruction_text LONGTEXT NULL,
+        default_temperature DOUBLE NULL,
+        inherit_by_default TINYINT(1) NOT NULL DEFAULT 1,
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tree_nodes (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        project_id BIGINT NOT NULL,
+        parent_id BIGINT NULL,
+        node_type VARCHAR(32) NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        sort_order BIGINT NOT NULL DEFAULT 0,
+        metadata_json LONGTEXT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_tree_nodes_project
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+        CONSTRAINT fk_tree_nodes_parent
+            FOREIGN KEY (parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversations (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        project_id BIGINT NOT NULL,
+        tree_node_id BIGINT NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        model VARCHAR(255) NOT NULL DEFAULT '',
+        system_prompt LONGTEXT NULL,
+        model_override VARCHAR(255) NULL,
+        response_profile_override VARCHAR(64) NULL,
+        reasoning_effort_override VARCHAR(64) NULL,
+        instruction_override LONGTEXT NULL,
+        temperature_override DOUBLE NULL,
+        inherits_project_defaults TINYINT(1) NOT NULL DEFAULT 1,
+        allow_remote_file_tools TINYINT(1) NOT NULL DEFAULT 0,
+        apply_global_agent_instructions TINYINT(1) NOT NULL DEFAULT 0,
+        disabled_global_executor_keys_json LONGTEXT NULL,
+        remote_conversation_id VARCHAR(255) NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        UNIQUE KEY uq_conversations_tree_node_id (tree_node_id),
+        CONSTRAINT fk_conversations_project
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversations_tree_node
+            FOREIGN KEY (tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agents (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        description LONGTEXT NULL,
+        model VARCHAR(255) NULL,
+        response_profile VARCHAR(64) NULL,
+        reasoning_effort VARCHAR(64) NULL,
+        instruction_text LONGTEXT NULL,
+        instruction_mode VARCHAR(32) NOT NULL DEFAULT 'append',
+        temperature DOUBLE NULL,
+        builtin_key VARCHAR(128) NULL,
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_agents_builtin_key (builtin_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_instances (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT NOT NULL,
+        agent_id BIGINT NOT NULL,
+        sort_order BIGINT NOT NULL DEFAULT 0,
+        is_active TINYINT(1) NOT NULL DEFAULT 0,
+        openai_response_id VARCHAR(255) NULL,
+        state_json LONGTEXT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_agent_instances_conversation_agent (conversation_id, agent_id),
+        CONSTRAINT fk_agent_instances_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_instances_agent
+            FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT NOT NULL,
+        role VARCHAR(32) NOT NULL,
+        content_markdown LONGTEXT NULL,
+        agent_instance_id BIGINT NULL,
+        agent_name_snapshot VARCHAR(255) NULL,
+        content_structured_json LONGTEXT NULL,
+        status VARCHAR(32) NOT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_messages_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS app_settings (
+        `key` VARCHAR(191) NOT NULL PRIMARY KEY,
+        value_json LONGTEXT NOT NULL,
+        updated_at VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS change_events (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        origin_server_id VARCHAR(64) NOT NULL,
+        event_name VARCHAR(128) NOT NULL,
+        payload_json LONGTEXT NOT NULL,
+        created_at VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tool_requests (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT NOT NULL,
+        tool_name VARCHAR(191) NOT NULL,
+        arguments_json LONGTEXT NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        requested_by_client_id VARCHAR(64) NULL,
+        request_message_id BIGINT NULL,
+        assistant_message_id BIGINT NULL,
+        claimed_by_client_id VARCHAR(64) NULL,
+        claimed_by_name VARCHAR(191) NULL,
+        claimed_by_unsafe TINYINT(1) NOT NULL DEFAULT 0,
+        result_json LONGTEXT NULL,
+        error_text LONGTEXT NULL,
+        lease_expires_at VARCHAR(64) NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_tool_requests_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_tool_requests_request_message
+            FOREIGN KEY (request_message_id) REFERENCES messages(id) ON DELETE SET NULL,
+        CONSTRAINT fk_tool_requests_assistant_message
+            FOREIGN KEY (assistant_message_id) REFERENCES messages(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+]
+
+MYSQL_INDEX_STATEMENTS = {
+    "idx_tree_nodes_project_parent_order": "CREATE INDEX idx_tree_nodes_project_parent_order ON tree_nodes(project_id, parent_id, sort_order, id)",
+    "idx_tree_nodes_type": "CREATE INDEX idx_tree_nodes_type ON tree_nodes(node_type)",
+    "idx_projects_archived": "CREATE INDEX idx_projects_archived ON projects(archived, updated_at)",
+    "idx_conversations_project_archived": "CREATE INDEX idx_conversations_project_archived ON conversations(project_id, archived, updated_at)",
+    "idx_agents_archived": "CREATE INDEX idx_agents_archived ON agents(archived, updated_at, id)",
+    "idx_agent_instances_conversation_order": "CREATE INDEX idx_agent_instances_conversation_order ON agent_instances(conversation_id, sort_order, id)",
+    "idx_agent_instances_active": "CREATE INDEX idx_agent_instances_active ON agent_instances(conversation_id, is_active, id)",
+    "idx_messages_conversation_created": "CREATE INDEX idx_messages_conversation_created ON messages(conversation_id, created_at, id)",
+    "idx_app_settings_updated": "CREATE INDEX idx_app_settings_updated ON app_settings(updated_at)",
+    "idx_change_events_created": "CREATE INDEX idx_change_events_created ON change_events(created_at, id)",
+    "idx_tool_requests_conversation_status": "CREATE INDEX idx_tool_requests_conversation_status ON tool_requests(conversation_id, status, created_at, id)",
+    "idx_tool_requests_claimed": "CREATE INDEX idx_tool_requests_claimed ON tool_requests(claimed_by_client_id, status, lease_expires_at, id)",
+}
+
+SCHEMA_SQL = SQLITE_SCHEMA_SQL
+
+
+def apply_schema(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        conn.executescript(SQLITE_SCHEMA_SQL)
+        return
+
+    for statement in MYSQL_SCHEMA_STATEMENTS:
+        conn.execute(statement)
+    for index_name, statement in MYSQL_INDEX_STATEMENTS.items():
+        _ensure_mysql_index(conn, index_name=index_name, create_statement=statement)
+
+
+def migrate_schema(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        _ensure_sqlite_column(conn, "projects", "description", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "projects", "default_model", "TEXT NULL")
+        _ensure_sqlite_column(conn, "projects", "default_response_profile", "TEXT NULL")
+        _ensure_sqlite_column(conn, "projects", "default_reasoning_effort", "TEXT NULL")
+        _ensure_sqlite_column(conn, "projects", "instruction_text", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "projects", "default_temperature", "REAL NULL")
+        _ensure_sqlite_column(conn, "projects", "inherit_by_default", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_sqlite_column(conn, "projects", "archived", "INTEGER NOT NULL DEFAULT 0")
+
+        _ensure_sqlite_column(conn, "conversations", "model", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "conversations", "system_prompt", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "conversations", "model_override", "TEXT NULL")
+        _ensure_sqlite_column(conn, "conversations", "response_profile_override", "TEXT NULL")
+        _ensure_sqlite_column(conn, "conversations", "reasoning_effort_override", "TEXT NULL")
+        _ensure_sqlite_column(conn, "conversations", "instruction_override", "TEXT NULL")
+        _ensure_sqlite_column(conn, "conversations", "temperature_override", "REAL NULL")
+        _ensure_sqlite_column(conn, "conversations", "inherits_project_defaults", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_sqlite_column(conn, "conversations", "allow_remote_file_tools", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "conversations", "apply_global_agent_instructions", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "conversations", "disabled_global_executor_keys_json", "TEXT NOT NULL DEFAULT '[]'")
+
+        _ensure_sqlite_column(conn, "agents", "description", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "agents", "model", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agents", "response_profile", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agents", "reasoning_effort", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agents", "instruction_text", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "agents", "instruction_mode", "TEXT NOT NULL DEFAULT 'append'")
+        _ensure_sqlite_column(conn, "agents", "temperature", "REAL NULL")
+        _ensure_sqlite_column(conn, "agents", "builtin_key", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agents", "archived", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "agents", "created_at", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "agents", "updated_at", "TEXT NOT NULL DEFAULT ''")
+
+        _ensure_sqlite_column(conn, "agent_instances", "conversation_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "agent_instances", "agent_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "agent_instances", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "agent_instances", "is_active", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "agent_instances", "openai_response_id", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agent_instances", "state_json", "TEXT NULL")
+        _ensure_sqlite_column(conn, "agent_instances", "created_at", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "agent_instances", "updated_at", "TEXT NOT NULL DEFAULT ''")
+
+        _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
+
+        _ensure_sqlite_column(conn, "tool_requests", "conversation_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "tool_requests", "tool_name", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "tool_requests", "arguments_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_sqlite_column(conn, "tool_requests", "status", "TEXT NOT NULL DEFAULT 'pending'")
+        _ensure_sqlite_column(conn, "tool_requests", "requested_by_client_id", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "request_message_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "assistant_message_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "claimed_by_client_id", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "claimed_by_name", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "claimed_by_unsafe", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "tool_requests", "result_json", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "error_text", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "lease_expires_at", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tool_requests", "created_at", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "tool_requests", "updated_at", "TEXT NOT NULL DEFAULT ''")
+    else:
+        _ensure_mysql_column(conn, "change_events", "origin_server_id", "VARCHAR(64) NOT NULL")
+        _ensure_mysql_column(conn, "change_events", "event_name", "VARCHAR(128) NOT NULL")
+        _ensure_mysql_column(conn, "change_events", "payload_json", "LONGTEXT NOT NULL")
+        _ensure_mysql_column(conn, "change_events", "created_at", "VARCHAR(64) NOT NULL")
+
+        _ensure_mysql_column(conn, "projects", "description", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "projects", "default_model", "VARCHAR(255) NULL")
+        _ensure_mysql_column(conn, "projects", "default_response_profile", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "projects", "default_reasoning_effort", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "projects", "instruction_text", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "projects", "default_temperature", "DOUBLE NULL")
+        _ensure_mysql_column(conn, "projects", "inherit_by_default", "TINYINT(1) NOT NULL DEFAULT 1")
+        _ensure_mysql_column(conn, "projects", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
+
+        _ensure_mysql_column(conn, "conversations", "model", "VARCHAR(255) NOT NULL DEFAULT ''")
+        _ensure_mysql_column(conn, "conversations", "system_prompt", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "conversations", "model_override", "VARCHAR(255) NULL")
+        _ensure_mysql_column(conn, "conversations", "response_profile_override", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "conversations", "reasoning_effort_override", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "conversations", "instruction_override", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "conversations", "temperature_override", "DOUBLE NULL")
+        _ensure_mysql_column(conn, "conversations", "inherits_project_defaults", "TINYINT(1) NOT NULL DEFAULT 1")
+        _ensure_mysql_column(conn, "conversations", "allow_remote_file_tools", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "conversations", "apply_global_agent_instructions", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "conversations", "disabled_global_executor_keys_json", "LONGTEXT NULL")
+
+        _ensure_mysql_column(conn, "agents", "description", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "agents", "model", "VARCHAR(255) NULL")
+        _ensure_mysql_column(conn, "agents", "response_profile", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "agents", "reasoning_effort", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "agents", "instruction_text", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "agents", "instruction_mode", "VARCHAR(32) NOT NULL DEFAULT 'append'")
+        _ensure_mysql_column(conn, "agents", "temperature", "DOUBLE NULL")
+        _ensure_mysql_column(conn, "agents", "builtin_key", "VARCHAR(128) NULL")
+        _ensure_mysql_column(conn, "agents", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "agents", "created_at", "VARCHAR(64) NOT NULL")
+        _ensure_mysql_column(conn, "agents", "updated_at", "VARCHAR(64) NOT NULL")
+
+        _ensure_mysql_column(conn, "agent_instances", "conversation_id", "BIGINT NOT NULL")
+        _ensure_mysql_column(conn, "agent_instances", "agent_id", "BIGINT NOT NULL")
+        _ensure_mysql_column(conn, "agent_instances", "sort_order", "BIGINT NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "agent_instances", "is_active", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "agent_instances", "openai_response_id", "VARCHAR(255) NULL")
+        _ensure_mysql_column(conn, "agent_instances", "state_json", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "agent_instances", "created_at", "VARCHAR(64) NOT NULL")
+        _ensure_mysql_column(conn, "agent_instances", "updated_at", "VARCHAR(64) NOT NULL")
+
+        _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
+
+        _ensure_mysql_column(conn, "tool_requests", "conversation_id", "BIGINT NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "tool_name", "VARCHAR(191) NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "arguments_json", "LONGTEXT NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "status", "VARCHAR(32) NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "requested_by_client_id", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "tool_requests", "request_message_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "assistant_message_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "claimed_by_client_id", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "tool_requests", "claimed_by_name", "VARCHAR(191) NULL")
+        _ensure_mysql_column(conn, "tool_requests", "claimed_by_unsafe", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "tool_requests", "result_json", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "error_text", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "lease_expires_at", "VARCHAR(64) NULL")
+        _ensure_mysql_column(conn, "tool_requests", "created_at", "VARCHAR(64) NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "updated_at", "VARCHAR(64) NOT NULL")
+        for index_name in (
+            "idx_change_events_created",
+            "idx_agents_archived",
+            "idx_agent_instances_conversation_order",
+            "idx_agent_instances_active",
+        ):
+            _ensure_mysql_index(
+                conn,
+                index_name=index_name,
+                create_statement=MYSQL_INDEX_STATEMENTS[index_name],
+            )
+
+    columns = _table_columns(conn, "conversations", backend=backend)
+    if {"model", "system_prompt", "model_override", "instruction_override", "inherits_project_defaults"}.issubset(columns):
+        conn.execute(
+            """
+            UPDATE conversations
+            SET
+                model_override = CASE
+                    WHEN (model_override IS NULL OR model_override = '') THEN NULLIF(model, '')
+                    ELSE model_override
+                END,
+                instruction_override = CASE
+                    WHEN (instruction_override IS NULL OR instruction_override = '') THEN NULLIF(system_prompt, '')
+                    ELSE instruction_override
+                END,
+                inherits_project_defaults = CASE
+                    WHEN inherits_project_defaults = 1
+                         AND (
+                             ((model_override IS NULL OR model_override = '') AND NULLIF(model, '') IS NOT NULL)
+                             OR ((instruction_override IS NULL OR instruction_override = '') AND NULLIF(system_prompt, '') IS NOT NULL)
+                         )
+                    THEN 0
+                    ELSE inherits_project_defaults
+                END
+            """
+        )
+    if "disabled_global_executor_keys_json" in columns:
+        conn.execute(
+            """
+            UPDATE conversations
+            SET disabled_global_executor_keys_json = '[]'
+            WHERE disabled_global_executor_keys_json IS NULL OR disabled_global_executor_keys_json = ''
+            """
+        )
+
+    default_agent_id = _ensure_builtin_default_agent(conn)
+    _ensure_agent_instances(conn, default_agent_id=default_agent_id)
+
+
+def _ensure_sqlite_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
+    if column_name in _table_columns(conn, table_name, backend="sqlite"):
+        return
+    conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+
+
+def _ensure_mysql_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
+    if column_name in _table_columns(conn, table_name, backend="mysql"):
+        return
+    conn.execute(
+        f"ALTER TABLE {_quote_mysql_identifier(table_name)} "
+        f"ADD COLUMN {_quote_mysql_identifier(column_name)} {definition}"
+    )
+
+
+def _ensure_mysql_index(conn: object, *, index_name: str, create_statement: str) -> None:
+    row = conn.execute(
+        """
+        SELECT INDEX_NAME AS name
+        FROM information_schema.statistics
+        WHERE table_schema = DATABASE() AND index_name = ?
+        LIMIT 1
+        """,
+        (index_name,),
+    ).fetchone()
+    if row is None:
+        conn.execute(create_statement)
+
+
+def _ensure_builtin_default_agent(conn: object) -> int:
+    row = conn.execute(
+        """
+        SELECT id
+        FROM agents
+        WHERE builtin_key = ?
+        ORDER BY id ASC
+        LIMIT 1
+        """,
+        ("default",),
+    ).fetchone()
+    if row is not None:
+        return int(row["id"])
+
+    timestamp = _migration_timestamp()
+    cursor = conn.execute(
+        """
+        INSERT INTO agents (
+            name, description, model, response_profile, reasoning_effort,
+            instruction_text, instruction_mode, temperature, builtin_key, archived,
+            created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "Default",
+            "Uses the conversation's inherited or legacy base configuration.",
+            None,
+            None,
+            None,
+            "",
+            "append",
+            None,
+            "default",
+            0,
+            timestamp,
+            timestamp,
+        ),
+    )
+    return int(cursor.lastrowid)
+
+
+def _ensure_agent_instances(conn: object, *, default_agent_id: int) -> None:
+    conversations = conn.execute(
+        """
+        SELECT id, remote_conversation_id, created_at, updated_at
+        FROM conversations
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    for row in conversations:
+        conversation_id = int(row["id"])
+        remote_response_id = _clean_optional_text(row["remote_conversation_id"])
+        instances = conn.execute(
+            """
+            SELECT id, is_active, openai_response_id
+            FROM agent_instances
+            WHERE conversation_id = ?
+            ORDER BY sort_order ASC, id ASC
+            """,
+            (conversation_id,),
+        ).fetchall()
+        if not instances:
+            timestamp = _clean_optional_text(row["updated_at"]) or _clean_optional_text(row["created_at"]) or _migration_timestamp()
+            conn.execute(
+                """
+                INSERT INTO agent_instances (
+                    conversation_id, agent_id, sort_order, is_active, openai_response_id, state_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (conversation_id, default_agent_id, 0, 1, remote_response_id, None, timestamp, timestamp),
+            )
+            continue
+
+        active_instances = [item for item in instances if bool(item["is_active"])]
+        if not active_instances:
+            first_instance_id = int(instances[0]["id"])
+            conn.execute(
+                "UPDATE agent_instances SET is_active = 1 WHERE id = ?",
+                (first_instance_id,),
+            )
+            active_instances = [instances[0]]
+
+        if remote_response_id and not any(_clean_optional_text(item["openai_response_id"]) for item in instances):
+            active_instance_id = int(active_instances[0]["id"])
+            conn.execute(
+                """
+                UPDATE agent_instances
+                SET openai_response_id = ?
+                WHERE id = ?
+                """,
+                (remote_response_id, active_instance_id),
+            )
+
+
+def _migration_timestamp() -> str:
+    return datetime.now(tz=UTC).isoformat(timespec="milliseconds")
+
+
+def _clean_optional_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _table_columns(conn: object, table_name: str, *, backend: str) -> set[str]:
+    if backend == "sqlite":
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT COLUMN_NAME AS name
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = ?
+            """,
+            (table_name,),
+        ).fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def _quote_mysql_identifier(value: str) -> str:
+    escaped = value.replace("`", "``")
+    return f"`{escaped}`"

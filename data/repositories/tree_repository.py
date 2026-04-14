@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from data.db import Database, utc_now
+from models.tree_node import TreeNode
+
+
+class TreeRepository:
+    def __init__(self, database: Database) -> None:
+        self._database = database
+
+    def list_all(self, *, include_archived_conversations: bool = False) -> list[TreeNode]:
+        query = """
+            SELECT tn.*
+            FROM tree_nodes tn
+            LEFT JOIN conversations c ON c.tree_node_id = tn.id
+            WHERE (? = 1)
+               OR tn.node_type != 'conversation'
+               OR COALESCE(c.archived, 0) = 0
+            ORDER BY
+                CASE tn.node_type WHEN 'project' THEN 0 ELSE 1 END,
+                tn.project_id,
+                COALESCE(tn.parent_id, 0),
+                tn.sort_order,
+                tn.id
+        """
+        with self._database.connection() as conn:
+            rows = conn.execute(query, (1 if include_archived_conversations else 0,)).fetchall()
+        return [self._row_to_node(row) for row in rows]
+
+    def get(self, node_id: int) -> TreeNode | None:
+        with self._database.connection() as conn:
+            row = conn.execute("SELECT * FROM tree_nodes WHERE id = ?", (node_id,)).fetchone()
+        return self._row_to_node(row) if row else None
+
+    def get_project_root(self, project_id: int) -> TreeNode | None:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM tree_nodes
+                WHERE project_id = ? AND node_type = 'project'
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+        return self._row_to_node(row) if row else None
+
+    def create(
+        self,
+        *,
+        project_id: int,
+        parent_id: int | None,
+        node_type: str,
+        title: str,
+        metadata_json: dict[str, Any] | None = None,
+    ) -> TreeNode:
+        timestamp = utc_now()
+        sort_order = self.next_sort_order(project_id=project_id, parent_id=parent_id)
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO tree_nodes (
+                    project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    parent_id,
+                    node_type,
+                    title,
+                    sort_order,
+                    json.dumps(metadata_json or {}, sort_keys=True),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            node_id = int(cursor.lastrowid)
+            row = conn.execute("SELECT * FROM tree_nodes WHERE id = ?", (node_id,)).fetchone()
+        return self._row_to_node(row)
+
+    def update_title(self, node_id: int, title: str) -> TreeNode:
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            conn.execute(
+                "UPDATE tree_nodes SET title = ?, updated_at = ? WHERE id = ?",
+                (title, timestamp, node_id),
+            )
+            row = conn.execute("SELECT * FROM tree_nodes WHERE id = ?", (node_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Tree node {node_id} was not found")
+        return self._row_to_node(row)
+
+    def update_metadata(self, node_id: int, metadata_json: dict[str, Any]) -> TreeNode:
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            conn.execute(
+                "UPDATE tree_nodes SET metadata_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(metadata_json or {}, sort_keys=True), timestamp, node_id),
+            )
+            row = conn.execute("SELECT * FROM tree_nodes WHERE id = ?", (node_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Tree node {node_id} was not found")
+        return self._row_to_node(row)
+
+    def update_parent(self, node_id: int, parent_id: int | None) -> TreeNode:
+        node = self.get(node_id)
+        if node is None:
+            raise LookupError(f"Tree node {node_id} was not found")
+        timestamp = utc_now()
+        sort_order = self.next_sort_order(project_id=node.project_id, parent_id=parent_id)
+        with self._database.connection() as conn:
+            conn.execute(
+                """
+                UPDATE tree_nodes
+                SET parent_id = ?, sort_order = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (parent_id, sort_order, timestamp, node_id),
+            )
+            row = conn.execute("SELECT * FROM tree_nodes WHERE id = ?", (node_id,)).fetchone()
+        return self._row_to_node(row)
+
+    def delete_subtree(self, node_id: int) -> None:
+        with self._database.connection() as conn:
+            conn.execute("DELETE FROM tree_nodes WHERE id = ?", (node_id,))
+
+    def next_sort_order(self, *, project_id: int, parent_id: int | None) -> int:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(sort_order), -1) AS max_sort
+                FROM tree_nodes
+                WHERE project_id = ?
+                  AND ((parent_id IS NULL AND ? IS NULL) OR parent_id = ?)
+                """,
+                (project_id, parent_id, parent_id),
+            ).fetchone()
+        max_sort = int(row["max_sort"]) if row and row["max_sort"] is not None else -1
+        return max_sort + 1
+
+    def get_state_summary(self, *, include_archived_conversations: bool = False) -> tuple[int, str]:
+        query = """
+            SELECT COUNT(*) AS item_count, COALESCE(MAX(tn.updated_at), '') AS max_updated_at
+            FROM tree_nodes tn
+            LEFT JOIN conversations c ON c.tree_node_id = tn.id
+            WHERE (? = 1)
+               OR tn.node_type != 'conversation'
+               OR COALESCE(c.archived, 0) = 0
+        """
+        with self._database.connection() as conn:
+            row = conn.execute(query, (1 if include_archived_conversations else 0,)).fetchone()
+        if row is None:
+            return 0, ""
+        return int(row["item_count"] or 0), str(row["max_updated_at"] or "")
+
+    @staticmethod
+    def _row_to_node(row: sqlite3.Row) -> TreeNode:
+        metadata = json.loads(row["metadata_json"] or "{}")
+        return TreeNode(
+            id=int(row["id"]),
+            project_id=int(row["project_id"]),
+            parent_id=int(row["parent_id"]) if row["parent_id"] is not None else None,
+            node_type=str(row["node_type"]),
+            title=str(row["title"]),
+            sort_order=int(row["sort_order"]),
+            metadata_json=metadata,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' qrc: data:;" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Transcript</title>
+    <link rel="stylesheet" href="chat.css" />
+  </head>
+  <body data-theme="dark">
+    <main id="app-shell">
+      <section id="transcript" aria-live="polite"></section>
+    </main>
+    <aside id="chat-minimap" aria-label="Transcript minimap">
+      <div id="chat-minimap-track" title="Click to scroll the transcript">
+        <div id="chat-minimap-content"></div>
+        <div id="chat-minimap-viewport"></div>
+      </div>
+    </aside>
+    <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+    <script src="chat.js"></script>
+  </body>
+</html>

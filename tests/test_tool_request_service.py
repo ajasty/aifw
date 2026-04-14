@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import unittest
+
+from services.tool_request_service import ToolRequestService
+from workspace_protocol.entities import Conversation, ExecutorRegistration, ToolRequest
+
+
+class _ConversationRepositoryStub:
+    def __init__(self, conversation: Conversation | None = None) -> None:
+        self._conversation = conversation
+
+    def get(self, conversation_id: int) -> Conversation | None:
+        if self._conversation is None:
+            return None
+        if self._conversation.id != conversation_id:
+            return None
+        return self._conversation
+
+
+class ToolRequestServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.conversation = Conversation(
+            id=21,
+            project_id=1,
+            tree_node_id=21,
+            title="mvls",
+            model_override=None,
+            response_profile_override=None,
+            reasoning_effort_override=None,
+            instruction_override=None,
+            temperature_override=None,
+            inherits_project_defaults=True,
+            allow_remote_file_tools=False,
+            apply_global_agent_instructions=False,
+            disabled_global_executor_keys=[],
+            remote_conversation_id=None,
+            created_at="",
+            updated_at="",
+            archived=False,
+        )
+        self.service = ToolRequestService(None, _ConversationRepositoryStub(self.conversation))  # type: ignore[arg-type]
+
+    def test_executor_request_mismatch_reason_reports_root_violation(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="executor-1",
+            name="arch",
+            conversation_ids=[21],
+            allowed_roots=["/mnt/vent/Work/src/linux"],
+            unsafe_full_access=False,
+            supported_tools=["file.read"],
+        )
+
+        mismatch = self.service.executor_request_mismatch_reason(
+            registration,
+            "file.read",
+            {"path": "/tmp/outside-root.txt"},
+        )
+
+        self.assertIsNotNone(mismatch)
+        self.assertIn("outside the allowed roots", mismatch or "")
+
+    def test_claim_failure_message_includes_current_owner(self) -> None:
+        tool_request = ToolRequest(
+            id=416,
+            conversation_id=21,
+            tool_name="file.read",
+            status="claimed",
+            claimed_by_client_id="other-client",
+            claimed_by_name="other-executor",
+        )
+
+        message = self.service._claim_failure_message(
+            tool_request_id=416,
+            current=tool_request,
+            client_id="executor-1",
+        )
+
+        self.assertIn("already claimed", message)
+        self.assertIn("other-executor", message)
+
+    def test_submit_failure_message_includes_terminal_status(self) -> None:
+        tool_request = ToolRequest(
+            id=417,
+            conversation_id=21,
+            tool_name="file.read",
+            status="error",
+            error_text="Path '/' is outside the allowed roots for executor 'arch'.",
+        )
+
+        message = self.service._submit_failure_message(
+            tool_request_id=417,
+            current=tool_request,
+            client_id="executor-1",
+            action="submit an error",
+        )
+
+        self.assertIn("is error", message)
+        self.assertIn("outside the allowed roots", message)
+
+    def test_empty_supported_tools_do_not_imply_git_or_build_capabilities(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="executor-1",
+            name="arch",
+            conversation_ids=[21],
+            allowed_roots=["/mnt/vent/Work/src/linux"],
+            unsafe_full_access=False,
+            supported_tools=[],
+        )
+
+        self.assertFalse(self.service.executor_supports_tool(registration, "git.exec"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "build.exec"))
+
+    def test_global_executor_matches_conversation_when_not_disabled(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="memory-client",
+            name="Memory",
+            conversation_ids=[],
+            allowed_roots=["/tmp/memory"],
+            scope="global",
+            executor_key="memory",
+            supported_tools=["memory.lookup"],
+        )
+
+        self.assertTrue(self.service.executor_matches_conversation(registration, 21))
+
+    def test_global_executor_is_blocked_when_disabled_for_conversation(self) -> None:
+        self.conversation.disabled_global_executor_keys = ["memory"]
+        registration = ExecutorRegistration(
+            client_id="memory-client",
+            name="Memory",
+            conversation_ids=[],
+            allowed_roots=["/tmp/memory"],
+            scope="global",
+            executor_key="memory",
+            supported_tools=["memory.lookup"],
+        )
+
+        self.assertFalse(self.service.executor_matches_conversation(registration, 21))
+
+
+if __name__ == "__main__":
+    unittest.main()

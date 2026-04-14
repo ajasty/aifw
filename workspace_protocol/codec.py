@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+from dataclasses import asdict, is_dataclass
+from typing import Any
+
+from .contracts import (
+    AgentConsultResult,
+    AgentTokenUsageSummary,
+    CategorySummary,
+    ConversationSnapshot,
+    ConversationTokenUsageSummary,
+    EffectiveConversationConfig,
+    MoveTarget,
+    ProjectSummary,
+    WorkspaceBrowseEntry,
+    WorkspaceBrowseResult,
+    WorkspaceSnapshot,
+)
+from .entities import (
+    Agent,
+    AgentInstance,
+    CategorySettings,
+    Conversation,
+    ExecutorRegistration,
+    Message,
+    Project,
+    ToolRequest,
+    TreeNode,
+)
+
+
+def serialize_dataclass(value: object) -> Any:
+    if is_dataclass(value):
+        return asdict(value)
+    return value
+
+
+def serialize_workspace_snapshot(snapshot: WorkspaceSnapshot) -> dict[str, object]:
+    return {
+        "projects": [serialize_dataclass(project) for project in snapshot.projects],
+        "tree_nodes": [serialize_dataclass(node) for node in snapshot.tree_nodes],
+        "conversations_by_tree_node": {
+            str(node_id): serialize_dataclass(conversation)
+            for node_id, conversation in snapshot.conversations_by_tree_node.items()
+        },
+    }
+
+
+def serialize_workspace_browse_result(result: WorkspaceBrowseResult) -> dict[str, object]:
+    return {
+        "requested_path": result.requested_path,
+        "resolved_path": result.resolved_path,
+        "current_node_id": result.current_node_id,
+        "current_node_type": result.current_node_type,
+        "entries": [serialize_workspace_browse_entry(entry) for entry in result.entries],
+    }
+
+
+def serialize_workspace_browse_entry(entry: WorkspaceBrowseEntry) -> dict[str, object]:
+    return serialize_dataclass(entry)
+
+
+def serialize_conversation_snapshot(snapshot: ConversationSnapshot) -> dict[str, object]:
+    return {
+        "conversation": serialize_dataclass(snapshot.conversation),
+        "project": serialize_dataclass(snapshot.project),
+        "tree_node": serialize_dataclass(snapshot.tree_node),
+        "path": [serialize_dataclass(node) for node in snapshot.path],
+        "messages": [serialize_dataclass(message) for message in snapshot.messages],
+        "agents": [serialize_agent(agent) for agent in snapshot.agents],
+        "agent_instances": [serialize_agent_instance(agent_instance) for agent_instance in snapshot.agent_instances],
+        "executors": [serialize_executor_registration(executor) for executor in snapshot.executors],
+        "effective_config": serialize_effective_config(snapshot.effective_config),
+        "token_usage": serialize_token_usage(snapshot.token_usage),
+        "state_token": snapshot.state_token,
+        "global_state_token": snapshot.global_state_token,
+    }
+
+
+def serialize_effective_config(config: EffectiveConversationConfig) -> dict[str, object]:
+    payload = asdict(config)
+    payload["applied_category_titles"] = list(config.applied_category_titles)
+    return payload
+
+
+def serialize_token_usage(summary: ConversationTokenUsageSummary) -> dict[str, object]:
+    return asdict(summary)
+
+
+def serialize_project_summary(summary: ProjectSummary) -> dict[str, object]:
+    return {
+        "project": serialize_dataclass(summary.project),
+        "root_node": serialize_dataclass(summary.root_node),
+        "category_count": summary.category_count,
+        "conversation_count": summary.conversation_count,
+        "instruction_preview": summary.instruction_preview,
+    }
+
+
+def serialize_category_summary(summary: CategorySummary) -> dict[str, object]:
+    return {
+        "node": serialize_dataclass(summary.node),
+        "settings": serialize_category_settings(summary.settings),
+        "child_category_count": summary.child_category_count,
+        "child_conversation_count": summary.child_conversation_count,
+        "instruction_preview": summary.instruction_preview,
+    }
+
+
+def serialize_category_settings(settings: CategorySettings) -> dict[str, object]:
+    return asdict(settings)
+
+
+def serialize_agent(agent: Agent) -> dict[str, object]:
+    return serialize_dataclass(agent)
+
+
+def serialize_agent_instance(agent_instance: AgentInstance) -> dict[str, object]:
+    return serialize_dataclass(agent_instance)
+
+
+def serialize_move_targets(targets: list[MoveTarget]) -> list[dict[str, object]]:
+    return [serialize_dataclass(target) for target in targets]
+
+
+def serialize_tool_request(tool_request: ToolRequest) -> dict[str, object]:
+    return serialize_dataclass(tool_request)
+
+
+def serialize_executor_registration(registration: ExecutorRegistration) -> dict[str, object]:
+    return serialize_dataclass(registration)
+
+
+def project_from_dict(data: dict[str, object]) -> Project:
+    return Project(**data)
+
+
+def agent_from_dict(data: dict[str, object]) -> Agent:
+    return Agent(**data)
+
+
+def agent_instance_from_dict(data: dict[str, object]) -> AgentInstance:
+    return AgentInstance(**data)
+
+
+def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
+    return TreeNode(**data)
+
+
+def conversation_from_dict(data: dict[str, object]) -> Conversation:
+    return Conversation(**data)
+
+
+def message_from_dict(data: dict[str, object]) -> Message:
+    return Message(**data)
+
+
+def executor_registration_from_dict(data: dict[str, object]) -> ExecutorRegistration:
+    return ExecutorRegistration(**data)
+
+
+def category_settings_from_dict(data: dict[str, object]) -> CategorySettings:
+    return CategorySettings(**data)
+
+
+def effective_config_from_dict(data: dict[str, object]) -> EffectiveConversationConfig:
+    payload = dict(data)
+    payload["applied_category_titles"] = tuple(payload.get("applied_category_titles") or [])
+    return EffectiveConversationConfig(**payload)
+
+
+def agent_token_usage_summary_from_dict(data: dict[str, object]) -> AgentTokenUsageSummary:
+    return AgentTokenUsageSummary(**data)
+
+
+def conversation_token_usage_summary_from_dict(data: dict[str, object]) -> ConversationTokenUsageSummary:
+    payload = dict(data)
+    payload["per_agent"] = [
+        agent_token_usage_summary_from_dict(item)
+        for item in payload.get("per_agent", [])
+    ]
+    return ConversationTokenUsageSummary(**payload)
+
+
+def workspace_snapshot_from_dict(data: dict[str, object]) -> WorkspaceSnapshot:
+    return WorkspaceSnapshot(
+        projects=[project_from_dict(item) for item in data.get("projects", [])],
+        tree_nodes=[tree_node_from_dict(item) for item in data.get("tree_nodes", [])],
+        conversations_by_tree_node={
+            int(node_id): conversation_from_dict(value)
+            for node_id, value in dict(data.get("conversations_by_tree_node", {})).items()
+        },
+    )
+
+
+def workspace_browse_entry_from_dict(data: dict[str, object]) -> WorkspaceBrowseEntry:
+    return WorkspaceBrowseEntry(**data)
+
+
+def workspace_browse_result_from_dict(data: dict[str, object]) -> WorkspaceBrowseResult:
+    return WorkspaceBrowseResult(
+        requested_path=str(data.get("requested_path") or ""),
+        resolved_path=str(data.get("resolved_path") or ""),
+        current_node_id=int(data["current_node_id"]) if data.get("current_node_id") is not None else None,
+        current_node_type=str(data.get("current_node_type") or ""),
+        entries=[workspace_browse_entry_from_dict(item) for item in data.get("entries", [])],
+    )
+
+
+def project_summary_from_dict(data: dict[str, object]) -> ProjectSummary:
+    return ProjectSummary(
+        project=project_from_dict(dict(data["project"])),
+        root_node=tree_node_from_dict(dict(data["root_node"])),
+        category_count=int(data["category_count"]),
+        conversation_count=int(data["conversation_count"]),
+        instruction_preview=str(data["instruction_preview"]),
+    )
+
+
+def category_summary_from_dict(data: dict[str, object]) -> CategorySummary:
+    return CategorySummary(
+        node=tree_node_from_dict(dict(data["node"])),
+        settings=category_settings_from_dict(dict(data["settings"])),
+        child_category_count=int(data["child_category_count"]),
+        child_conversation_count=int(data["child_conversation_count"]),
+        instruction_preview=str(data["instruction_preview"]),
+    )
+
+
+def conversation_snapshot_from_dict(data: dict[str, object]) -> ConversationSnapshot:
+    return ConversationSnapshot(
+        conversation=conversation_from_dict(dict(data["conversation"])),
+        project=project_from_dict(dict(data["project"])),
+        tree_node=tree_node_from_dict(dict(data["tree_node"])),
+        path=[tree_node_from_dict(item) for item in data.get("path", [])],
+        messages=[message_from_dict(item) for item in data.get("messages", [])],
+        effective_config=effective_config_from_dict(dict(data["effective_config"])),
+        token_usage=conversation_token_usage_summary_from_dict(dict(data.get("token_usage", {}))),
+        agents=[agent_from_dict(item) for item in data.get("agents", [])],
+        agent_instances=[agent_instance_from_dict(item) for item in data.get("agent_instances", [])],
+        executors=[executor_registration_from_dict(item) for item in data.get("executors", [])],
+        state_token=str(data.get("state_token") or ""),
+        global_state_token=str(data.get("global_state_token") or ""),
+    )
+
+
+def move_targets_from_dict(data: list[dict[str, object]]) -> list[MoveTarget]:
+    return [MoveTarget(**item) for item in data]
+
+
+def agent_consult_result_from_dict(data: dict[str, object]) -> AgentConsultResult:
+    return AgentConsultResult(**data)
+
+
+__all__ = [
+    "agent_consult_result_from_dict",
+    "agent_from_dict",
+    "agent_instance_from_dict",
+    "agent_token_usage_summary_from_dict",
+    "category_settings_from_dict",
+    "category_summary_from_dict",
+    "conversation_from_dict",
+    "conversation_snapshot_from_dict",
+    "conversation_token_usage_summary_from_dict",
+    "effective_config_from_dict",
+    "executor_registration_from_dict",
+    "message_from_dict",
+    "move_targets_from_dict",
+    "project_from_dict",
+    "project_summary_from_dict",
+    "serialize_agent",
+    "serialize_agent_instance",
+    "serialize_category_settings",
+    "serialize_category_summary",
+    "serialize_conversation_snapshot",
+    "serialize_dataclass",
+    "serialize_effective_config",
+    "serialize_executor_registration",
+    "serialize_move_targets",
+    "serialize_project_summary",
+    "serialize_token_usage",
+    "serialize_tool_request",
+    "serialize_workspace_snapshot",
+    "tree_node_from_dict",
+    "workspace_snapshot_from_dict",
+    "workspace_browse_entry_from_dict",
+    "workspace_browse_result_from_dict",
+    "serialize_workspace_browse_entry",
+    "serialize_workspace_browse_result",
+]

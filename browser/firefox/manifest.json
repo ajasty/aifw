@@ -1,0 +1,36 @@
+{
+  "manifest_version": 2,
+  "name": "OpenAI Workspace Client",
+  "version": "0.1.0",
+  "description": "Firefox executor extension for OpenAI Workspace Client conversations.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "openai-workspace-client@example.com",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ],
+    "persistent": true
+  },
+  "browser_action": {
+    "default_title": "OpenAI Workspace Client",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/status-red.svg",
+      "32": "icons/status-red.svg"
+    }
+  },
+  "icons": {
+    "16": "icons/status-red.svg",
+    "32": "icons/status-red.svg"
+  }
+}

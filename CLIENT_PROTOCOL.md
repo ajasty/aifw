@@ -1,0 +1,2317 @@
+# OpenAI Workspace Client Backend Protocol
+
+This document describes the HTTP and WebSocket protocol exposed by the backend server in
+[`backend/json_server.py`](/home/bill/src/base/utils/openai_workspace_client/backend/json_server.py).
+It is written so another Codex instance can build a separate client against the
+existing backend, for example Android, iOS, web, or another desktop UI.
+
+This is the implementation contract as it exists today, not a speculative API
+design.
+
+## Purpose
+
+The backend is the shared source of truth for:
+
+- workspace tree
+- projects
+- categories
+- conversations
+- global agents
+- per-conversation agent instances
+- messages
+- remote tool requests for executor clients
+- shared backend settings
+- backend-managed agent consultation
+- LLM request execution through OpenAI, Ollama, or an external provider
+
+The intended deployment model is:
+
+- one long-running backend instance
+- multiple clients connected to that backend
+- one shared database behind the backend, usually SQLite and optionally MySQL
+
+Clients should treat the backend, not their own local UI cache, as canonical.
+
+Executor-advertised tools are conversation-scoped and automatic. Known executor
+tools are exposed whenever at least one matching executor is currently
+registered for that conversation and advertises support for them via
+`supported_tools`.
+
+Currently auto-exposed executor tools are:
+
+- `file.read`
+- `file.write`
+- `file.mkdir`
+- `file.move`
+- `file.patch`
+- `file.list`
+- `file.find`
+- `file.classify`
+- `file.stat`
+- `file.search_text`
+- `git.exec`
+- `build.exec`
+- `document.read`
+- `email.check_connection`
+- `email.list_mailboxes`
+- `email.list_messages`
+- `email.read_message`
+- `email.read_attachment`
+- `email.write_message`
+- `email.create_mailbox`
+- `email.rename_mailbox`
+- `email.delete_mailbox`
+- `browser.get_url`
+- `browser.set_url`
+- `repo_map`
+- `symbol_lookup`
+- `search_code_lexical`
+- `expand_neighbors`
+- `memory_lookup`
+- `read_span`
+- `read_file`
+- `write_memory_note`
+- `get_file_hash`
+- `reindex_file`
+- `reindex_repo`
+- `shell.exec` when an unsafe executor advertises it
+
+`git.exec` and `build.exec` are only exposed when a connected file executor was
+started with the matching `--enable` capability.
+
+## Transport
+
+Two wire transports are available on the same backend port:
+
+- HTTP JSON with session-based long-poll events
+- WebSocket at `/ws`
+
+Shared basics:
+
+- Encoding: UTF-8 JSON
+- Default bind: `127.0.0.1:8765`
+- Request/response correlation: client-generated `id`
+- The request, response, and event JSON envelopes are the same on both
+  transports
+
+HTTP endpoints:
+
+- Session open: `POST /session/open`
+- RPC endpoint: `POST /rpc`
+- Event endpoint: `GET /events?client_id=...&timeout=...`
+- Session close: `POST /session/close`
+- Health endpoint: `GET /healthz`
+
+WebSocket endpoint:
+
+- `ws://127.0.0.1:8765/ws`
+- after the initial `server.ready` event, send request envelopes as text frames
+- responses and async events are returned as text frames
+
+The backend can now run against either:
+
+- `openai`
+- `ollama`
+
+Provider selection is done at backend startup, not per request.
+
+The protocol is browser-friendly now because it is plain HTTP. There is still no
+TLS or auth layer built into it today. It is intended for localhost or another
+trusted network boundary. If exposing it to a phone or remote machine, use a
+secure tunnel or VPN rather than opening it publicly.
+
+## Connection Model
+
+HTTP mode opens a client session first:
+
+`POST /session/open`
+
+Successful result:
+
+```json
+{"ok":true,"result":{"client_id":"<server-generated-id>"}}
+```
+
+After session creation, the first event returned from `/events` is:
+
+```json
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>"}}
+```
+
+The client must include `X-Workspace-Client-ID: <client-id>` on `POST /rpc`
+calls. The same `client_id` is also used when polling `GET /events`.
+Clients should close the session with `POST /session/close` when they are done,
+although the backend will also reap idle sessions automatically.
+
+WebSocket mode does not require a separate `session.open` request. Connecting to
+`/ws` implicitly creates a client session, and the first text frame sent by the
+server is still:
+
+```json
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>"}}
+```
+
+Important behavior:
+
+- HTTP RPC responses are returned directly from `/rpc`
+- HTTP async events are delivered separately via `/events`
+- WebSocket responses and async events share the same persistent connection
+- a client may have multiple RPC requests in flight
+- if a client disconnects during a chat response, the backend should continue the
+  OpenAI request and persist the final result anyway
+
+That last point is deliberate. Reconnecting clients should fetch fresh snapshots
+instead of assuming they missed the only copy of the result.
+
+## Message Envelopes
+
+### Client request
+
+Sent as the JSON body of `POST /rpc` in HTTP mode, or as a text frame in
+WebSocket mode.
+
+```json
+{
+  "id": "req-123",
+  "method": "workspace.load",
+  "params": {}
+}
+```
+
+Rules:
+
+- `id` should be unique per request
+- `method` is a string
+- `params` must be a JSON object
+
+### Successful response
+
+```json
+{
+  "type": "response",
+  "id": "req-123",
+  "ok": true,
+  "result": {
+    "...": "..."
+  }
+}
+```
+
+### Failed response
+
+```json
+{
+  "type": "response",
+  "id": "req-123",
+  "ok": false,
+  "error": {
+    "message": "Human-readable error text"
+  }
+}
+```
+
+### Event
+
+```json
+{
+  "type": "event",
+  "event": "workspace.changed",
+  "data": {
+    "...": "..."
+  }
+}
+```
+
+## Synchronization Model
+
+With one shared backend instance:
+
+- all connected clients receive the same `settings.changed`
+- all connected clients receive the same `workspace.changed`
+- all connected clients receive the same `conversation.changed`
+- all connected clients receive shared `tool.*` state events like `tool.claimed`
+  and `tool.completed`
+- only registered executor clients receive targeted `tool.requested` events for
+  conversations they have claimed responsibility for
+- only the client that initiated a chat send receives the per-stream `chat.*`
+  events directly
+
+This means:
+
+- use `workspace.changed` and `conversation.changed` to invalidate UI caches
+- use `chat.delta` only as a smooth live-update hint for the initiating client
+- always reconcile from `conversation.get_snapshot` after important events
+
+Recommended client rule:
+
+- treat events as invalidation hints, not as complete state payloads
+
+The event payloads usually include IDs and a reason, but not a full updated
+object graph.
+
+The backend also exposes cheap state-token methods:
+
+- `workspace.get_state_token`
+- `conversation.get_state_token`
+
+These are intended for fallback polling. Clients can compare tokens first and
+only request a full snapshot if the token changed.
+
+## Core Data Shapes
+
+All dates are string timestamps as stored by the backend.
+
+### `Project`
+
+```json
+{
+  "id": 1,
+  "name": "Project A",
+  "description": "Workspace description",
+  "default_model": "gpt-5",
+  "default_response_profile": "balanced",
+  "default_reasoning_effort": null,
+  "instruction_text": "Project-level instructions",
+  "default_temperature": 0.2,
+  "inherit_by_default": true,
+  "archived": false,
+  "created_at": "2026-03-29T12:34:56.000Z",
+  "updated_at": "2026-03-29T12:34:56.000Z"
+}
+```
+
+### `TreeNode`
+
+```json
+{
+  "id": 10,
+  "project_id": 1,
+  "parent_id": 5,
+  "node_type": "category",
+  "title": "Research",
+  "sort_order": 20,
+  "metadata_json": {},
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+`node_type` is one of:
+
+- `project`
+- `category`
+- `conversation`
+
+### `WorkspaceBrowseEntry`
+
+Direct child entry returned by `workspace.list`.
+
+```json
+{
+  "node_id": 25,
+  "project_id": 1,
+  "node_type": "category",
+  "title": "Research",
+  "path": "Project A / Research",
+  "is_container": true,
+  "child_count": 3,
+  "conversation_id": null
+}
+```
+
+Notes:
+
+- `is_container` is `true` for `project` and `category`
+- `child_count` is the number of direct children for containers
+- `conversation_id` is populated only when `node_type` is `conversation`
+
+### `WorkspaceBrowseResult`
+
+```json
+{
+  "requested_path": "/",
+  "resolved_path": "/",
+  "current_node_id": null,
+  "current_node_type": "root",
+  "entries": [WorkspaceBrowseEntry, "..."]
+}
+```
+
+### `Conversation`
+
+```json
+{
+  "id": 100,
+  "project_id": 1,
+  "tree_node_id": 25,
+  "title": "New Chat",
+  "model_override": null,
+  "response_profile_override": null,
+  "reasoning_effort_override": null,
+  "instruction_override": null,
+  "temperature_override": null,
+  "inherits_project_defaults": true,
+  "allow_remote_file_tools": false,
+  "apply_global_agent_instructions": false,
+  "remote_conversation_id": "resp_...",
+  "created_at": "...",
+  "updated_at": "...",
+  "archived": false
+}
+```
+
+Notes:
+
+- `allow_remote_file_tools` is legacy stored state and is no longer used to gate
+  executor tool exposure
+- `remote_conversation_id` is now legacy compatibility state
+- normal OpenAI thread continuation is tracked per `AgentInstance` via
+  `openai_response_id`
+
+### `Agent`
+
+```json
+{
+  "id": 2,
+  "name": "Researcher",
+  "description": "Second-opinion agent",
+  "model": "gpt-5-mini",
+  "response_profile": "fast",
+  "reasoning_effort": null,
+  "instruction_text": "Focus on fact-checking and gaps.",
+  "instruction_mode": "append",
+  "temperature": 0.2,
+  "builtin_key": null,
+  "archived": false,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+### `AgentInstance`
+
+```json
+{
+  "id": 7,
+  "conversation_id": 100,
+  "agent_id": 2,
+  "sort_order": 1,
+  "is_active": false,
+  "openai_response_id": "resp_...",
+  "state_json": null,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+Notes:
+
+- `openai_response_id` is per agent instance, per conversation
+- it is only meaningful for providers that support remote thread continuation
+- Ollama-backed conversations generally leave it `null`
+
+### `Message`
+
+```json
+{
+  "id": 200,
+  "conversation_id": 100,
+  "role": "assistant",
+  "content_markdown": "Hello",
+  "agent_instance_id": 7,
+  "agent_name_snapshot": "Researcher",
+  "content_structured_json": {
+    "participant_kind": "agent",
+    "participant_name": "Researcher",
+    "usage": {
+      "input_tokens": 123,
+      "output_tokens": 456,
+      "total_tokens": 579
+    }
+  },
+  "status": "complete",
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+`role` is one of:
+
+- `system`
+- `user`
+- `assistant`
+- `tool`
+
+`status` is one of:
+
+- `complete`
+- `streaming`
+- `error`
+
+### `CategorySettings`
+
+Returned by `workspace.get_category_settings`:
+
+```json
+{
+  "description": "Optional category description",
+  "default_model": "gpt-5-mini",
+  "default_response_profile": "fast",
+  "default_reasoning_effort": null,
+  "instruction_text": "Category instructions",
+  "instruction_mode": "append",
+  "default_temperature": 0.4,
+  "additional_metadata": {}
+}
+```
+
+`instruction_mode` is:
+
+- `override`
+- `append`
+
+### `EffectiveConversationConfig`
+
+Returned inside `conversation.get_snapshot` and `chat.send`:
+
+```json
+{
+  "model": "gpt-5",
+  "response_profile": "balanced",
+  "reasoning_effort": "medium",
+  "reasoning_requested": true,
+  "instruction_text": "Resolved final instructions",
+  "temperature": 0.2,
+  "inherits_project_defaults": true,
+  "allow_remote_file_tools": false,
+  "source_label": "Project + category defaults",
+  "reasoning_supported": true,
+  "applied_category_titles": ["Research", "Planning"],
+  "active_agent_id": 2,
+  "active_agent_name": "Researcher",
+  "active_agent_instance_id": 7
+}
+```
+
+`allow_remote_file_tools` remains in the payload for backward compatibility, but
+executor tool availability is now determined by connected executor capabilities.
+
+### `ConversationTokenUsageSummary`
+
+Returned inside `conversation.get_snapshot`:
+
+```json
+{
+  "active_agent_instance_id": 7,
+  "input_tokens_used": 1234,
+  "output_tokens_used": 567,
+  "total_tokens_used": 1801,
+  "estimated_context_tokens": 940,
+  "estimated_instruction_tokens": 120,
+  "estimated_message_tokens": 820,
+  "estimation_method": "tiktoken",
+  "per_agent": [
+    {
+      "agent_id": 1,
+      "agent_instance_id": 6,
+      "agent_name": "Default",
+      "is_active": false,
+      "input_tokens_used": 1000,
+      "output_tokens_used": 400,
+      "total_tokens_used": 1400,
+      "estimated_context_tokens": 0,
+      "estimated_instruction_tokens": 0,
+      "estimated_message_tokens": 0
+    },
+    {
+      "agent_id": 2,
+      "agent_instance_id": 7,
+      "agent_name": "Researcher",
+      "is_active": true,
+      "input_tokens_used": 234,
+      "output_tokens_used": 167,
+      "total_tokens_used": 401,
+      "estimated_context_tokens": 940,
+      "estimated_instruction_tokens": 120,
+      "estimated_message_tokens": 820
+    }
+  ]
+}
+```
+
+### `ToolRequest`
+
+Returned by `tool.get_request`, `tool.list_requests`, `tool.create_request`,
+`tool.claim`, `tool.submit_result`, and `tool.submit_error`:
+
+```json
+{
+  "id": 12,
+  "conversation_id": 100,
+  "tool_name": "file.read",
+  "arguments_json": {
+    "path": "/workspace/app/main.py"
+  },
+  "status": "claimed",
+  "requested_by_client_id": "ui-client-id",
+  "request_message_id": null,
+  "assistant_message_id": null,
+  "claimed_by_client_id": "executor-client-id",
+  "claimed_by_name": "builder-host",
+  "claimed_by_unsafe": false,
+  "result_json": null,
+  "error_text": null,
+  "lease_expires_at": "2026-03-31T18:20:00.000+00:00",
+  "created_at": "2026-03-31T18:19:30.000+00:00",
+  "updated_at": "2026-03-31T18:19:30.000+00:00"
+}
+```
+
+Current statuses are:
+
+- `pending`
+- `claimed`
+- `complete`
+- `error`
+- `timed_out`
+- `cancelled`
+
+### `ExecutorRegistration`
+
+Returned by `executor.register` and `executor.heartbeat`:
+
+```json
+{
+  "client_id": "executor-client-id",
+  "name": "builder-host",
+  "conversation_ids": [100, 101],
+  "allowed_roots": ["/workspace/project-a"],
+  "unsafe_full_access": false,
+  "supported_tools": ["file.read", "file.patch"],
+  "registered_at": "2026-03-31T18:19:00.000+00:00",
+  "last_heartbeat_at": "2026-03-31T18:19:45.000+00:00"
+}
+```
+
+Safe executors vs unsafe executors:
+
+- safe executors with file tools must declare `allowed_roots`
+- safe executors can claim:
+  - the standard file tools
+  - `browser.get_url` / `browser.set_url`
+  - the repository-memory tools
+- safe executors can only claim requests whose path-like arguments stay within
+  those roots when the tool operates on paths
+- for safe executors, `"/"` is treated as the executor's first allowed root
+- unsafe executors set `unsafe_full_access = true`; that bypasses root and
+  whitelist enforcement and allows shell-style tools later
+
+## Method Catalog
+
+Every method is invoked with a request like:
+
+```json
+{"id":"req-1","method":"method.name","params":{...}}
+```
+
+### `ping`
+
+Params:
+
+```json
+{}
+```
+
+Result:
+
+```json
+{"ok": true, "server": "openai_workspace_backend", "llm_provider": "openai"}
+```
+
+Use it as a heartbeat if needed.
+
+### `settings.get`
+
+Returns shared backend settings:
+
+```json
+{
+  "api_key": "",
+  "resolved_api_key": "",
+  "admin_api_key": "",
+  "resolved_admin_api_key": "",
+  "user_display_name": "User",
+  "agent_instructions": "",
+  "default_model": "gpt-5",
+  "default_response_profile": "balanced",
+  "default_reasoning_effort": null,
+  "default_instruction_text": "",
+  "default_temperature": null,
+  "new_conversation_inherits_project_settings": true,
+  "auto_generate_titles": true,
+  "llm_provider": "openai",
+  "available_models": ["gpt-5", "gpt-5-mini"],
+  "provider_capabilities": {
+    "provider_name": "openai",
+    "supports_remote_threads": true,
+    "supports_response_retrieval": true,
+    "supports_usage_metrics": true,
+    "supports_reasoning_effort": true,
+    "supports_web_search": true
+  }
+}
+```
+
+### `executor.register`
+
+Marks the current client session as an executor-capable client. This is separate from
+normal UI clients.
+
+Params:
+
+```json
+{
+  "name": "builder-host",
+  "conversation_ids": [100],
+  "allowed_roots": ["/workspace/project-a"],
+  "unsafe_full_access": false,
+  "supported_tools": ["file.read", "symbol_lookup", "search_code_lexical", "browser.get_url"]
+}
+```
+
+Rules:
+
+- safe executors must provide at least one `allowed_roots` entry unless they
+  only advertise rootless browser tools
+- in safe mode, `"/"` is interpreted as the executor's first allowed root when
+  validating request paths
+- an empty `conversation_ids` list means “all conversations”
+- `supported_tools` now controls which tool requests are routed to the executor
+  and which known executor tools are exposed to models for that conversation
+- routing is argument-aware: a safe executor may advertise `file.read`, but a
+  request for a path outside its allowed roots will not be sent to it
+
+Result:
+
+```json
+{
+  "client_id": "executor-client-id",
+  "executor": ExecutorRegistration,
+  "tool_requests": [ToolRequest, "... matching open requests ..."]
+}
+```
+
+### `executor.heartbeat`
+
+Refreshes executor liveness and renews any active tool-request leases held by
+this executor.
+
+Params:
+
+```json
+{
+  "lease_seconds": 30
+}
+```
+
+`lease_seconds` is optional. The backend bounds it into a safe range.
+
+Result:
+
+```json
+{
+  "executor": ExecutorRegistration,
+  "renewed_tool_request_ids": [12, 13]
+}
+```
+
+### `executor.unregister`
+
+Removes executor registration for the current client session.
+
+Any claimed tool requests for that executor are requeued.
+
+Result:
+
+```json
+{
+  "client_id": "executor-client-id",
+  "released_tool_request_ids": [12]
+}
+```
+
+### `settings.update`
+
+Updates any subset of shared backend settings.
+
+Supported fields:
+
+- `api_key`
+- `admin_api_key`
+- `user_display_name`
+- `agent_instructions`
+- `default_model`
+- `default_response_profile`
+- `default_reasoning_effort`
+- `default_instruction_text`
+- `default_temperature`
+- `new_conversation_inherits_project_settings`
+- `auto_generate_titles`
+
+Returns the same shape as `settings.get`.
+
+Broadcasts:
+
+- `settings.changed`
+
+### `workspace.load`
+
+Loads the full active workspace.
+
+Result:
+
+```json
+{
+  "projects": [Project, ...],
+  "tree_nodes": [TreeNode, ...],
+  "conversations_by_tree_node": {
+    "25": Conversation,
+    "26": Conversation
+  }
+}
+```
+
+Notes:
+
+- archived projects are excluded
+- archived conversations are excluded
+- `conversations_by_tree_node` uses stringified node IDs as keys in JSON
+
+### `workspace.get_state_token`
+
+Params:
+
+```json
+{}
+```
+
+Result:
+
+```json
+{"token": "settings:...|projects:...|tree:...|agents:..."}
+```
+
+This is a cheap invalidation token for shared/global state. It is meant for
+fallback polling, not detailed rendering.
+
+### `workspace.list`
+
+Lists the direct children for a workspace path.
+
+Params:
+
+```json
+{"path": "/"}
+```
+
+Examples:
+
+- `"/"` lists project roots
+- `"Project A"` lists direct children of that project
+- `"Project A / Research"` lists direct children of that category
+
+Result:
+
+```json
+{
+  "requested_path": "Project A",
+  "resolved_path": "Project A",
+  "current_node_id": 5,
+  "current_node_type": "project",
+  "entries": [
+    {
+      "node_id": 10,
+      "project_id": 1,
+      "node_type": "category",
+      "title": "Research",
+      "path": "Project A / Research",
+      "is_container": true,
+      "child_count": 4,
+      "conversation_id": null
+    },
+    {
+      "node_id": 25,
+      "project_id": 1,
+      "node_type": "conversation",
+      "title": "General",
+      "path": "Project A / General",
+      "is_container": false,
+      "child_count": 0,
+      "conversation_id": 100
+    }
+  ]
+}
+```
+
+Notes:
+
+- path matching is case-insensitive
+- matching is exact within each hierarchy level
+- duplicate names within the same parent make that segment ambiguous and are rejected
+- listing a conversation path returns that conversation as the current node with an empty `entries` list
+
+### `workspace.get_node`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+- one `TreeNode`
+
+### `workspace.get_project`
+
+Params:
+
+```json
+{"project_id": 1}
+```
+
+Result:
+
+- one `Project`
+
+### `workspace.get_conversation_for_node`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+- one `Conversation`
+
+### `workspace.get_node_path`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+```json
+{
+  "path": [TreeNode, TreeNode, TreeNode]
+}
+```
+
+The path runs from project root to the requested node.
+
+### `workspace.get_project_summary`
+
+Params:
+
+```json
+{"project_id": 1}
+```
+
+Result:
+
+```json
+{
+  "project": Project,
+  "root_node": TreeNode,
+  "category_count": 3,
+  "conversation_count": 12,
+  "instruction_preview": "Truncated preview"
+}
+```
+
+### `workspace.get_category_settings`
+
+Params:
+
+```json
+{"node_id": 10}
+```
+
+Result:
+
+- one `CategorySettings`
+
+### `workspace.get_category_summary`
+
+Params:
+
+```json
+{"node_id": 10}
+```
+
+Result:
+
+```json
+{
+  "node": TreeNode,
+  "settings": CategorySettings,
+  "child_category_count": 2,
+  "child_conversation_count": 5,
+  "instruction_preview": "Truncated preview"
+}
+```
+
+### `workspace.list_move_targets`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+```json
+{
+  "targets": [
+    {
+      "node_id": 5,
+      "node_type": "project",
+      "path_label": "Project A (project root)"
+    },
+    {
+      "node_id": 10,
+      "node_type": "category",
+      "path_label": "Project A / Research"
+    }
+  ]
+}
+```
+
+Notes:
+
+- valid targets are project roots and category nodes
+- moves stay within a single project
+- moving a category into one of its own descendants is rejected
+
+### `workspace.create_project`
+
+Params:
+
+```json
+{
+  "name": "Project A",
+  "description": "",
+  "default_model": "gpt-5",
+  "default_response_profile": "balanced",
+  "default_reasoning_effort": null,
+  "instruction_text": "",
+  "default_temperature": null,
+  "inherit_by_default": true,
+  "archived": false
+}
+```
+
+Most fields besides `name` can be omitted.
+
+Result:
+
+```json
+{
+  "project": Project,
+  "root_node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "project_created"`
+
+### `workspace.update_project_settings`
+
+Params:
+
+```json
+{
+  "project_id": 1,
+  "name": "Project A",
+  "description": "",
+  "default_model": "gpt-5",
+  "default_response_profile": "balanced",
+  "default_reasoning_effort": null,
+  "instruction_text": "",
+  "default_temperature": null,
+  "inherit_by_default": true,
+  "archived": false
+}
+```
+
+Result:
+
+```json
+{
+  "project": Project,
+  "root_node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "project_updated"`
+
+### `workspace.create_category`
+
+Params:
+
+```json
+{
+  "selected_node_id": 5,
+  "title": "Research",
+  "description": "",
+  "default_model": null,
+  "default_response_profile": null,
+  "default_reasoning_effort": null,
+  "instruction_text": "",
+  "instruction_mode": "override",
+  "default_temperature": null
+}
+```
+
+`selected_node_id` may point at a project, category, or conversation. If it is a
+conversation, the backend creates the new category under that conversation's
+parent container.
+
+Result:
+
+```json
+{
+  "node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "category_created"`
+
+### `workspace.update_category_settings`
+
+Params:
+
+```json
+{
+  "node_id": 10,
+  "title": "Research",
+  "description": "",
+  "default_model": null,
+  "default_response_profile": null,
+  "default_reasoning_effort": null,
+  "instruction_text": "",
+  "instruction_mode": "append",
+  "default_temperature": null
+}
+```
+
+Result:
+
+```json
+{
+  "node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "category_updated"`
+
+### `workspace.create_conversation`
+
+Params:
+
+```json
+{
+  "selected_node_id": 10,
+  "title": "New Chat"
+}
+```
+
+Notes:
+
+- `title` is optional and defaults to `New Chat`
+- the backend applies project inheritance rules when creating the conversation
+
+Result:
+
+```json
+{
+  "tree_node": TreeNode,
+  "conversation": Conversation
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "conversation_created"`
+
+### `workspace.move_node`
+
+Params:
+
+```json
+{
+  "node_id": 25,
+  "new_parent_id": 10
+}
+```
+
+Result:
+
+```json
+{
+  "node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "node_moved"`
+
+### `workspace.delete_node`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+```json
+{"deleted_node_id": 25}
+```
+
+Behavior:
+
+- conversation nodes are archived
+- project nodes are archived
+- category nodes delete their subtree
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "node_deleted"`
+
+### `conversation.get_snapshot`
+
+Params:
+
+```json
+{"conversation_id": 100}
+```
+
+Result:
+
+```json
+{
+  "conversation": Conversation,
+  "project": Project,
+  "tree_node": TreeNode,
+  "path": [TreeNode, ...],
+  "messages": [Message, ...],
+  "effective_config": EffectiveConversationConfig,
+  "token_usage": ConversationTokenUsageSummary,
+  "agents": [Agent, ...],
+  "agent_instances": [AgentInstance, ...],
+  "executors": [ExecutorRegistration, ...],
+  "state_token": "conversation:...|messages:...|agent_instances:...|executors:...",
+  "global_state_token": "settings:...|projects:...|tree:...|agents:..."
+}
+```
+
+This is the main canonical fetch for a chat screen.
+
+### `conversation.get_state_token`
+
+Params:
+
+```json
+{"conversation_id": 100}
+```
+
+Result:
+
+```json
+{"token": "conversation:...|messages:...|agent_instances:...|executors:..."}
+```
+
+This is a cheap invalidation token for one conversation, including its matching
+executor roster.
+
+### `conversation.get`
+
+Params:
+
+```json
+{"conversation_id": 100}
+```
+
+Result:
+
+- one `Conversation`
+
+### `conversation.update_settings`
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "title": "Custom title",
+  "inherits_project_defaults": false,
+  "model_override": "gpt-5-mini",
+  "response_profile_override": "fast",
+  "reasoning_effort_override": null,
+  "instruction_override": "Conversation-specific instructions",
+  "temperature_override": 0.4,
+  "apply_global_agent_instructions": true
+}
+```
+
+When `inherits_project_defaults` is `true`, clients should still send all fields
+they want to preserve, but the override fields are treated as inactive by the
+effective-config logic.
+
+`allow_remote_file_tools` may still appear on stored conversations for backward
+compatibility, but new clients do not need to send or edit it.
+
+Result:
+
+```json
+{
+  "conversation": Conversation
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "conversation_updated"`
+
+### `conversation.set_agent_roster`
+
+Replaces the ordered agent roster for a conversation and chooses which agent is
+active for the next assistant turn.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "agent_ids": [1, 2],
+  "active_agent_id": 2
+}
+```
+
+Rules:
+
+- `agent_ids` must contain at least one agent
+- `active_agent_id` must be present in `agent_ids`
+- agents are global definitions; this call updates per-conversation
+  `AgentInstance`s
+
+Result:
+
+```json
+{
+  "agent_instances": [AgentInstance, ...]
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "conversation_updated"`
+
+### `agents.list`
+
+Params:
+
+```json
+{"include_archived": false}
+```
+
+Result:
+
+```json
+{"agents": [Agent, ...]}
+```
+
+### `agents.get`
+
+Params:
+
+```json
+{"agent_id": 2}
+```
+
+Result:
+
+```json
+{"agent": Agent}
+```
+
+### `agents.create`
+
+Params:
+
+```json
+{
+  "name": "Researcher",
+  "description": "",
+  "model": "gpt-5-mini",
+  "response_profile": "fast",
+  "reasoning_effort": null,
+  "instruction_text": "Second-opinion specialist",
+  "instruction_mode": "append",
+  "temperature": 0.2
+}
+```
+
+Result:
+
+```json
+{"agent": Agent}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "agent_created"`
+
+### `agents.update`
+
+Params:
+
+```json
+{
+  "agent_id": 2,
+  "name": "Researcher",
+  "description": "",
+  "model": "gpt-5-mini",
+  "response_profile": "fast",
+  "reasoning_effort": null,
+  "instruction_text": "Second-opinion specialist",
+  "instruction_mode": "append",
+  "temperature": 0.2,
+  "archived": false
+}
+```
+
+Result:
+
+```json
+{"agent": Agent}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "agent_updated"`
+
+### `agents.archive`
+
+Params:
+
+```json
+{
+  "agent_id": 2,
+  "archived": true
+}
+```
+
+Result:
+
+```json
+{"agent": Agent}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "agent_updated"`
+
+### `agents.consult`
+
+Private backend consultation between one agent and another. This does not create
+an assistant turn by itself and does not mutate normal visible thread
+continuation state.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "target_agent_id": 2,
+  "task_text": "Give me a concise second opinion.",
+  "caller_agent_instance_id": 6,
+  "context_mode": "isolated"
+}
+```
+
+`caller_agent_instance_id` is optional. `context_mode` must be one of:
+
+- `isolated`
+- `brief`
+- `shared_transcript`
+
+Result:
+
+```json
+{
+  "consultation": {
+    "conversation_id": 100,
+    "caller_agent_id": 1,
+    "caller_agent_instance_id": 6,
+    "caller_agent_name": "Default",
+    "target_agent_id": 2,
+    "target_agent_name": "Researcher",
+    "context_mode": "isolated",
+    "model": "gpt-5-mini",
+    "text": "Concise consult result",
+    "response_id": "resp_...",
+    "usage": {
+      "input_tokens": 123,
+      "output_tokens": 45,
+      "total_tokens": 168
+    },
+    "status": "completed"
+  }
+}
+```
+
+### `conversation.export_markdown`
+
+Params:
+
+```json
+{"conversation_id": 100}
+```
+
+Result:
+
+```json
+{"markdown": "# Conversation export\n..."}
+```
+
+### `conversation.upload_file`
+
+Upload text or base64-encoded file content to a connected executor by routing a
+durable `file.write` request through the normal executor claim/result flow.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "filename": "spec.pdf",
+  "content": "JVBERi0xLjcK...",
+  "encoding": "base64"
+}
+```
+
+If `path` is omitted, the backend falls back to `filename` and the upload lands
+in the executor's current directory/root first. The model can then use
+`file.mkdir` and `file.move` to reorganize it.
+
+Result:
+
+```json
+{
+  "tool_request": {
+    "id": 438,
+    "conversation_id": 100,
+    "tool_name": "file.write",
+    "status": "complete"
+  },
+  "result": {
+    "path": "/workspace/docs/spec.pdf",
+    "bytes_written": 24576,
+    "encoding": "base64"
+  }
+}
+```
+
+### `metrics.get_snapshot`
+
+Params:
+
+```json
+{}
+```
+
+Result:
+
+```json
+{
+  "state": "ready",
+  "title_text": "API today $0.12 · 14 req · 22.4k tok used",
+  "detail_text": "Spend today: $0.12 | Requests: 14 | Tokens: 22400",
+  "cost_amount": 0.12,
+  "currency": "usd",
+  "request_count": 14,
+  "total_tokens": 22400,
+  "error_text": null
+}
+```
+
+Fallback local-only result:
+
+```json
+{
+  "state": "local",
+  "title_text": "API local today 3 req · 4.2k tok used",
+  "detail_text": "Local app activity today | Requests: 3 | Tokens: 4200 | Org metric unavailable: ...",
+  "cost_amount": null,
+  "currency": "usd",
+  "request_count": 3,
+  "total_tokens": 4200,
+  "error_text": "..."
+}
+```
+
+### `chat.send`
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "text": "Write a summary of this plan."
+}
+```
+
+Behavior:
+
+- auto-titles the conversation from the first user message when enabled
+- persists the user message immediately
+- creates a pending assistant message immediately
+- starts OpenAI streaming in the backend
+
+Immediate result:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201,
+  "user_message_id": 200,
+  "user_message": Message,
+  "assistant_message": Message,
+  "effective_config": EffectiveConversationConfig
+}
+```
+
+Followed by async events described below.
+
+Broadcasts to all clients:
+
+- `workspace.changed` with `reason = "chat_prepared"`
+- `conversation.changed` with `reason = "stream_delta"` during streaming
+- `workspace.changed` with `reason = "chat_completed"`, `chat_cancelled`, or `chat_failed`
+
+### `chat.stop`
+
+Params:
+
+```json
+{
+  "stream_id": "stream-uuid"
+}
+```
+
+or:
+
+```json
+{
+  "conversation_id": 100
+}
+```
+
+Result:
+
+```json
+{
+  "stopped_stream_ids": ["stream-uuid"]
+}
+```
+
+### `tool.create_request`
+
+Creates a durable remote tool request for a conversation. This is the backend
+entry point that future provider integrations can also call internally.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "tool_name": "file.read",
+  "arguments": {
+    "path": "/workspace/project-a/README.md"
+  },
+  "request_message_id": null,
+  "assistant_message_id": null
+}
+```
+
+Result:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+Notes:
+
+- creation is durable
+- later routing to executor clients is filtered by:
+  - conversation scope
+  - advertised `supported_tools`
+  - request/argument compatibility for that executor, including safe-root
+    validation when applicable
+
+### `tool.get_request`
+
+Params:
+
+```json
+{
+  "tool_request_id": 12
+}
+```
+
+Result:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+### `tool.list_requests`
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "statuses": ["pending", "timed_out"],
+  "claimed_by_client_id": null,
+  "only_matching_executor": false,
+  "limit": 200
+}
+```
+
+All params are optional.
+
+Result:
+
+```json
+{
+  "tool_requests": [ToolRequest, "..."]
+}
+```
+
+### `tool.claim`
+
+Claims a pending or timed-out tool request for the current registered executor.
+
+Params:
+
+```json
+{
+  "tool_request_id": 12,
+  "lease_seconds": 30
+}
+```
+
+Result:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+Failure semantics:
+
+- if the request is already claimed, completed, errored, cancelled, or timed
+  out in a conflicting way, the backend returns a specific error message that
+  includes the current durable request state when available
+
+### `tool.submit_result`
+
+Completes a claimed tool request.
+
+Params:
+
+```json
+{
+  "tool_request_id": 12,
+  "result": {
+    "content": "file body",
+    "path": "/workspace/project-a/README.md"
+  }
+}
+```
+
+Result:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+Failure semantics:
+
+- if the request is no longer claimed by the submitting executor, the backend
+  returns a specific error describing the current durable state rather than a
+  generic claim failure
+
+### `tool.submit_error`
+
+Marks a claimed tool request as failed.
+
+Params:
+
+```json
+{
+  "tool_request_id": 12,
+  "error_text": "Permission denied"
+}
+```
+
+Result:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+Failure semantics:
+
+- mirrors `tool.submit_result`
+- if the request is already resolved or owned by another executor, the backend
+  returns the current state in the error message when available
+
+## Event Catalog
+
+### `server.ready`
+
+Returned once when a client session starts. In HTTP mode that means after
+`POST /session/open`; in WebSocket mode it is the first text frame sent by the
+server after connecting to `/ws`.
+
+Data:
+
+```json
+{"client_id":"server-generated-id"}
+```
+
+### `settings.changed`
+
+Broadcast to all clients after `settings.update`.
+
+Data:
+
+```json
+{
+  "settings": {
+    "...": "same shape as settings.get"
+  }
+}
+```
+
+### `workspace.changed`
+
+Broadcast to all clients whenever shared workspace state changes.
+
+Current reasons include:
+
+- `agent_created`
+- `agent_updated`
+- `project_created`
+- `project_updated`
+- `category_created`
+- `category_updated`
+- `conversation_created`
+- `conversation_updated`
+- `node_moved`
+- `node_deleted`
+- `chat_prepared`
+- `chat_completed`
+- `chat_cancelled`
+- `chat_failed`
+- `executor_registered`
+- `executor_unregistered`
+
+Typical payload:
+
+```json
+{
+  "reason": "conversation_updated",
+  "project_id": 1,
+  "conversation_id": 100,
+  "node_id": 25
+}
+```
+
+Some reasons omit some IDs. Clients should code defensively.
+
+### `tool.requested`
+
+Sent only to registered executor clients whose `conversation_ids` match the
+conversation for the request and whose advertised tool set plus safe/unsafe
+capabilities allow that specific request.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+### `tool.created`
+
+Broadcast to all clients when a tool request is created.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest,
+  "requested_by_client_id": "ui-client-id"
+}
+```
+
+### `tool.claimed`
+
+Broadcast to all clients when an executor claims a request.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+### `tool.completed`
+
+Broadcast to all clients when an executor completes a request.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+### `tool.failed`
+
+Broadcast to all clients when an executor reports a failure.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest
+}
+```
+
+### `tool.requeued`
+
+Broadcast to all clients when a claimed request becomes claimable again, for
+example because the executor disconnected or its lease expired.
+
+Data:
+
+```json
+{
+  "tool_request": ToolRequest,
+  "reason": "lease_expired"
+}
+```
+
+### `conversation.changed`
+
+Broadcast to all clients as a lightweight hint that a conversation is mutating.
+
+Current reason:
+
+- `stream_delta`
+- `tool_result`
+
+Typical payload:
+
+```json
+{
+  "reason": "stream_delta",
+  "conversation_id": 100,
+  "stream_id": "stream-uuid"
+}
+```
+
+Recommended behavior:
+
+- if that conversation is visible, debounce a `conversation.get_snapshot`
+- do not assume the event carries the actual message delta
+
+### `chat.started`
+
+Sent only to the initiating client after backend stream start.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201
+}
+```
+
+### `chat.delta`
+
+Sent only to the initiating client with partial assistant text.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201,
+  "delta": "partial text",
+  "message": Message
+}
+```
+
+The `message` object is the backend’s persisted assistant message after the
+latest append.
+
+### `chat.progress`
+
+Sent only to the initiating client as a lightweight heartbeat during long
+reasoning, tool-use, or finalization phases, even when no new text delta is
+available yet.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201,
+  "phase": "thinking",
+  "last_event_type": "response.created",
+  "response_id": "resp_...",
+  "elapsed_seconds": 7.2,
+  "idle_seconds": 1.0
+}
+```
+
+Current phases include:
+
+- `starting`
+- `thinking`
+- `searching_web`
+- `consulting_agent`
+- `running_tools`
+- `streaming`
+- `finalizing`
+
+### `chat.completed`
+
+Sent only to the initiating client when the assistant message finishes.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "response_id": "resp_...",
+  "message": Message
+}
+```
+
+### `chat.cancelled`
+
+Sent only to the initiating client when a stream is stopped.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "response_id": "resp_...",
+  "message": Message
+}
+```
+
+Important semantics:
+
+- stop is not treated like a hard error
+- the partial assistant message is preserved and persisted
+- the backend clears the remote response linkage so the next send rebuilds from
+  local history instead of trying to resume a cancelled remote thread
+
+### `chat.failed`
+
+Sent only to the initiating client when the backend marks the assistant message
+as errored.
+
+Data:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "response_id": "resp_...",
+  "error": "Human-readable error text",
+  "message": Message
+}
+```
+
+## Effective Configuration Rules
+
+The backend computes the request configuration in this order.
+
+If `conversation.inherits_project_defaults` is `true`:
+
+1. start from shared global defaults
+2. apply project defaults
+3. apply each category in the path from outermost to innermost
+4. use the result for the send
+
+If `conversation.inherits_project_defaults` is `false`:
+
+1. use conversation overrides
+2. fall back to shared global defaults where needed
+
+Fields affected:
+
+- model
+- response profile
+- explicit reasoning effort
+- instruction text
+- temperature
+
+Then the active `Agent` overlay is applied on top of that base conversation
+configuration.
+
+The active agent can override:
+
+- model
+- response profile
+- reasoning effort
+- instruction text, using the agent's own `instruction_mode`
+- temperature
+
+If `conversation.apply_global_agent_instructions` is `true` and the shared
+setting `agent_instructions` is non-empty, the backend prepends that global
+instruction block ahead of the resolved conversation/agent instructions.
+
+Current backend request policy:
+
+- every `chat.send` goes through the active backend provider
+- the backend sends `tools=[{"type":"web_search"}]` and `tool_choice="auto"`
+  when the active provider is `openai`, unless the resolved reasoning level is
+  `minimal`
+- when the resolved reasoning level is `minimal`, web search is omitted
+- this is server policy, not something clients need to request explicitly
+
+When the active provider is `ollama`:
+
+- the backend uses Ollama's `/api/chat` API instead of OpenAI Responses
+- `previous_response_id` is not used
+- response retrieval is not available
+- reasoning-effort features are not currently emulated
+- if `OLLAMA_API_KEY` or `--ollama-api-key` is configured, the backend exposes
+  `web_search` and `web_fetch` tools through Ollama tool calling and executes
+  those tool calls server-side
+- if a single tool round returns multiple read-only tool calls, the backend may
+  execute them in parallel
+
+Reasoning resolution:
+
+- explicit reasoning effort wins
+- otherwise response profile maps to a reasoning effort
+- unsupported models omit the reasoning parameter in the OpenAI request
+
+Category instruction behavior:
+
+- `override` replaces the inherited instruction text accumulated so far
+- `append` appends to the inherited instruction text with a blank-line separator
+
+External provider tool behavior:
+
+- `provider.external.tool_format` / `--external-tool-format` accepts:
+  - `auto`
+  - `native`
+  - `openai_harmony`
+- `auto` keeps native structured tools when the external provider advertises
+  them and otherwise auto-enables Harmony tool parsing for `gpt-oss*` model
+  names
+- Harmony mode decorates tool specs with `functions.<tool_name>` recipients and
+  accepts Harmony-formatted tool calls in assistant text
+
+## Client Recommendations
+
+For Android, iOS, or another UI, this approach should work well.
+
+### 1. Keep one long-lived client session or WebSocket
+
+Open one backend session per app session if possible. For HTTP clients, reuse
+the returned `client_id` for all RPC calls and keep polling `/events` in the
+background. For WebSocket clients, keep one `/ws` connection open and let it
+carry both responses and async events.
+
+### 2. Build around snapshots, not patch-only events
+
+Good pattern:
+
+- load workspace with `workspace.load`
+- open a conversation with `conversation.get_snapshot`
+- on `workspace.changed`, refresh the affected part of the workspace
+- on `conversation.changed`, debounce `conversation.get_snapshot` if that chat is
+  visible
+- on reconnect, reload all visible state from snapshots
+
+If you need fallback polling, prefer:
+
+- `workspace.get_state_token`
+- `conversation.get_state_token`
+
+and only request the full snapshot if the token changed.
+
+### 3. Use `chat.delta` only for the initiating chat screen
+
+For the client that started the send:
+
+- optimistically append `user_message`
+- show the returned `assistant_message`
+- apply `chat.delta` incrementally for smooth rendering
+- reconcile with `chat.completed`, `chat.cancelled`, `chat.failed`, or a later
+  `conversation.get_snapshot`
+
+For other clients:
+
+- rely on `conversation.changed` and `workspace.changed`
+- fetch the canonical snapshot instead of trying to reconstruct another
+  client’s stream delta locally
+
+### 4. Handle disconnects as recoverable
+
+If the app backgrounds, loses network, or reconnects:
+
+- open a new client session or reconnect `/ws`
+- wait for `server.ready`
+- refetch `workspace.load`
+- refetch `conversation.get_snapshot` for any open conversations
+
+Do not assume an in-progress stream was lost. The server may have completed it
+while the client was away.
+
+### 5. Debounce refreshes
+
+The backend already persists stream deltas. Another client can see frequent
+`conversation.changed` events while a response is streaming. Debounce reloads
+instead of fetching on every single event.
+
+Practical mobile guidance:
+
+- foreground visible chat: refresh every 200-500 ms while receiving
+  `conversation.changed`
+- background chats: wait for `workspace.changed` completion/failure or manual
+  reopen
+
+For idle fallback polling:
+
+- poll `conversation.get_state_token` instead of `conversation.get_snapshot`
+- poll `workspace.get_state_token` instead of `workspace.load`
+- only fetch the heavier snapshot if the token changed
+
+### 6. Expect plain string errors
+
+Backend errors currently come back as:
+
+```json
+{"type":"response","id":"req-1","ok":false,"error":{"message":"..."}}
+```
+
+Surface that text directly in development builds. It is currently the main error
+contract.
+
+## Minimal Client Flow
+
+### App startup
+
+HTTP:
+
+1. `POST /session/open`
+2. start polling `/events`
+3. wait for or ignore `server.ready`
+4. call `settings.get`
+5. call `workspace.load`
+6. render the tree
+
+WebSocket:
+
+1. connect `ws://127.0.0.1:8765/ws`
+2. wait for `server.ready`
+3. send `settings.get`
+4. send `workspace.load`
+5. render the tree
+
+### Open conversation
+
+1. call `conversation.get_snapshot`
+2. render messages
+3. keep listening for `conversation.changed` and `workspace.changed`
+
+### Send message
+
+1. call `chat.send`
+2. render returned `user_message`
+3. render returned placeholder `assistant_message`
+4. process `chat.started`
+5. process zero or more `chat.delta`
+6. finish on `chat.completed`, `chat.cancelled`, or `chat.failed`
+7. reconcile from `conversation.get_snapshot` if anything looks inconsistent
+
+### Stop message
+
+1. call `chat.stop` with `stream_id` or `conversation_id`
+2. wait for `chat.cancelled`
+3. refetch `conversation.get_snapshot` if needed
+
+## Non-Goals of the Current Protocol
+
+The current backend does not provide:
+
+- auth or per-user sessions
+- TLS
+- explicit presence or typing indicators
+- fine-grained subscriptions per conversation
+- delta streams for non-originating clients
+- backward-compatibility guarantees across arbitrary future versions
+
+If building another client, code to this document and the live server together.
+When in doubt, treat the server implementation as final authority and update this
+document when the protocol changes.

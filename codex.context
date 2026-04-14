@@ -1,0 +1,847 @@
+OpenAI Workspace Client
+=======================
+
+Purpose
+-------
+This repo is a local-first desktop workspace manager and multi-agent chat
+client built with Python + PyQt6.
+
+The important current architecture is:
+- the desktop app is a client
+- the backend owns persistence, config resolution, chat execution, and tool
+  orchestration
+- the backend can run against SQLite or MySQL
+- the active LLM backend can be OpenAI or Ollama
+- conversations are now agent-based, not just raw model/thinking settings
+
+The UI should be treated as a thin shell around backend JSON methods. If a new
+feature needs real state or behavior, add it to the backend/service layer first
+and only then expose it in the desktop client.
+
+High-Level Runtime Model
+------------------------
+- `run.py` starts the desktop client.
+- The desktop client auto-starts or connects to the shared backend server.
+- The backend process owns:
+  - workspace/project/category/conversation persistence
+  - global reusable agent definitions
+  - per-conversation agent-instance state
+  - effective config resolution
+  - chat streaming and recovery
+  - durable remote tool requests for executors
+  - cross-client change-event rebroadcast
+- Multiple UIs can connect to the same backend.
+- The backend must outlive any one UI connection.
+- A UI disconnect is not an implicit stop request.
+
+Current major behaviors:
+- long-running responses emit `chat.progress` heartbeats so the UI can show
+  `Thinking`, `Searching Web`, `Consulting Agent`, `Running Tools`, or
+  `Finalizing`
+- assistant messages may persist `timing` metadata with
+  `thinking_seconds`, `response_seconds`, and `total_seconds`
+- change propagation is DB-backed through the `change_events` table, not just
+  in-memory process-local events
+- idle UI polling is now token-gated
+  - chat windows poll cheap state tokens first
+  - full conversation snapshots are fetched only when the state token changed
+
+Project Layout
+--------------
+- `run.py`
+  - desktop app entry point
+- `serve_json.py`
+  - backend JSON server launcher
+- `chat_once.py`
+  - one-shot or follow-mode headless chat CLI
+- `runtime_config.py`
+  - shared backend host/port/timeouts used by the headless executor and client
+- `patch_tools.py`
+  - parser/applicator for Codex `*** Begin Patch` format
+- `workspace_protocol/`
+  - shared protocol library
+  - entity dataclasses, RPC contracts, and JSON encode/decode helpers shared by
+    backend, GUI client, executor, and CLI tooling
+- `workspace_transport/`
+  - shared transport library
+  - headless and Qt HTTP JSON session clients
+- `app/`
+  - `main.py`: application glue
+  - `bootstrap.py`: builds client-side services and windows around the backend
+  - `config.py`: app constants, model/profile/reasoning helpers, theme helpers,
+    Ollama thinking helpers
+- `backend/`
+  - `container.py`: backend service graph
+  - `shared_settings.py`: SQLite/MySQL-backed shared global settings
+  - `serializers.py`: compatibility wrapper over `workspace_protocol.codec`
+  - `json_server.py`: HTTP JSON + WebSocket backend server, chat runner, tool
+    orchestration, executor registry, cross-client events, long-poll event
+    delivery
+- `client/`
+  - `process_manager.py`: auto-start/connect helper for local backend
+  - `connection.py`: compatibility shim over `workspace_transport.qt`
+  - `executor_connection.py`: compatibility shim over
+    `workspace_transport.headless`
+  - `remote_services.py`: desktop-side backend proxy services
+  - `model_codec.py`: compatibility wrapper over `workspace_protocol.codec`
+- `llm_backends/`
+  - `base.py`: provider protocol, normalized stream events, backend function
+    tool contract
+  - `openai_provider.py`: OpenAI Responses implementation
+  - `ollama_provider.py`: Ollama `/api/chat` implementation
+  - `factory.py`: startup provider selection
+- `data/`
+  - `db.py`: DB wrapper for SQLite/MySQL
+  - `schema.py`: schema creation + migrations
+  - `repositories/`: all DB IO
+- `models/`
+  - compatibility re-export layer over `workspace_protocol.entities`
+- `services/`
+  - `workspace_service.py`: project/category/conversation creation and summaries
+  - `conversation_service.py`: effective config resolution, snapshots, token
+    summaries, transcript formatting
+  - `chat_session_service.py`: send preparation and assistant lifecycle
+  - `agent_service.py`: global agent CRUD helpers
+  - `agent_consult_service.py`: private backend primitive for one agent to
+    consult another
+  - `tool_request_service.py`: durable remote tool request orchestration
+  - `api_metrics_service.py`: shared titlebar usage/cost metric
+  - `settings_service.py`: client-only QSettings preferences
+  - `window_state_service.py`: window geometry/open-window restore state
+- `ui/`
+  - `main_window.py`: workspace tree, preview pane, workspace toolbar, agent
+    editor dock
+  - `chat_window.py`: chat UI, status/header, transcript, participants pane
+  - `agent_editor_dock.py`: global agent library/editor
+  - `conversation_agents_pane.py`: right-side participants pane for one
+    conversation
+  - `dialogs/`: project/category/conversation/global settings dialogs
+- `render/`
+  - `chat_template.html`, `chat.css`, `chat.js`: transcript shell and minimap
+  - `bridge.py`: QWebChannel bridge
+  - `markdown.py`: markdown rendering
+- `executors/`
+  - `executor.py`: shared base classes for headless executors
+  - `file_executor.py`: headless file/repo executor client
+  - `document_executor.py`: headless structured document executor client
+  - `email_executor.py`: headless IMAP/SMTP email executor client
+- `openai_client/`
+  - mostly legacy/helper wrappers; the main chat path now goes through
+    `llm_backends/`, not these classes
+- `CLIENT_PROTOCOL.md`
+  - JSON protocol reference for non-desktop clients
+
+Core Data Model
+---------------
+The DB is now the source of truth for:
+- `projects`
+- `tree_nodes`
+- `conversations`
+- `agents`
+- `agent_instances`
+- `messages`
+- `app_settings`
+- `change_events`
+- `tool_requests`
+
+Current table roles:
+- `projects`
+  - per-project defaults and archive state
+- `tree_nodes`
+  - workspace hierarchy for project/category/conversation nodes
+  - category settings still live in `metadata_json`
+- `conversations`
+  - local conversation identity and base override settings
+- `agents`
+  - global reusable agent definitions
+- `agent_instances`
+  - per-conversation instances of agents
+  - owns ordered roster membership, active state, and provider thread state
+- `messages`
+  - transcript rows including `user`, `assistant`, and `tool`
+- `app_settings`
+  - shared backend settings such as API keys, default model, user name, global
+    agent instructions
+- `change_events`
+  - cross-backend rebroadcast stream
+- `tool_requests`
+  - durable remote executor work items
+
+Important model details:
+- `Agent`
+  - global template with `name`, `description`, `model`,
+    `response_profile`, `reasoning_effort`, `instruction_text`,
+    `instruction_mode`, `temperature`, `builtin_key`, `archived`
+- `AgentInstance`
+  - belongs to one conversation
+  - fields include `conversation_id`, `agent_id`, `sort_order`, `is_active`,
+    `openai_response_id`, `state_json`
+- `Message`
+  - now includes `agent_instance_id` and `agent_name_snapshot`
+  - `content_structured_json` carries participant identity, usage, timing,
+    stopped/error flags, and tool metadata
+
+Important legacy note:
+- `conversations.remote_conversation_id` still exists for migration/compat
+  reasons, but the runtime no longer uses it for normal OpenAI threading
+- OpenAI thread continuation state now belongs on
+  `agent_instances.openai_response_id`
+
+Conversation / Agent Model
+--------------------------
+The system is now roster-based:
+- a conversation has an ordered list of `AgentInstance`s
+- exactly one agent instance is active for the next assistant turn
+- new conversations get a built-in global `Default` agent instance
+- agents are global definitions reused across many conversations
+- agent instances are the per-conversation realization of those agents
+
+Current semantics:
+- being in the roster means the agent participates in the conversation
+- being active means that agent's effective config is used for the next model
+  invocation
+- switching agents does not create a visible assistant message by itself
+- participant management is exposed through `conversation.set_agent_roster`
+
+Important current limitation:
+- there is no per-agent-instance override UI yet
+- the planned gear/instance-override flow is not implemented yet
+- conversation base overrides still exist and are edited in the conversation
+  settings dialog
+
+Current Split Direction
+-----------------------
+The codebase is now being separated into five logical pieces:
+- protocol/transport library
+  - `workspace_protocol/`
+  - `workspace_transport/`
+- backend
+  - `backend/`, `data/`, `llm_backends/`, and most of `services/`
+- GUI
+  - `app/`, `ui/`, `render/`, plus client-side remote proxies
+- executor
+  - `executors/executor.py`, `executors/file_executor.py`,
+    `executors/document_executor.py`, `executors/email_executor.py`,
+    `patch_tools.py`,
+    `conversation_locator.py`
+- command line tools
+  - `chat_once.py` today, with room for more headless utilities later
+
+This is still a staged refactor, not a final package publish. The current
+design rule is:
+- shared wire/data contracts belong in `workspace_protocol`
+- shared transport clients belong in `workspace_transport`
+- legacy import paths remain as compatibility shims until the rest of the tree
+  is migrated
+
+Settings and Effective Config Resolution
+----------------------------------------
+Current effective config layers are:
+1. shared backend defaults from `app_settings`
+2. project defaults
+3. category defaults along the tree path
+4. conversation base overrides, if inheritance is disabled
+5. active agent overlay
+6. optional global agent instructions, if enabled for that conversation
+
+Base resolution:
+1. If `conversation.inherits_project_defaults` is true:
+   - start from shared global defaults
+   - apply project defaults
+   - apply category defaults from outermost to innermost
+   - category instructions obey their own `append` vs `override` mode
+2. Otherwise:
+   - use conversation override fields, with shared global fallback for blanks
+
+Then the active agent overlays:
+- `model`
+- `response_profile`
+- `reasoning_effort`
+- `instruction_text` via the agent's own instruction mode
+- `temperature`
+
+Then, if `conversation.apply_global_agent_instructions` is true and the global
+setting `agent_instructions` is non-empty, those instructions are prepended
+ahead of the resolved conversation/agent instruction text.
+
+Important current source labeling:
+- inherited base only: `Project defaults` or `Project + category defaults`
+- non-inherited base: `Overrides`
+- agent changes append `+ agent <name>`
+- global agent instructions append `+ global agent instructions`
+
+Global Shared Settings
+----------------------
+Shared backend settings now include:
+- OpenAI API key
+- optional admin API key for usage/cost metrics
+- `user_display_name`
+- `agent_instructions`
+- default model
+- default response profile
+- default reasoning effort
+- default instruction text
+- default temperature
+- new-conversation inheritance default
+- auto-title behavior
+
+`user_display_name` matters because it is fed into message identity labeling and
+model instructions.
+
+`agent_instructions` is a global shared instruction block. It is not always
+active. It is only prepended when a conversation opts into
+`apply_global_agent_instructions`.
+
+Message and Identity Model
+--------------------------
+The chat system now distinguishes human and agent authors internally.
+
+New message behavior:
+- user messages persist
+  - `participant_kind = "human"`
+  - `participant_name = <global user display name>`
+- assistant messages persist
+  - `participant_kind = "agent"`
+  - `participant_name = <active agent name>`
+  - `agent_instance_id = <active instance>`
+  - `agent_name_snapshot = <active agent name>`
+
+When building model-visible history:
+- each human message is formatted like
+  `[Human participant: <name>]`
+- each agent-authored assistant message is formatted like
+  `[Agent participant: <name>]`
+
+The model instructions also get an identity note saying:
+- who the human is
+- that assistant messages labeled as agents were written by named agents
+- which agent is currently responding
+
+This means agents can see other agents' prior messages, and they can distinguish
+them from human messages.
+
+OpenAI Threading and Send Lifecycle
+-----------------------------------
+OpenAI threading is now per agent instance, not per conversation.
+
+Current rule:
+- `AgentInstance.openai_response_id` is reused only when all of the following
+  are true:
+  - the active provider supports remote threads
+  - the active instance has a stored `openai_response_id`
+  - the most recent completed assistant message belongs to that same
+    `agent_instance_id`
+  - that prior message was not a stopped partial
+- otherwise the next send rebuilds from local transcript and the stale
+  instance-level thread pointer is cleared
+
+Why this matters:
+- switching from Agent A to Agent B must not continue A's remote provider thread
+- a stopped/errored turn must not leave poisoned remote-thread state behind
+
+Current assistant lifecycle:
+- prepare:
+  - create human message
+  - choose active agent instance
+  - build model request
+  - create streaming assistant stub
+- complete:
+  - finalize content
+  - persist usage/timing
+  - update that instance's `openai_response_id` if supported
+- cancel:
+  - finalize partial content as a normal saved message
+  - mark `stopped = true`
+  - clear that instance's thread state
+- error:
+  - mark assistant message `error`
+  - persist error detail
+  - clear that instance's thread state
+
+Token Accounting
+----------------
+`ConversationSnapshot` now includes `token_usage`.
+
+It contains two distinct concepts:
+- historical spend so far
+  - `input_tokens_used`
+  - `output_tokens_used`
+  - `total_tokens_used`
+- estimated active context size if we rebuilt locally right now
+  - `estimated_context_tokens`
+  - `estimated_instruction_tokens`
+  - `estimated_message_tokens`
+
+It also includes `per_agent`, keyed by `agent_instance_id`.
+
+Current source of truth:
+- historical usage is summed from persisted assistant message
+  `content_structured_json["usage"]`
+- estimated current context is computed from the active agent's resolved
+  instructions plus the visible transcript
+- token estimation uses `tiktoken` when available, otherwise a heuristic
+  characters/4 fallback
+
+Important nuance:
+- `tokens used` is historical spend
+- `estimated_context_tokens` is the rebuilt local prompt estimate
+- these are intentionally not the same number
+
+ConversationSnapshot and JSON Surface
+-------------------------------------
+Backend conversation snapshots now include:
+- `conversation`
+- `project`
+- `tree_node`
+- `path`
+- `messages`
+- `effective_config`
+- `token_usage`
+- `agents`
+- `agent_instances`
+- `executors`
+- `state_token`
+- `global_state_token`
+
+Important nuance:
+- `ConversationService.get_snapshot()` fills `agents`, `agent_instances`,
+  `messages`, `effective_config`, `token_usage`, and the base conversation
+  `state_token`
+- the JSON server injects:
+  - live matching executor registrations
+  - the final executor-aware `state_token`
+  - `global_state_token`
+
+Key JSON methods relevant to the current system:
+- `settings.get`
+- `settings.update`
+- `agents.list`
+- `agents.get`
+- `agents.create`
+- `agents.update`
+- `agents.archive`
+- `agents.consult`
+- `workspace.load`
+- `workspace.get_state_token`
+- `conversation.get_snapshot`
+- `conversation.get_state_token`
+- `conversation.set_agent_roster`
+- `conversation.update_settings`
+- `chat.send`
+- `chat.stop`
+- `executor.register`
+- `executor.heartbeat`
+- `executor.unregister`
+- `tool.create_request`
+- `tool.get_request`
+- `tool.list_requests`
+- `tool.claim`
+- `tool.submit_result`
+- `tool.submit_error`
+
+Agent Consultation
+------------------
+There are now two layers for consultation:
+
+1. backend primitive
+- `services/agent_consult_service.py`
+- private consult between agents
+- no visible transcript mutation by itself
+- does not touch normal `AgentInstance.openai_response_id`
+- always uses `previous_response_id = None`
+- does not expose executor tools to consults
+- supports context modes:
+  - `isolated`
+  - `brief`
+  - `shared_transcript`
+
+2. model-exposed tool
+- tool name: `agent.consult`
+- exposed dynamically only when there are other participating agents in the
+  current conversation
+- targets only roster participants, not arbitrary global agents
+- target labels are exact strings like `Researcher [instance:2]`
+- the wrapper persists an audit `tool` message into the transcript
+
+Current consult tool behavior:
+- the consulted agent is told:
+  - who the human is
+  - which agent is asking
+  - that it is replying to the caller, not directly to the human
+- consult results are private tool outputs inside the current assistant turn
+- the tool message persists metadata such as:
+  - caller instance
+  - target agent
+  - task text
+  - context mode
+  - consult model
+  - consult response id
+  - usage
+
+Synchronization and Refresh
+---------------------------
+The app now has an explicit split between:
+- event-driven invalidation
+- token-based fallback polling
+- full snapshot fetches
+
+Current backend state-token surfaces:
+- `conversation.get_state_token`
+  - cheap conversation-scoped token
+  - derived from:
+    - `conversations.updated_at`
+    - message count, max message id, max message `updated_at`
+    - agent-instance count, max instance id, active agent id, max instance
+      `updated_at`
+    - matching executor roster signature for that conversation
+- `workspace.get_state_token`
+  - cheap global/shared token
+  - derived from:
+    - app settings count/max `updated_at`
+    - project count/max `updated_at`
+    - visible tree node count/max `updated_at`
+    - global agent count/max `updated_at`
+
+Current client behavior:
+- backend events are still the primary sync signal
+- the chat window idle timer is only a fallback
+- on each timer tick, the client compares:
+  - latest known conversation state token
+  - latest known global state token
+- if neither changed, it skips `conversation.get_snapshot`
+- if either changed, it fetches the full conversation snapshot
+
+Important implication:
+- repeated idle refresh traffic should now be cheap token requests, not repeated
+  full snapshot loads, unless state actually changed
+
+Providers
+---------
+The runtime provider is selected at backend startup.
+
+OpenAI provider:
+- uses the OpenAI Responses API
+- normal no-backend-tool path:
+  - `input = latest_user_text` when continuing a remote thread
+  - otherwise `input = full message list`
+  - `instructions`
+  - `temperature` when present
+  - `reasoning = {"effort": ...}` when supported
+  - `tools = [{"type": "web_search"}]` unless reasoning is `minimal`
+  - `tool_choice = "auto"` when tools are present
+  - `stream = True`
+  - `store = True`
+- tool-enabled path:
+  - if backend function tools are available, the provider enters an iterative
+    Responses tool loop
+  - retrieves the canonical response after each round
+  - extracts `function_call` items
+  - sends `function_call_output` items back for the next round
+  - currently used for `agent.consult`
+- supports response retrieval after stream completion/failure recovery
+
+Ollama provider:
+- uses `/api/chat`
+- no remote thread continuation
+- no response retrieval
+- no org usage metrics
+- always exposes `web_search` and `web_fetch`
+  - hosted Ollama web tools if an API key is configured
+  - fallback local web client otherwise
+- exposes known executor tools automatically when a matching executor is online
+  and advertises them via `supported_tools`
+- exposes backend function tools such as `agent.consult` when present
+- executes multiple read-only tool calls in parallel when a single round
+  returns more than one safe read-only tool request
+- supports Ollama-specific thinking models through the `think` argument when the
+  model advertises support
+- the service layer rejects combinations that request thinking on a model that
+  does not advertise it
+
+External provider:
+- speaks the backend's generic `/v1/responses` and `/v1/responses/stream`
+  protocol
+- supports native structured tools when the provider advertises them
+- supports `openai_harmony` tool formatting for `gpt-oss*`-style models
+- current selection order:
+  - provider-advertised `tool_format` / `tool_protocol`
+  - configured `provider.external.tool_format`
+  - auto-enable Harmony for `gpt-oss*`
+  - otherwise use native structured tools when available
+- Harmony mode decorates tools with `functions.<name>` recipients and parses
+  Harmony-formatted tool calls back into canonical backend tool calls
+
+Thinking / Response Profile Rules
+---------------------------------
+Current response profiles:
+- `instant`
+- `fast`
+- `balanced`
+- `pro`
+
+Current reasoning-effort options:
+- `none`
+- `minimal`
+- `low`
+- `medium`
+- `high`
+- `xhigh`
+
+Current mapping in `app/config.py`:
+- `instant` -> `minimal`
+- `fast` -> `low`
+- `balanced` -> `medium`
+- `pro` -> `high`
+
+Resolution rule:
+- explicit reasoning effort wins
+- otherwise response profile maps to reasoning effort
+
+Current support heuristics:
+- OpenAI-side reasoning is treated as supported when model IDs start with
+  `gpt-5` or `o`
+- Ollama-side thinking support is gated by explicit model helper tables in
+  `app/config.py`
+
+Remote Tools and Executors
+--------------------------
+Remote executor orchestration is backend-owned and durable.
+
+Current executor model:
+- executors register over the same HTTP backend session model as clients
+- registrations include:
+  - conversation/path scope
+  - tool list
+  - allowed roots
+  - safe vs unsafe mode
+  - executor display name
+- safe executors are path-restricted
+- safe mode treats `"/"` as an alias for the executor's first allowed root
+- unsafe executors can expose `shell.exec`
+- tool routing is filtered twice:
+  - first by conversation scope and advertised `supported_tools`
+  - then by whether the concrete request arguments are valid for that executor
+    (for example, safe-root path checks)
+
+Current headless executor facts:
+- `executors/executor.py` is now the shared Qt-free base module
+- `executors/file_executor.py` and `executors/document_executor.py` are the
+  main runnable filesystem/document entrypoints
+- `executors/email_executor.py` is the runnable email entrypoint and uses a
+  separate YAML config for IMAP/SMTP login and host details
+- it imports backend host/port defaults from `runtime_config.py`
+- it can be launched directly as a standalone headless process
+- it defaults safe mode roots to the current working directory when `--root` is
+  not provided
+- `file_executor.py --index_repo` forces repo-memory indexing at startup for
+  current repo roots
+- `file_executor.py --enable git` advertises `git.exec`
+- `file_executor.py --enable build` advertises `build.exec` and prints a
+  startup warning because build tools may execute untrusted code
+- shutdown logic explicitly closes the backend session and joins the reader
+  thread
+
+Supported executor tools:
+- `file.read`
+- `file.write`
+- `file.patch`
+- `file.list`
+- `file.find`
+- `file.mkdir`
+- `file.move`
+- `file.classify`
+- `file.stat`
+- `file.search_text`
+- `git.exec` when git capability is enabled
+- `build.exec` when build capability is enabled
+- `document.read`
+- `email.check_connection`
+- `email.list_mailboxes`
+- `email.list_messages`
+- `email.read_message`
+- `email.read_attachment`
+- `email.write_message`
+- `email.create_mailbox`
+- `email.rename_mailbox`
+- `email.delete_mailbox`
+- `repo_map`
+- `symbol_lookup`
+- `search_code_lexical`
+- `expand_neighbors`
+- `memory_lookup`
+- `read_span`
+- `read_file`
+- `write_memory_note`
+- `get_file_hash`
+- `reindex_file`
+- `reindex_repo`
+- `shell.exec` only in unsafe mode
+
+Repository-memory behavior:
+- implemented under `executors/repo_memory/`
+- indexes stay in RAM only
+- uses tree-sitter for symbols, watchdog for invalidation, and `rg` for lexical
+  search
+- controller policy requires:
+  - `memory_lookup` before rereading source when possible
+  - prefer `symbol_lookup` / `search_code_lexical` before `read_span`
+  - prefer `read_span` before `read_file`
+  - reject identical repeated tool calls within a short cooldown
+  - cap repeated rereads of the same unchanged file hash
+- repeated-read rejections are expected behavior, not executor crashes
+
+Important patching behavior:
+- `file.patch` now supports Codex `*** Begin Patch` format directly through
+  `patch_tools.py`
+- patch validation can derive target paths from the patch body itself
+- legacy unified-diff + system `patch` is still supported as a fallback
+
+Current server-side tool behavior:
+- remote executor tool calls are durable `tool_requests`
+- inline backend tools such as `agent.consult` are not `tool_requests`
+  - they execute immediately inside the backend
+  - they still persist transcript `tool` messages for auditability
+- `tool.get_request` can be used by executors after claim/result/error failures
+  to inspect the current durable state
+- backend claim/result/error failure messages now include current request state
+  when available
+
+UI Notes
+--------
+Main window:
+- `QTreeView` + custom tree model
+- right-side preview pane for project/category/conversation summaries
+- menu bar intentionally hidden
+- primary command surface is the `Workspace` toolbar
+- includes an `Agent Editor` action and right-side dock
+- the agent editor is global, not per-conversation
+- the toolbar can still be restored if hidden
+
+Global settings dialog:
+- now includes:
+  - OpenAI API key
+  - optional admin API key
+  - `Your Name`
+  - `Agent Instructions`
+  - default model/profile/thinking/instructions/temperature
+  - theme
+  - restore windows
+  - default inheritance
+  - auto titles
+
+Agent editor dock:
+- edits global `Agent` definitions
+- supports create, update, archive/restore
+- blank model/profile/thinking/temperature fields mean inherit the conversation
+  base config when that agent is active
+
+Chat window:
+- one top-level window per conversation
+- header currently shows:
+  - copyable title
+  - breadcrumb
+  - effective model chip
+  - document-style context button
+  - participants button
+  - tool-output toggle
+  - export button
+  - conversation settings button
+  - compact live status chip
+- the old config-source and thinking chips are still backed by data but are
+  currently hidden in the header
+- the title can be right-clicked to copy
+- tool messages are hidden by default and can be toggled on
+- the idle refresh timer now checks state tokens before asking the backend for
+  a full snapshot
+
+Participants pane:
+- toggled from the small `person` button in the chat header
+- right-side pane showing:
+  - top non-removable human participant
+  - any matching executors for the conversation
+  - agent participants
+- double-clicking an agent makes it active
+- add/remove is disabled while a response is in progress
+
+Conversation settings dialog:
+- still edits the conversation base layer
+- controls:
+  - inherit project/category defaults
+  - model/profile/thinking/instruction/temperature overrides
+  - apply global agent instructions
+- executor tools are now automatic based on connected executor capabilities
+- this dialog does not yet manage the conversation roster
+
+Transcript rendering:
+- `QWebEngineView` with a single persistent HTML shell
+- incremental JS updates
+- right-side minimap remains part of the transcript surface
+- code copy goes through the QWebChannel bridge back to Python
+
+API Usage Metric
+----------------
+The app still has a shared titlebar usage metric.
+
+Behavior:
+- main and chat windows append a cached API metric to the native window title
+- the metric refreshes on startup, periodically, and after chat completion/error
+- preferred source is OpenAI org usage/cost endpoints
+- fallback is local app activity from persisted assistant message usage
+
+Auth order:
+- stored admin key
+- `OPENAI_ADMIN_API_KEY`
+- regular resolved API key
+
+Known Practical Limitations
+---------------------------
+- live networked provider behavior may be hard to exercise in headless sandbox
+  environments
+- `QWebEngineView` behavior is still harder to fully validate offscreen than
+  the service/backend layers
+- some older files and fields remain for compatibility, even if the runtime now
+  goes through newer abstractions
+- per-agent-instance override UI is not built yet
+- the roster model currently supports one active speaker at a time; there is no
+  autonomous multi-agent roundtable loop built into the visible conversation
+
+Behavioral Expectations for Future Changes
+------------------------------------------
+- prefer adding capabilities under `backend/`, `services/`, or repositories,
+  not directly in widgets
+- the desktop client should use backend JSON methods instead of direct DB access
+- preserve the local-first workspace tree and chat-window architecture
+- keep persistence logic out of widgets
+- keep provider/network logic out of widgets
+- use repositories for DB access, not raw SQL in widgets or high-level UI code
+- if touching config resolution, consider the full stack:
+  - shared defaults
+  - project defaults
+  - category defaults
+  - conversation base overrides
+  - active agent overlay
+  - optional global agent instructions
+- if touching threading/recovery, remember that OpenAI remote state now belongs
+  to `AgentInstance`, not `Conversation`
+- if changing participant logic, preserve the human/agent identity metadata path
+- if changing consult behavior, keep the distinction between:
+  - the backend primitive
+  - the model-exposed tool wrapper
+- if changing executors, keep the headless path Qt-free
+
+Useful Verification Commands
+----------------------------
+From repo root:
+- `python3 -m compileall utils/openai_workspace_client`
+- `python3 utils/openai_workspace_client/serve_json.py --port 8765`
+- `python3 utils/openai_workspace_client/run.py`
+- `python3 utils/openai_workspace_client/executors/file_executor.py --help`
+- `python3 utils/openai_workspace_client/executors/document_executor.py --help`
+
+Typical smoke-test targets:
+- old DB migration into the current schema
+- effective config resolution with project/category/conversation/agent layers
+- per-agent OpenAI thread reuse vs forced local rebuild after agent switches
+- conversation snapshot contents, especially `token_usage`
+- dynamic consult tool exposure for a roster with 2+ agents
+- safe executor path validation and `apply_patch` handling

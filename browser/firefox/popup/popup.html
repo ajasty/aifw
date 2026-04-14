@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenAI Workspace Client</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="header">
+        <div>
+          <p class="eyebrow">OpenAI Workspace Client</p>
+          <h1>Browser Executor</h1>
+          <p id="status-copy" class="status-copy">Disconnected.</p>
+        </div>
+        <div id="status-chip" class="status-chip status-disconnected">Disconnected</div>
+      </header>
+
+      <form id="connect-form" class="panel">
+        <label class="field-label" for="host-input">Backend Host</label>
+        <div class="host-row">
+          <input
+            id="host-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="http://127.0.0.1:8765"
+          />
+          <button id="connect-button" type="submit">Connect</button>
+        </div>
+        <p class="hint">Load channels from the backend, then choose one conversation for this tab.</p>
+      </form>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>Current Tab</h2>
+          <button id="disconnect-button" class="secondary" type="button">Disconnect</button>
+        </div>
+        <p id="channel-copy" class="channel-copy">Disconnected.</p>
+        <p id="error-copy" class="error-copy" hidden></p>
+      </section>
+
+      <section class="panel tree-panel">
+        <div class="section-head">
+          <h2>Channels</h2>
+        </div>
+        <div id="tree-root" class="tree-root"></div>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

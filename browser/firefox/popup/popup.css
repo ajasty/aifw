@@ -1,0 +1,262 @@
+:root {
+  color-scheme: light;
+  --bg: #f5efe6;
+  --panel: rgba(255, 252, 247, 0.96);
+  --panel-border: rgba(34, 52, 61, 0.12);
+  --text: #1f2b33;
+  --muted: #61717c;
+  --accent: #0f766e;
+  --accent-strong: #0c5d56;
+  --danger: #c0392b;
+  --connected-bg: #dff4e8;
+  --connected-text: #155d3b;
+  --connecting-bg: #fdf1ce;
+  --connecting-text: #915f00;
+  --disconnected-bg: #f7d9d4;
+  --disconnected-text: #8a2f23;
+  --shadow: 0 16px 32px rgba(28, 39, 46, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 380px;
+  max-width: 380px;
+  background:
+    radial-gradient(circle at top right, rgba(15, 118, 110, 0.15), transparent 38%),
+    linear-gradient(180deg, #fbf7f1 0%, var(--bg) 100%);
+  color: var(--text);
+  font: 13px/1.45 "Avenir Next", "Segoe UI", "Helvetica Neue", sans-serif;
+}
+
+.app {
+  padding: 14px;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.eyebrow {
+  margin: 0 0 2px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+h1,
+h2 {
+  margin: 0;
+  font-weight: 700;
+}
+
+h1 {
+  font-size: 19px;
+}
+
+h2 {
+  font-size: 13px;
+}
+
+.status-copy,
+.channel-copy,
+.hint,
+.error-copy {
+  margin: 0;
+}
+
+.status-copy,
+.hint,
+.channel-copy {
+  color: var(--muted);
+}
+
+.status-chip {
+  border-radius: 999px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.status-connected {
+  background: var(--connected-bg);
+  color: var(--connected-text);
+}
+
+.status-connecting {
+  background: var(--connecting-bg);
+  color: var(--connecting-text);
+}
+
+.status-disconnected {
+  background: var(--disconnected-bg);
+  color: var(--disconnected-text);
+}
+
+.panel {
+  margin-bottom: 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  padding: 12px;
+}
+
+.field-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.host-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+input,
+button,
+summary {
+  font: inherit;
+}
+
+input {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(31, 43, 51, 0.16);
+  border-radius: 12px;
+  background: #fffdf8;
+  color: var(--text);
+}
+
+input:focus {
+  outline: 2px solid rgba(15, 118, 110, 0.2);
+  outline-offset: 1px;
+  border-color: rgba(15, 118, 110, 0.45);
+}
+
+button {
+  border: 0;
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--accent);
+  color: white;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+button:hover:enabled {
+  background: var(--accent-strong);
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+button.secondary {
+  background: rgba(31, 43, 51, 0.08);
+  color: var(--text);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.error-copy {
+  margin-top: 8px;
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.tree-panel {
+  margin-bottom: 0;
+}
+
+.tree-root {
+  max-height: 320px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.tree-empty {
+  padding: 10px 2px 2px;
+  color: var(--muted);
+}
+
+.tree-branch {
+  margin-bottom: 6px;
+}
+
+.tree-branch details {
+  border-left: 2px solid rgba(15, 118, 110, 0.15);
+  padding-left: 8px;
+}
+
+.tree-branch summary {
+  cursor: pointer;
+  list-style: none;
+  color: var(--text);
+  font-weight: 700;
+  padding: 4px 0;
+}
+
+.tree-branch summary::-webkit-details-marker {
+  display: none;
+}
+
+.tree-children {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+  padding-bottom: 4px;
+}
+
+.tree-leaf {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(31, 43, 51, 0.08);
+  color: var(--text);
+}
+
+.tree-leaf:hover:enabled {
+  background: rgba(15, 118, 110, 0.08);
+}
+
+.tree-leaf.selected {
+  background: rgba(15, 118, 110, 0.12);
+  border-color: rgba(15, 118, 110, 0.3);
+  color: var(--accent-strong);
+}
+
+.leaf-title {
+  display: block;
+  font-weight: 700;
+}
+
+.leaf-path {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
