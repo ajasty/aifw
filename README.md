@@ -1,4 +1,4 @@
-# OpenAI Workspace Client
+# AI Workspace Client
 
 A local-first desktop chat client and workspace manager built with PyQt6.
 
