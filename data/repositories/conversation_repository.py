@@ -17,6 +17,7 @@ class ConversationRepository:
         project_id: int,
         tree_node_id: int,
         title: str,
+        created_by_user_id: int | None,
         model_override: str | None,
         response_profile_override: str | None,
         reasoning_effort_override: str | None,
@@ -36,19 +37,20 @@ class ConversationRepository:
             cursor = conn.execute(
                 """
                 INSERT INTO conversations (
-                    project_id, tree_node_id, title, model, system_prompt,
+                    project_id, tree_node_id, title, created_by_user_id, model, system_prompt,
                     model_override, response_profile_override, reasoning_effort_override,
                     instruction_override, temperature_override,
                     inherits_project_defaults, allow_remote_file_tools, apply_global_agent_instructions,
                     disabled_global_executor_keys_json, remote_conversation_id,
                     created_at, updated_at, archived
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project_id,
                     tree_node_id,
                     title.strip() or "New Chat",
+                    created_by_user_id,
                     _clean_optional_text(model_cache) or "",
                     (instruction_cache or "").strip(),
                     _clean_optional_text(model_override),
@@ -207,6 +209,7 @@ class ConversationRepository:
             project_id=int(row["project_id"]),
             tree_node_id=int(row["tree_node_id"]),
             title=str(row["title"]),
+            created_by_user_id=int(row["created_by_user_id"]) if row["created_by_user_id"] is not None else None,
             model_override=_clean_optional_text(row["model_override"]),
             response_profile_override=_clean_optional_text(row["response_profile_override"]),
             reasoning_effort_override=_clean_optional_text(row["reasoning_effort_override"]),

@@ -18,6 +18,7 @@ class ToolRequestRepository:
         conversation_id: int,
         tool_name: str,
         arguments_json: dict[str, Any],
+        requested_by_user_id: int | None = None,
         requested_by_client_id: str | None = None,
         request_message_id: int | None = None,
         assistant_message_id: int | None = None,
@@ -32,18 +33,20 @@ class ToolRequestRepository:
                     tool_name,
                     arguments_json,
                     status,
+                    requested_by_user_id,
                     requested_by_client_id,
                     request_message_id,
                     assistant_message_id,
                     created_at,
                     updated_at
                 )
-                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
                     tool_name,
                     encoded_arguments,
+                    requested_by_user_id,
                     requested_by_client_id,
                     request_message_id,
                     assistant_message_id,
@@ -357,6 +360,7 @@ class ToolRequestRepository:
             tool_name=str(row["tool_name"]),
             arguments_json=arguments,
             status=str(row["status"]),
+            requested_by_user_id=int(row["requested_by_user_id"]) if row["requested_by_user_id"] is not None else None,
             requested_by_client_id=str(row["requested_by_client_id"]) if row["requested_by_client_id"] is not None else None,
             request_message_id=int(row["request_message_id"]) if row["request_message_id"] is not None else None,
             assistant_message_id=int(row["assistant_message_id"]) if row["assistant_message_id"] is not None else None,

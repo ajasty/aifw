@@ -6,6 +6,7 @@ from typing import Any, Callable, Iterable
 
 from app.config import AVAILABLE_MODELS
 from backend.logging_utils import get_backend_logger, log_web_request
+from executors.tool_support import WEB_SEARCH_TOOL, tool_to_openai_responses_payload
 
 from .base import (
     LLMProviderError,
@@ -14,6 +15,7 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
+    tool_result_was_explicitly_rejected,
 )
 
 
@@ -93,7 +95,7 @@ class OpenAIProvider:
             kwargs["temperature"] = request.temperature
         if resolved_reasoning_effort:
             kwargs["reasoning"] = {"effort": resolved_reasoning_effort}
-        if _should_enable_web_search(resolved_reasoning_effort):
+        if request.allow_web_tools and _should_enable_web_search(resolved_reasoning_effort):
             kwargs["tools"] = [{"type": "web_search"}]
             kwargs["tool_choice"] = "auto"
         detail_parts = [f"model={request.model}"]
@@ -135,8 +137,12 @@ class OpenAIProvider:
             request.latest_user_text if request.previous_response_id else list(request.messages)
         )
         previous_response_id = request.previous_response_id
+        productive_tool_rounds = 0
+        round_index = 0
 
-        for round_index in range(MAX_BACKEND_TOOL_ROUNDS):
+        while True:
+            current_round_index = round_index
+            round_index += 1
             kwargs, tool_names = _build_openai_request_kwargs(
                 request,
                 resolved_reasoning_effort=resolved_reasoning_effort,
@@ -151,7 +157,7 @@ class OpenAIProvider:
                 detail_parts.append(f"reasoning={resolved_reasoning_effort}")
             if tool_names:
                 detail_parts.append(f"tools={','.join(tool_names)}")
-            detail_parts.append(f"backend_tool_round={round_index + 1}")
+            detail_parts.append(f"backend_tool_round={current_round_index + 1}")
             log_web_request(LOGGER, method="POST", url=OPENAI_RESPONSES_URL, detail=" ".join(detail_parts))
 
             stream = None
@@ -174,7 +180,7 @@ class OpenAIProvider:
                     if event_type == "response.created":
                         response = _get_attr(raw_event, "response")
                         response_id = _clean_optional_text(_get_attr(response, "id")) or response_id
-                        if round_index == 0:
+                        if current_round_index == 0:
                             yield ProviderStreamEvent(
                                 type="response.created",
                                 response_id=response_id,
@@ -253,14 +259,19 @@ class OpenAIProvider:
             if function_calls:
                 if stop_requested and stop_requested():
                     return
-                if round_index + 1 >= MAX_BACKEND_TOOL_ROUNDS:
-                    break
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase=_classify_backend_tool_phase(function_calls))
                 input_payload = _build_function_call_outputs(
                     function_calls,
                     request=request,
                     stop_requested=stop_requested,
                 )
+                if input_payload and not all(
+                    tool_result_was_explicitly_rejected(str(item.get("output") or ""))
+                    for item in input_payload
+                ):
+                    productive_tool_rounds += 1
+                    if productive_tool_rounds > MAX_BACKEND_TOOL_ROUNDS:
+                        raise LLMProviderError("OpenAI exceeded the maximum number of backend tool rounds.")
                 previous_response_id = response_id
                 continue
 
@@ -279,8 +290,6 @@ class OpenAIProvider:
                 phase="finalizing",
             )
             return
-
-        raise LLMProviderError("OpenAI exceeded the maximum number of backend tool rounds.")
 
 
 def _build_openai_client(api_key: str):
@@ -323,9 +332,9 @@ def _build_openai_request_kwargs(
 
     tool_specs: list[dict[str, object]] = []
     tool_names: list[str] = []
-    if _should_enable_web_search(resolved_reasoning_effort):
-        tool_specs.append({"type": "web_search"})
-        tool_names.append("web_search")
+    if request.allow_web_tools and _should_enable_web_search(resolved_reasoning_effort):
+        tool_specs.append(tool_to_openai_responses_payload(WEB_SEARCH_TOOL))
+        tool_names.append(WEB_SEARCH_TOOL.name)
     if include_backend_tools and request.backend_tools and request.backend_tool_callback is not None:
         for tool in request.backend_tools:
             tool_specs.append(_provider_function_tool_to_openai(tool))
@@ -337,12 +346,7 @@ def _build_openai_request_kwargs(
 
 
 def _provider_function_tool_to_openai(tool: ProviderFunctionTool) -> dict[str, object]:
-    return {
-        "type": "function",
-        "name": tool.name,
-        "description": tool.description,
-        "parameters": tool.parameters_json_schema,
-    }
+    return tool_to_openai_responses_payload(tool)
 
 
 def _retrieve_raw_response(client: object, response_id: str) -> object:

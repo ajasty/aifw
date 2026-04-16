@@ -1,0 +1,279 @@
+from __future__ import annotations
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from backend.container import build_backend_services
+from backend.json_server import WorkspaceJSONServer
+from llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
+
+
+class _StubProvider:
+    def __init__(self) -> None:
+        self.requests: list[ProviderStreamRequest] = []
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            provider_name="external",
+            supports_remote_threads=False,
+            supports_response_retrieval=False,
+            supports_usage_metrics=False,
+            supports_reasoning_effort=True,
+            supports_web_search=False,
+        )
+
+    def list_models(self) -> list[str]:
+        return ["stub-model"]
+
+    def stream_response(self, request: ProviderStreamRequest, *, stop_requested=None):
+        del stop_requested
+        self.requests.append(request)
+        yield ProviderStreamEvent(type="response.created", response_id="stub-response")
+        yield ProviderStreamEvent(type="response.output_text.done", text="Stubbed agent reply.")
+        yield ProviderStreamEvent(type="response.completed", response_id="stub-response", text="Stubbed agent reply.")
+
+    def retrieve_response(self, request: ProviderStreamRequest, response_id: str) -> ProviderResponse:
+        del request, response_id
+        return ProviderResponse(response_id="stub-response", status="completed", text="Stubbed agent reply.")
+
+
+class BackendAgentInstructTests(unittest.TestCase):
+    def test_backend_tools_include_agent_instruct_for_other_participants(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            default_agent = backend.agent_service.ensure_default_agent()
+            qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id, qwen_agent.id],
+                active_agent_id=default_agent.id,
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            snapshot = backend.conversation_service.get_snapshot(conversation.id)
+            caller_agent_instance_id = next(item.id for item in snapshot.agent_instances if item.agent_id == default_agent.id)
+
+            tools = server._build_backend_function_tools(
+                conversation_id=conversation.id,
+                caller_agent_instance_id=caller_agent_instance_id,
+            )
+
+            tool_names = [tool.name for tool in tools]
+            self.assertIn("agent.consult", tool_names)
+            self.assertIn("agent.instruct", tool_names)
+
+    def test_agent_instruct_triggers_target_agent_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            default_agent = backend.agent_service.ensure_default_agent()
+            qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id, qwen_agent.id],
+                active_agent_id=default_agent.id,
+            )
+            snapshot = backend.conversation_service.get_snapshot(conversation.id)
+            caller_agent_instance = next(item for item in snapshot.agent_instances if item.agent_id == default_agent.id)
+            target_agent_instance = next(item for item in snapshot.agent_instances if item.agent_id == qwen_agent.id)
+
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="What should we check next?",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            caller_assistant_message = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="",
+                status="streaming",
+                agent_instance_id=caller_agent_instance.id,
+                agent_name_snapshot=default_agent.name,
+                content_structured_json={"participant_kind": "agent", "participant_name": default_agent.name},
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result_text = server._execute_agent_instruct_tool(
+                requested_by_client_id=client_id,
+                conversation_id=conversation.id,
+                caller_agent_instance_id=caller_agent_instance.id,
+                assistant_message_id=caller_assistant_message.id,
+                arguments={"target_agent": f"{qwen_agent.name} [instance:{target_agent_instance.id}]"},
+                stop_requested=None,
+            )
+
+            self.assertIn("Triggered", result_text)
+            self.assertIn("qwen-agent", result_text)
+
+            deadline = time.monotonic() + 1.0
+            target_reply = None
+            while time.monotonic() < deadline:
+                messages = backend.message_repository.list_by_conversation(conversation.id)
+                target_reply = next(
+                    (
+                        item
+                        for item in messages
+                        if item.role == "assistant"
+                        and item.agent_instance_id == target_agent_instance.id
+                    ),
+                    None,
+                )
+                if target_reply is not None and target_reply.status == "complete":
+                    break
+                time.sleep(0.02)
+
+            self.assertIsNotNone(target_reply)
+            assert target_reply is not None
+            self.assertEqual(target_reply.status, "complete")
+            self.assertEqual(target_reply.content_markdown, "Stubbed agent reply.")
+
+            tool_messages = [
+                item
+                for item in backend.message_repository.list_by_conversation(conversation.id)
+                if item.role == "tool" and (item.content_structured_json or {}).get("kind") == "agent_instruct"
+            ]
+            self.assertTrue(tool_messages)
+            _wait_for_server_streams(server)
+
+    def test_agent_summary_rpc_uses_summary_mode_without_backend_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            default_agent = backend.agent_service.ensure_default_agent()
+            qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id, qwen_agent.id],
+                active_agent_id=default_agent.id,
+            )
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Please summarize where we are.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result = server._chat_summarize_agent(
+                client_id,
+                {"conversation_id": conversation.id, "agent_id": qwen_agent.id},
+            )
+
+            self.assertEqual(result["conversation_id"], conversation.id)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and not stub_provider.requests:
+                time.sleep(0.02)
+            self.assertTrue(stub_provider.requests)
+            request = stub_provider.requests[-1]
+            self.assertEqual(request.backend_tools, [])
+            self.assertFalse(request.allow_web_tools)
+            self.assertIn("[Agent work summary trigger]", request.latest_user_text)
+            self.assertIn("Agent work summary mode:", request.instructions)
+
+            summary_message = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                messages = backend.message_repository.list_by_conversation(conversation.id)
+                summary_message = next(item for item in messages if item.id == result["assistant_message_id"])
+                if summary_message.status == "complete":
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(summary_message)
+            assert summary_message is not None
+            self.assertEqual(summary_message.status, "complete")
+            self.assertEqual((summary_message.content_structured_json or {}).get("response_mode"), "agent_work_summary")
+            _wait_for_server_streams(server)
+
+    def test_conversation_summary_rpc_stores_hidden_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            summarizer = backend.agent_service.create_agent(name="summarizer")
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Current chat state to summarize.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+            before_messages = backend.message_repository.list_by_conversation(conversation.id)
+
+            result = server._chat_generate_summary(client_id, {"conversation_id": conversation.id})
+
+            self.assertEqual(result["conversation_id"], conversation.id)
+            deadline = time.monotonic() + 1.0
+            stored_summary = None
+            while time.monotonic() < deadline:
+                stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
+                if stored_summary is not None:
+                    break
+                time.sleep(0.02)
+
+            self.assertIsNotNone(stored_summary)
+            assert stored_summary is not None
+            self.assertEqual(stored_summary.summary_markdown, "Stubbed agent reply.")
+            self.assertEqual(stored_summary.created_by_agent_id, summarizer.id)
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation.id), before_messages)
+            self.assertTrue(stub_provider.requests)
+            request = stub_provider.requests[-1]
+            self.assertEqual(request.backend_tools, [])
+            self.assertFalse(request.allow_web_tools)
+            self.assertIn("[Conversation summary trigger]", request.latest_user_text)
+            _wait_for_server_summary_jobs(server)
+
+
+def _wait_for_server_streams(server: WorkspaceJSONServer, *, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with server._streams_lock:
+            if not server._streams:
+                return
+        time.sleep(0.02)
+
+
+def _wait_for_server_summary_jobs(server: WorkspaceJSONServer, *, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with server._summary_jobs_lock:
+            if not server._summary_jobs_by_conversation:
+                return
+        time.sleep(0.02)
+
+
+if __name__ == "__main__":
+    unittest.main()

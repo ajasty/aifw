@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import unittest
+
+from client.remote_services import RemoteConversationService
+from workspace_protocol.entities import Message
+
+
+class _DummySettingsService:
+    pass
+
+
+class RemoteConversationServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.service = RemoteConversationService(connection=None, settings_service=_DummySettingsService())
+
+    def test_latest_iteration_tool_message_ids_matches_local_behavior(self) -> None:
+        messages = [
+            Message(id=1, conversation_id=1, role="assistant", content_markdown="older answer"),
+            Message(id=2, conversation_id=1, role="tool", content_markdown="older tool"),
+            Message(id=3, conversation_id=1, role="assistant", content_markdown="latest answer"),
+            Message(
+                id=4,
+                conversation_id=1,
+                role="tool",
+                content_markdown="linked latest tool",
+                content_structured_json={"assistant_message_id": 3},
+            ),
+        ]
+
+        visible_ids = self.service.latest_iteration_tool_message_ids(messages)
+
+        self.assertEqual(visible_ids, {4})
+
+    def test_build_message_payload_includes_visual_and_display_roles(self) -> None:
+        message = Message(
+            id=7,
+            conversation_id=1,
+            role="user",
+            content_markdown="hello",
+            content_structured_json={"participant_kind": "agent", "participant_name": "Planner"},
+        )
+
+        payload = self.service.build_message_payload(message)
+
+        self.assertEqual(payload["visual_role"], "assistant")
+        self.assertEqual(payload["display_role"], "Agent")
+
+    def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
+        messages = [
+            Message(
+                id=1,
+                conversation_id=1,
+                role="user",
+                content_markdown="first",
+                user_id=7,
+                content_structured_json={"participant_kind": "human", "participant_name": "Bill"},
+            ),
+            Message(
+                id=2,
+                conversation_id=1,
+                role="assistant",
+                content_markdown="reply",
+                content_structured_json={"participant_kind": "agent", "participant_name": "Default"},
+            ),
+            Message(
+                id=3,
+                conversation_id=1,
+                role="user",
+                content_markdown="second",
+                user_id=7,
+                content_structured_json={"participant_kind": "human", "participant_name": "Bill"},
+            ),
+        ]
+
+        has_others = self.service.has_other_human_participants(
+            messages,
+            current_user_id=7,
+            current_user_display_name="Bill",
+        )
+
+        self.assertFalse(has_others)
+
+    def test_has_other_human_participants_detects_different_user_id(self) -> None:
+        messages = [
+            Message(
+                id=1,
+                conversation_id=1,
+                role="user",
+                content_markdown="mine",
+                user_id=7,
+                content_structured_json={"participant_kind": "human", "participant_name": "Bill"},
+            ),
+            Message(
+                id=2,
+                conversation_id=1,
+                role="user",
+                content_markdown="theirs",
+                user_id=9,
+                content_structured_json={"participant_kind": "human", "participant_name": "Alice"},
+            ),
+        ]
+
+        has_others = self.service.has_other_human_participants(
+            messages,
+            current_user_id=7,
+            current_user_display_name="Bill",
+        )
+
+        self.assertTrue(has_others)
+
+
+if __name__ == "__main__":
+    unittest.main()

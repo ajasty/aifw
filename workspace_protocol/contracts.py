@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .entities import Agent, AgentInstance, CategorySettings, Conversation, ExecutorRegistration, Message, Project, TreeNode
+from .entities import (
+    Agent,
+    AgentInstance,
+    CategorySettings,
+    Conversation,
+    ConversationSummary,
+    ExecutorRegistration,
+    Message,
+    Project,
+    TreeNode,
+)
 
 
 @dataclass(slots=True)
@@ -11,7 +21,11 @@ class BackendGlobalSettings:
     resolved_api_key: str
     admin_api_key: str
     resolved_admin_api_key: str
+    authenticated_user_id: int | None
+    login_name: str
     user_display_name: str
+    user_role: str
+    can_manage_global_settings: bool
     agent_instructions: str
     default_model: str
     default_response_profile: str | None
@@ -38,6 +52,7 @@ class EffectiveConversationConfig:
     active_agent_id: int | None = None
     active_agent_name: str = ""
     active_agent_instance_id: int | None = None
+    context_window: int | None = None
 
 
 @dataclass(slots=True)
@@ -75,6 +90,7 @@ class ConversationSnapshot:
     path: list[TreeNode]
     messages: list[Message]
     effective_config: EffectiveConversationConfig
+    summary: ConversationSummary | None = None
     token_usage: ConversationTokenUsageSummary = field(default_factory=ConversationTokenUsageSummary)
     agents: list[Agent] = field(default_factory=list)
     agent_instances: list[AgentInstance] = field(default_factory=list)
@@ -178,6 +194,7 @@ __all__ = [
     "BackendGlobalSettings",
     "CategorySummary",
     "ConversationSnapshot",
+    "ConversationSummary",
     "ConversationTokenUsageSummary",
     "EffectiveConversationConfig",
     "MoveTarget",

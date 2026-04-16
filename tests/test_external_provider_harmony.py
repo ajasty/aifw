@@ -9,6 +9,7 @@ from llm_backends.external_provider import (
     _decorate_tools_for_transport,
     _extract_harmony_tool_calls,
 )
+from executors.tool_support import XML_TOOL_FORMAT
 
 
 class ExternalProviderHarmonyTests(unittest.TestCase):
@@ -66,6 +67,12 @@ class ExternalProviderHarmonyTests(unittest.TestCase):
 
         self.assertEqual(provider._effective_tool_format("gpt-oss-20b"), _OPENAI_HARMONY_TOOL_FORMAT)
         self.assertEqual(provider._effective_tool_format("other-model"), "auto")
+
+    def test_auto_selects_xml_for_nemotron_models(self) -> None:
+        provider = ExternalProvider(ExternalProviderConfig(tool_format="auto"))
+        provider._supports_tools = False
+
+        self.assertEqual(provider._effective_tool_format("nemotron-3-super"), XML_TOOL_FORMAT)
 
 
 if __name__ == "__main__":

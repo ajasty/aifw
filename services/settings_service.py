@@ -20,7 +20,11 @@ class GlobalSettings(BackendGlobalSettings):
         resolved_api_key: str,
         admin_api_key: str,
         resolved_admin_api_key: str,
+        authenticated_user_id: int | None,
+        login_name: str,
         user_display_name: str,
+        user_role: str,
+        can_manage_global_settings: bool,
         agent_instructions: str,
         default_model: str,
         default_response_profile: str | None,
@@ -37,7 +41,11 @@ class GlobalSettings(BackendGlobalSettings):
             resolved_api_key=resolved_api_key,
             admin_api_key=admin_api_key,
             resolved_admin_api_key=resolved_admin_api_key,
+            authenticated_user_id=authenticated_user_id,
+            login_name=login_name,
             user_display_name=user_display_name,
+            user_role=user_role,
+            can_manage_global_settings=can_manage_global_settings,
             agent_instructions=agent_instructions,
             default_model=default_model,
             default_response_profile=default_response_profile,
@@ -108,10 +116,14 @@ class SettingsService:
         value = self._settings.value("settings/user_display_name", "User", type=str)
         return value.strip() or "User"
 
+    def get_authenticated_user_id(self) -> int | None:
+        if self._backend_settings is not None:
+            return self._backend_settings.get_authenticated_user_id()
+        return None
+
     def set_user_display_name(self, user_display_name: str) -> None:
         clean = user_display_name.strip()
         if self._backend_settings is not None:
-            self._backend_settings.set_user_display_name(clean)
             return
         self._settings.setValue("settings/user_display_name", clean or "User")
 
@@ -254,7 +266,11 @@ class SettingsService:
                 resolved_api_key=self.get_resolved_api_key(),
                 admin_api_key=self.get_admin_api_key(),
                 resolved_admin_api_key=self.get_resolved_admin_api_key(),
+                authenticated_user_id=None,
+                login_name="",
                 user_display_name=self.get_user_display_name(),
+                user_role="admin",
+                can_manage_global_settings=True,
                 agent_instructions=self.get_agent_instructions(),
                 default_model=self.get_default_model(),
                 default_response_profile=self.get_default_response_profile(),
@@ -269,7 +285,11 @@ class SettingsService:
             resolved_api_key=backend.resolved_api_key,
             admin_api_key=backend.admin_api_key,
             resolved_admin_api_key=backend.resolved_admin_api_key,
+            authenticated_user_id=getattr(backend, "authenticated_user_id", None),
+            login_name=getattr(backend, "login_name", ""),
             user_display_name=getattr(backend, "user_display_name", "User"),
+            user_role=getattr(backend, "user_role", "admin"),
+            can_manage_global_settings=bool(getattr(backend, "can_manage_global_settings", True)),
             agent_instructions=getattr(backend, "agent_instructions", ""),
             default_model=backend.default_model,
             default_response_profile=backend.default_response_profile,

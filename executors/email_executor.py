@@ -21,6 +21,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
+from executors.tool_support import EMAIL_TOOL_DEFINITIONS, EMAIL_TOOL_NAMES
 from workspace_backend_config import _as_bool, _as_int, _as_mapping, _as_text, _load_yaml_mapping
 
 
@@ -63,22 +64,6 @@ class EmailExecutorConfig:
     defaults: EmailDefaultsConfig = field(default_factory=EmailDefaultsConfig)
 
 
-EMAIL_TOOL_NAMES = [
-    "email.check_connection",
-    "email.list_mailboxes",
-    "email.list_messages",
-    "email.read_message",
-    "email.read_attachment",
-    "email.delete_messages",
-    "email.copy_messages",
-    "email.move_messages",
-    "email.write_message",
-    "email.create_mailbox",
-    "email.rename_mailbox",
-    "email.delete_mailbox",
-]
-
-
 class EmailExecutorToolRunner(BaseExecutorToolRunner):
     def __init__(
         self,
@@ -94,7 +79,14 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
     def supported_tools(self) -> list[str]:
         return list(EMAIL_TOOL_NAMES)
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del request_context
         if tool_name == "email.check_connection":
             return self._check_connection()
         if tool_name == "email.list_mailboxes":

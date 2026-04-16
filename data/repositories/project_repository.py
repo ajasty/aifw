@@ -15,6 +15,7 @@ class ProjectRepository:
         *,
         name: str,
         description: str,
+        created_by_user_id: int | None,
         default_model: str | None,
         default_response_profile: str | None,
         default_reasoning_effort: str | None,
@@ -28,14 +29,15 @@ class ProjectRepository:
             cursor = conn.execute(
                 """
                 INSERT INTO projects (
-                    name, description, default_model, default_response_profile, default_reasoning_effort,
+                    name, description, created_by_user_id, default_model, default_response_profile, default_reasoning_effort,
                     instruction_text, default_temperature, inherit_by_default, archived, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
                     description,
+                    created_by_user_id,
                     _clean_optional_text(default_model),
                     _clean_optional_text(default_response_profile),
                     _clean_optional_text(default_reasoning_effort),
@@ -135,6 +137,7 @@ class ProjectRepository:
             id=int(row["id"]),
             name=str(row["name"]),
             description=str(row["description"] or ""),
+            created_by_user_id=int(row["created_by_user_id"]) if row["created_by_user_id"] is not None else None,
             default_model=_clean_optional_text(row["default_model"]),
             default_response_profile=_clean_optional_text(row["default_response_profile"]),
             default_reasoning_effort=_clean_optional_text(row["default_reasoning_effort"]),

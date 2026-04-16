@@ -44,7 +44,7 @@ class ComposerTextEdit(QTextEdit):
     def __init__(self) -> None:
         super().__init__()
         self.setAcceptRichText(False)
-        self.setPlaceholderText("Type a message. Press Enter to send, Shift+Enter for a newline.")
+        self.setPlaceholderText("Type a message. Press Enter to request, Shift+Enter for a newline.")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.textChanged.connect(self._adjust_height)
         self._adjust_height()
@@ -102,10 +102,14 @@ class ChatWindow(QMainWindow):
         self._page_ready = False
         self._active_stream_id: str | None = None
         self._stream_phase: str | None = None
+        self._finished_stream_ids: set[str] = set()
+        self._finished_stream_id_order: list[str] = []
         self._known_message_versions: dict[int, str] = {}
         self._pending_messages: dict[int, dict[str, object]] = {}
         self._conversation_title = "Conversation"
         self._show_tool_messages = False
+        self._summary_job_id: str | None = None
+        self._summary_running = False
         self._global_agents: list[Agent] = []
         self._latest_snapshot: "ConversationSnapshot | None" = None
         self._last_conversation_state_token = ""
@@ -149,7 +153,7 @@ class ChatWindow(QMainWindow):
         self._thinking_label.setFixedHeight(self._HEADER_CHIP_HEIGHT)
         self._thinking_label.hide()
         self._status_label = QLabel("Idle")
-        self._status_label.setStyleSheet(self._status_style())
+        self._status_label.setStyleSheet(self._status_style("idle"))
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status_label.setFixedHeight(self._HEADER_CHIP_HEIGHT)
         self._status_label.setFixedWidth(self._status_label_width())
@@ -165,9 +169,16 @@ class ChatWindow(QMainWindow):
         self._agents_button.setCheckable(True)
         self._agents_button.toggled.connect(self._toggle_agents_pane)
 
-        self._tool_output_button = self._create_icon_button(text="⚒", tooltip="Show tool output")
+        self._tool_output_button = self._create_icon_button(text="⚒", tooltip="Show latest tool output")
         self._tool_output_button.setCheckable(True)
         self._tool_output_button.toggled.connect(self._toggle_tool_messages)
+
+        self._summary_button = QPushButton("Summarizing")
+        self._summary_button.setToolTip("Generate and store a hidden chat summary with the summarizer agent")
+        self._summary_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._summary_button.setFixedHeight(self._HEADER_BUTTON_HEIGHT)
+        self._summary_button.setStyleSheet(self._summary_button_style(False))
+        self._summary_button.clicked.connect(self._generate_conversation_summary)
 
         self._export_button = self._create_icon_button(
             icon=self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton),
@@ -196,6 +207,7 @@ class ChatWindow(QMainWindow):
         header_right.addWidget(self._context_button)
         header_right.addWidget(self._agents_button)
         header_right.addWidget(self._tool_output_button)
+        header_right.addWidget(self._summary_button)
         header_right.addWidget(self._export_button)
         header_right.addWidget(self._settings_button)
         header_right.addWidget(self._status_label)
@@ -212,9 +224,12 @@ class ChatWindow(QMainWindow):
         self._transcript_view.page().setWebChannel(self._channel)
 
         self._composer = ComposerTextEdit()
-        self._composer.submit_requested.connect(self.send_message)
+        self._composer.submit_requested.connect(self._submit_current_input)
+        self._composer.textChanged.connect(self._update_composer_actions)
         self._send_button = QPushButton("Send")
-        self._send_button.clicked.connect(self.send_message)
+        self._send_button.clicked.connect(self._send_only_message)
+        self._request_button = QPushButton("Request")
+        self._request_button.clicked.connect(self._request_response)
         self._stop_button = QPushButton("Stop")
         self._stop_button.clicked.connect(self.stop_stream)
         self._stop_button.setEnabled(False)
@@ -226,6 +241,7 @@ class ChatWindow(QMainWindow):
         composer_layout.setSpacing(10)
         composer_layout.addWidget(self._composer, 1)
         composer_layout.addWidget(self._send_button)
+        composer_layout.addWidget(self._request_button)
         composer_layout.addWidget(self._stop_button)
         composer_layout.addWidget(self._attach_button)
 
@@ -238,6 +254,7 @@ class ChatWindow(QMainWindow):
         self._agents_pane.remove_agent_requested.connect(self._remove_agent_from_conversation)
         self._agents_pane.activate_agent_requested.connect(self._activate_agent_for_conversation)
         self._agents_pane.respond_as_agent_requested.connect(self._respond_as_agent_in_conversation)
+        self._agents_pane.summarize_agent_requested.connect(self._summarize_agent_work_in_conversation)
         self._agents_pane.disable_executor_requested.connect(self._disable_executor_for_conversation)
         self._agents_pane.enable_executor_requested.connect(self._enable_executor_for_conversation)
 
@@ -281,6 +298,7 @@ class ChatWindow(QMainWindow):
         self._refresh_timer.start()
 
         self.refresh_from_database(force_full=True)
+        self._update_composer_actions()
 
     def conversation_id(self) -> int:
         return self._conversation_id
@@ -295,18 +313,41 @@ class ChatWindow(QMainWindow):
             apply_theme(app, theme)
         self._run_js("window.chatTranscript.setTheme", theme)
 
-    def send_message(self) -> None:
+    def _submit_current_input(self) -> None:
+        if self._should_default_submit_to_request():
+            self._request_response()
+            return
+        self._send_only_message()
+
+    def _send_only_message(self) -> None:
         text = self._composer.toPlainText().strip()
         if not text:
             return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
+        try:
+            user_message = self._services.chat_session_service.append_message(self._conversation_id, text)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Send", str(exc))
             return
 
+        self._composer.clear()
+        self.refresh_from_database(force_full=False)
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(user_message))
+        self._update_composer_actions()
+
+    def _request_response(self) -> None:
+        if self._active_stream_id is not None:
+            return
+        text = self._composer.toPlainText().strip()
+        if text:
+            self._request_with_text(text)
+            return
+        self._request_active_agent_response()
+
+    def _request_with_text(self, text: str) -> None:
         try:
             prepared = self._services.chat_session_service.send_message(self._conversation_id, text)
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Send", str(exc))
+            QMessageBox.warning(self, "Unable to Request Reply", str(exc))
             return
 
         self._composer.clear()
@@ -315,8 +356,27 @@ class ChatWindow(QMainWindow):
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.user_message))
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
         self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
-        self._send_button.setEnabled(False)
-        self._stop_button.setEnabled(True)
+        self._update_composer_actions()
+
+    def _request_active_agent_response(self) -> None:
+        active_agent_id = self._active_agent_id_for_request()
+        if active_agent_id is None:
+            QMessageBox.information(self, "Agent Required", "This conversation does not have an active agent to request.")
+            return
+        try:
+            prepared = self._services.chat_session_service.respond_as_agent(
+                self._conversation_id,
+                agent_id=active_agent_id,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Trigger Reply", str(exc))
+            return
+
+        self._active_stream_id = prepared.stream_id
+        self.refresh_from_database(force_full=False)
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
+        self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
+        self._update_composer_actions()
 
     def stop_stream(self) -> None:
         if self._active_stream_id is None:
@@ -356,13 +416,21 @@ class ChatWindow(QMainWindow):
         self._apply_snapshot_header(snapshot)
         self._apply_agents_pane(snapshot)
         self._sync_stream_state_from_snapshot(snapshot)
+        visible_tool_message_ids = (
+            self._services.conversation_service.latest_iteration_tool_message_ids(snapshot.messages)
+            if self._show_tool_messages
+            else set()
+        )
         payloads = [
             self._services.conversation_service.build_message_payload(message)
             for message in snapshot.messages
-            if self._should_display_message(message)
+            if self._should_display_message(message, visible_tool_message_ids=visible_tool_message_ids)
         ]
-        if force_full and self._page_ready:
+        visible_message_ids = {int(item["id"]) for item in payloads}
+        removed_message_ids = set(self._known_message_versions) - visible_message_ids
+        if self._page_ready and (force_full or removed_message_ids):
             self._known_message_versions = {int(item["id"]): str(item["updated_at"]) for item in payloads}
+            self._pending_messages.clear()
             self._run_js("window.chatTranscript.setInitialTranscript", payloads)
             return
 
@@ -441,8 +509,10 @@ class ChatWindow(QMainWindow):
         else:
             self._config_mode_label.setToolTip("")
         self._thinking_label.setText(f"Think: {thinking_label}")
+        self._update_summary_button(snapshot)
         if self._active_stream_id is None:
             self._set_status("Idle")
+        self._update_composer_actions()
 
     def _queue_message_payload(self, payload: dict[str, object]) -> None:
         if not self._show_tool_messages and str(payload.get("role") or "").strip() == "tool":
@@ -482,6 +552,7 @@ class ChatWindow(QMainWindow):
         elided = metrics.elidedText(full_text, Qt.TextElideMode.ElideRight, available_width)
         self._status_label.setText(elided)
         self._status_label.setToolTip(full_text)
+        self._status_label.setStyleSheet(self._status_style(self._stream_phase))
 
     def _set_stream_phase(
         self,
@@ -712,8 +783,32 @@ class ChatWindow(QMainWindow):
         self.refresh_from_database(force_full=False)
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
         self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
-        self._send_button.setEnabled(False)
-        self._stop_button.setEnabled(True)
+        self._update_composer_actions()
+
+    def _summarize_agent_work_in_conversation(self, agent_id: int) -> None:
+        snapshot = self._require_snapshot_for_agents()
+        if snapshot is None:
+            return
+        if self._active_stream_id is not None:
+            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
+            return
+        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
+        if agent_id not in ordered_agent_ids:
+            return
+        try:
+            prepared = self._services.chat_session_service.summarize_agent(
+                self._conversation_id,
+                agent_id=agent_id,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Summarize Agent Work", str(exc))
+            return
+
+        self._active_stream_id = prepared.stream_id
+        self.refresh_from_database(force_full=False)
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
+        self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
+        self._update_composer_actions()
 
     def _apply_agent_roster_change(self, agent_ids: list[int], *, active_agent_id: int) -> None:
         try:
@@ -773,14 +868,49 @@ class ChatWindow(QMainWindow):
         self._tool_output_button.blockSignals(True)
         self._tool_output_button.setChecked(self._show_tool_messages)
         self._tool_output_button.blockSignals(False)
-        tooltip = "Hide tool output" if self._show_tool_messages else "Show tool output"
+        tooltip = "Hide latest tool output" if self._show_tool_messages else "Show latest tool output"
         self._tool_output_button.setToolTip(tooltip)
         self._tool_output_button.setAccessibleName(tooltip)
 
-    def _should_display_message(self, message) -> bool:
-        if self._show_tool_messages:
+    def _generate_conversation_summary(self) -> None:
+        if self._summary_running:
+            return
+        if self._active_stream_id is not None:
+            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
+            return
+        try:
+            result = self._services.chat_session_service.generate_summary(self._conversation_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Summarize Chat", str(exc))
+            return
+
+        self._summary_job_id = str(result.get("summary_job_id") or "") or None
+        self._summary_running = True
+        self._set_status("Summarizing")
+        self._update_summary_button(self._latest_snapshot)
+
+    def _update_summary_button(self, snapshot: "ConversationSnapshot | None") -> None:
+        summary = getattr(snapshot, "summary", None) if snapshot is not None else None
+        has_summary = summary is not None and bool(str(getattr(summary, "summary_markdown", "") or "").strip())
+        self._summary_button.setStyleSheet(self._summary_button_style(has_summary))
+        self._summary_button.setEnabled(self._active_stream_id is None and not self._summary_running)
+        if self._summary_running:
+            tooltip = "Generating a hidden chat summary with the summarizer agent"
+        elif has_summary:
+            through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+            tooltip = f"Hidden chat summary available through message {through_message_id}. Click to refresh it."
+        else:
+            tooltip = "Generate and store a hidden chat summary with the summarizer agent"
+        self._summary_button.setToolTip(tooltip)
+        self._summary_button.setAccessibleName(tooltip)
+
+    def _should_display_message(self, message, *, visible_tool_message_ids: set[int] | None = None) -> bool:
+        if str(getattr(message, "role", "") or "").strip() != "tool":
             return True
-        return str(getattr(message, "role", "") or "").strip() != "tool"
+        if not self._show_tool_messages:
+            return False
+        visible_ids = visible_tool_message_ids or set()
+        return int(getattr(message, "id", 0) or 0) in visible_ids
 
     def _create_icon_button(
         self,
@@ -824,6 +954,28 @@ class ChatWindow(QMainWindow):
         )
 
     @staticmethod
+    def _summary_button_style(has_summary: bool) -> str:
+        background = "#dcfce7" if has_summary else "#f3f4f6"
+        border = "#86efac" if has_summary else "#d1d5db"
+        color = "#166534" if has_summary else "#4b5563"
+        return (
+            "QPushButton {"
+            "padding: 1px 10px;"
+            "min-height: 18px;"
+            "border-radius: 999px;"
+            "font-size: 11px;"
+            f"background: {background};"
+            f"border: 1px solid {border};"
+            f"color: {color};"
+            "}"
+            "QPushButton:disabled {"
+            "background: #f3f4f6;"
+            "border: 1px solid #e5e7eb;"
+            "color: #9ca3af;"
+            "}"
+        )
+
+    @staticmethod
     def _icon_button_style() -> str:
         return (
             "QToolButton {"
@@ -837,10 +989,47 @@ class ChatWindow(QMainWindow):
         )
 
     @staticmethod
-    def _status_style() -> str:
+    def _status_style(phase: str | None = None) -> str:
+        normalized = str(phase or "idle").strip().lower() or "idle"
+        background = "transparent"
+        border = "palette(mid)"
+        color = "palette(text)"
+        if normalized in {"starting", "thinking"}:
+            background = "#dbeafe"
+            border = "#93c5fd"
+            color = "#1d4ed8"
+        elif normalized == "searching_web":
+            background = "#fef3c7"
+            border = "#fbbf24"
+            color = "#92400e"
+        elif normalized == "running_tools":
+            background = "#dcfce7"
+            border = "#86efac"
+            color = "#166534"
+        elif normalized == "consulting_agent":
+            background = "#ede9fe"
+            border = "#c4b5fd"
+            color = "#6d28d9"
+        elif normalized == "streaming":
+            background = "#e0f2fe"
+            border = "#7dd3fc"
+            color = "#0f766e"
+        elif normalized == "finalizing":
+            background = "#fef3c7"
+            border = "#fcd34d"
+            color = "#92400e"
+        elif normalized in {"stopping", "stopped"}:
+            background = "#f3f4f6"
+            border = "#d1d5db"
+            color = "#4b5563"
+        elif normalized == "error":
+            background = "#fee2e2"
+            border = "#fca5a5"
+            color = "#b91c1c"
         return (
             "padding: 1px 8px; min-height: 18px; font-size: 11px; "
-            "border: 1px solid palette(mid); border-radius: 999px;"
+            f"background: {background}; border: 1px solid {border}; color: {color}; "
+            "border-radius: 999px;"
         )
 
     def _status_label_width(self) -> int:
@@ -850,6 +1039,8 @@ class ChatWindow(QMainWindow):
             "Stopping",
             "Thinking (99:59)",
             "Searching Web (99:59)...",
+            "Using Tools (99:59)...",
+            "Consulting Agent (99:59)...",
             "Finalizing (99:59 · thought 99:59 · response 99:59)...",
             "Streaming (99:59 · thought 99:59 · response 99:59)",
         ]
@@ -879,23 +1070,30 @@ class ChatWindow(QMainWindow):
             return
 
         if event_name == "chat.delta":
+            if self._is_finished_stream_event(data):
+                return
             self._handle_remote_message_update(data, status_text="Streaming", phase="streaming")
             return
         if event_name == "chat.started":
             self._handle_chat_started(data)
             return
         if event_name == "chat.progress":
+            if self._is_finished_stream_event(data):
+                return
             self._handle_chat_progress(data)
             return
         if event_name == "chat.completed":
+            self._remember_finished_stream(data)
             self._handle_remote_message_update(data, status_text="Idle", finished=True, phase="idle")
             self._services.api_metrics_service.refresh_now()
             return
         if event_name == "chat.failed":
+            self._remember_finished_stream(data)
             self._handle_remote_message_update(data, status_text="Error", finished=True, phase="error")
             self._services.api_metrics_service.refresh_now()
             return
         if event_name == "chat.cancelled":
+            self._remember_finished_stream(data)
             self._handle_remote_message_update(data, status_text="Stopped", finished=True, phase="stopped")
             self._services.api_metrics_service.refresh_now()
             return
@@ -922,6 +1120,19 @@ class ChatWindow(QMainWindow):
                     self._set_stream_phase("thinking")
             return
         if event_name == "conversation.changed" and conversation_id == self._conversation_id:
+            reason = str(data.get("reason") or "")
+            if reason == "summary_started":
+                self._summary_job_id = str(data.get("summary_job_id") or "") or self._summary_job_id
+                self._summary_running = True
+                self._set_status("Summarizing")
+            elif reason == "summary_updated":
+                self._summary_running = False
+                self._summary_job_id = None
+                self._set_status("Summary saved")
+            elif reason == "summary_failed":
+                self._summary_running = False
+                self._summary_job_id = None
+                self._set_status("Summary failed")
             self.refresh_from_database(force_full=False)
 
     def _executor_event_affects_current_conversation(self, data: dict[str, object]) -> bool:
@@ -950,9 +1161,9 @@ class ChatWindow(QMainWindow):
     def _handle_chat_started(self, data: dict[str, object]) -> None:
         stream_id = str(data.get("stream_id") or "")
         if stream_id:
+            self._forget_finished_stream(stream_id)
             self._active_stream_id = stream_id
-        self._send_button.setEnabled(False)
-        self._stop_button.setEnabled(True)
+        self._update_composer_actions()
         self._set_stream_phase(
             str(data.get("phase") or "thinking"),
             elapsed_seconds=0.0,
@@ -969,8 +1180,7 @@ class ChatWindow(QMainWindow):
         idle_seconds = _coerce_float(data.get("idle_seconds"))
         thinking_seconds = _coerce_float(data.get("thinking_seconds"))
         response_seconds = _coerce_float(data.get("response_seconds"))
-        self._send_button.setEnabled(False)
-        self._stop_button.setEnabled(True)
+        self._update_composer_actions()
         self._set_stream_phase(
             phase,
             elapsed_seconds=elapsed_seconds,
@@ -978,6 +1188,27 @@ class ChatWindow(QMainWindow):
             thinking_seconds=thinking_seconds,
             response_seconds=response_seconds,
         )
+
+    def _is_finished_stream_event(self, data: dict[str, object]) -> bool:
+        stream_id = str(data.get("stream_id") or "")
+        return bool(stream_id and stream_id in self._finished_stream_ids)
+
+    def _remember_finished_stream(self, data: dict[str, object]) -> None:
+        stream_id = str(data.get("stream_id") or "")
+        if not stream_id:
+            return
+        if stream_id in self._finished_stream_ids:
+            return
+        self._finished_stream_ids.add(stream_id)
+        self._finished_stream_id_order.append(stream_id)
+        while len(self._finished_stream_id_order) > 64:
+            old_stream_id = self._finished_stream_id_order.pop(0)
+            self._finished_stream_ids.discard(old_stream_id)
+
+    def _forget_finished_stream(self, stream_id: str) -> None:
+        self._finished_stream_ids.discard(stream_id)
+        if stream_id in self._finished_stream_id_order:
+            self._finished_stream_id_order.remove(stream_id)
 
     def _handle_remote_message_update(
         self,
@@ -999,14 +1230,12 @@ class ChatWindow(QMainWindow):
             if stream_id and stream_id == self._active_stream_id:
                 self._active_stream_id = None
             self._stream_phase = None
-            self._send_button.setEnabled(True)
-            self._stop_button.setEnabled(False)
+            self._update_composer_actions()
             self.refresh_from_database(force_full=False)
             return
         if stream_id and self._active_stream_id is None:
             self._active_stream_id = stream_id
-            self._send_button.setEnabled(False)
-            self._stop_button.setEnabled(True)
+            self._update_composer_actions()
 
     def _sync_stream_state_from_snapshot(self, snapshot) -> None:
         streaming_messages = [message for message in snapshot.messages if message.status == "streaming"]
@@ -1015,8 +1244,7 @@ class ChatWindow(QMainWindow):
                 self._set_stream_phase("thinking")
             else:
                 self._set_stream_phase(self._stream_phase)
-            self._send_button.setEnabled(False)
-            self._stop_button.setEnabled(True)
+            self._update_composer_actions()
             return
 
         if self._active_stream_id is None:
@@ -1024,21 +1252,63 @@ class ChatWindow(QMainWindow):
 
         self._active_stream_id = None
         self._stream_phase = None
-        self._send_button.setEnabled(True)
-        self._stop_button.setEnabled(False)
+        self._update_composer_actions()
 
         latest_message = snapshot.messages[-1] if snapshot.messages else None
         if latest_message is None:
+            self._stream_phase = "idle"
             self._set_status("Idle")
             return
 
         structured = latest_message.content_structured_json or {}
         if latest_message.status == "error":
+            self._stream_phase = "error"
             self._set_status("Error")
         elif structured.get("stopped"):
+            self._stream_phase = "stopped"
             self._set_status("Stopped")
         else:
+            self._stream_phase = "idle"
             self._set_status("Idle")
+
+    def _active_agent_id_for_request(self, *, load_if_missing: bool = True) -> int | None:
+        snapshot = self._latest_snapshot
+        if snapshot is None and load_if_missing:
+            snapshot = self._require_snapshot_for_agents()
+        if snapshot is None:
+            return None
+        active_agent_id = snapshot.effective_config.active_agent_id
+        if active_agent_id is not None:
+            return active_agent_id
+        if snapshot.agent_instances:
+            return snapshot.agent_instances[0].agent_id
+        return None
+
+    def _should_default_submit_to_request(self) -> bool:
+        if self._active_stream_id is not None:
+            return False
+        snapshot = self._latest_snapshot
+        if snapshot is None:
+            snapshot = self._require_snapshot_for_agents()
+        if snapshot is None:
+            return False
+        return not self._services.conversation_service.has_other_human_participants(
+            snapshot.messages,
+            current_user_id=self._services.settings_service.get_authenticated_user_id(),
+            current_user_display_name=self._services.settings_service.get_user_display_name(),
+        )
+
+    def _update_composer_actions(self) -> None:
+        has_text = bool(self._composer.toPlainText().strip())
+        can_request_without_text = (
+            self._active_agent_id_for_request(load_if_missing=False) is not None
+            if self._active_stream_id is None
+            else False
+        )
+        self._send_button.setEnabled(has_text)
+        self._request_button.setEnabled(self._active_stream_id is None and (has_text or can_request_without_text))
+        self._stop_button.setEnabled(self._active_stream_id is not None)
+        self._update_summary_button(self._latest_snapshot)
 
 
 def _coerce_float(value: object) -> float | None:
@@ -1059,10 +1329,16 @@ def _format_stream_status(
     normalized = phase.strip().lower()
     if normalized == "starting":
         base = "Starting"
+    elif normalized == "idle":
+        base = "Idle"
     elif normalized == "thinking":
         base = "Thinking"
     elif normalized == "searching_web":
         base = "Searching Web"
+    elif normalized == "running_tools":
+        base = "Using Tools"
+    elif normalized == "consulting_agent":
+        base = "Consulting Agent"
     elif normalized == "streaming":
         base = "Streaming"
     elif normalized == "finalizing":

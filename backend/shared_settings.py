@@ -3,13 +3,16 @@ from __future__ import annotations
 import os
 
 from app.config import DEFAULT_MODEL, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from backend.auth import get_current_auth_context, get_current_user
 from data.repositories.app_settings_repository import AppSettingsRepository
+from data.repositories.user_repository import UserRepository
 from workspace_protocol.contracts import BackendGlobalSettings
 
 
 class BackendSettingsService:
-    def __init__(self, repository: AppSettingsRepository) -> None:
+    def __init__(self, repository: AppSettingsRepository, user_repository: UserRepository) -> None:
         self._repository = repository
+        self._user_repository = user_repository
 
     def get_api_key(self) -> str:
         return _clean_text(self._repository.get("backend/openai_api_key", "")) or ""
@@ -47,14 +50,29 @@ class BackendSettingsService:
         self._repository.delete("backend/openai_admin_api_key")
 
     def get_user_display_name(self) -> str:
+        current_user = get_current_user()
+        if current_user is not None and not current_user.disabled:
+            return current_user.display_name.strip() or current_user.login_name or "User"
         return _clean_text(self._repository.get("backend/user_display_name", "")) or "User"
 
-    def set_user_display_name(self, user_display_name: str) -> None:
-        clean = user_display_name.strip()
-        if clean:
-            self._repository.set("backend/user_display_name", clean)
-            return
-        self._repository.delete("backend/user_display_name")
+    def get_current_user_id(self) -> int | None:
+        current_user = get_current_user()
+        return current_user.id if current_user is not None and not current_user.disabled else None
+
+    def get_current_login_name(self) -> str:
+        current_user = get_current_user()
+        if current_user is None or current_user.disabled:
+            return ""
+        return current_user.login_name
+
+    def get_current_user_role(self) -> str:
+        current_user = get_current_user()
+        if current_user is None or current_user.disabled:
+            return "user"
+        return current_user.role
+
+    def current_user_is_admin(self) -> bool:
+        return get_current_auth_context().is_admin
 
     def get_agent_instructions(self) -> str:
         return _clean_text(self._repository.get("backend/agent_instructions", "")) or ""
@@ -125,12 +143,21 @@ class BackendSettingsService:
         self._repository.set("backend/auto_generate_titles", bool(enabled))
 
     def get_global_settings(self) -> BackendGlobalSettings:
+        auth_context = get_current_auth_context()
+        visible_api_key = self.get_api_key() if auth_context.is_admin else ""
+        visible_resolved_api_key = self.get_resolved_api_key() if auth_context.is_admin else ""
+        visible_admin_api_key = self.get_admin_api_key() if auth_context.is_admin else ""
+        visible_resolved_admin_api_key = self.get_resolved_admin_api_key() if auth_context.is_admin else ""
         return BackendGlobalSettings(
-            api_key=self.get_api_key(),
-            resolved_api_key=self.get_resolved_api_key(),
-            admin_api_key=self.get_admin_api_key(),
-            resolved_admin_api_key=self.get_resolved_admin_api_key(),
+            api_key=visible_api_key,
+            resolved_api_key=visible_resolved_api_key,
+            admin_api_key=visible_admin_api_key,
+            resolved_admin_api_key=visible_resolved_admin_api_key,
+            authenticated_user_id=self.get_current_user_id(),
+            login_name=self.get_current_login_name(),
             user_display_name=self.get_user_display_name(),
+            user_role=self.get_current_user_role(),
+            can_manage_global_settings=auth_context.is_admin,
             agent_instructions=self.get_agent_instructions(),
             default_model=self.get_default_model(),
             default_response_profile=self.get_default_response_profile(),
@@ -148,7 +175,11 @@ class BackendSettingsService:
             "resolved_api_key": settings.resolved_api_key,
             "admin_api_key": settings.admin_api_key,
             "resolved_admin_api_key": settings.resolved_admin_api_key,
+            "authenticated_user_id": settings.authenticated_user_id,
+            "login_name": settings.login_name,
             "user_display_name": settings.user_display_name,
+            "user_role": settings.user_role,
+            "can_manage_global_settings": settings.can_manage_global_settings,
             "agent_instructions": settings.agent_instructions,
             "default_model": settings.default_model,
             "default_response_profile": settings.default_response_profile,

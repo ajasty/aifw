@@ -22,6 +22,7 @@ from .entities import (
     AgentInstance,
     CategorySettings,
     Conversation,
+    ConversationSummary,
     ExecutorRegistration,
     Message,
     Project,
@@ -68,6 +69,7 @@ def serialize_conversation_snapshot(snapshot: ConversationSnapshot) -> dict[str,
         "tree_node": serialize_dataclass(snapshot.tree_node),
         "path": [serialize_dataclass(node) for node in snapshot.path],
         "messages": [serialize_dataclass(message) for message in snapshot.messages],
+        "summary": serialize_dataclass(snapshot.summary) if snapshot.summary is not None else None,
         "agents": [serialize_agent(agent) for agent in snapshot.agents],
         "agent_instances": [serialize_agent_instance(agent_instance) for agent_instance in snapshot.agent_instances],
         "executors": [serialize_executor_registration(executor) for executor in snapshot.executors],
@@ -133,11 +135,15 @@ def serialize_executor_registration(registration: ExecutorRegistration) -> dict[
 
 
 def project_from_dict(data: dict[str, object]) -> Project:
-    return Project(**data)
+    payload = dict(data)
+    payload.setdefault("created_by_user_id", None)
+    return Project(**payload)
 
 
 def agent_from_dict(data: dict[str, object]) -> Agent:
-    return Agent(**data)
+    payload = dict(data)
+    payload.setdefault("context_window", None)
+    return Agent(**payload)
 
 
 def agent_instance_from_dict(data: dict[str, object]) -> AgentInstance:
@@ -149,11 +155,23 @@ def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
 
 
 def conversation_from_dict(data: dict[str, object]) -> Conversation:
-    return Conversation(**data)
+    payload = dict(data)
+    payload.setdefault("created_by_user_id", None)
+    return Conversation(**payload)
+
+
+def conversation_summary_from_dict(data: dict[str, object]) -> ConversationSummary:
+    payload = dict(data)
+    payload.setdefault("created_by_agent_id", None)
+    payload.setdefault("created_by_agent_name", "")
+    payload.setdefault("error_text", None)
+    return ConversationSummary(**payload)
 
 
 def message_from_dict(data: dict[str, object]) -> Message:
-    return Message(**data)
+    payload = dict(data)
+    payload.setdefault("user_id", None)
+    return Message(**payload)
 
 
 def executor_registration_from_dict(data: dict[str, object]) -> ExecutorRegistration:
@@ -167,6 +185,7 @@ def category_settings_from_dict(data: dict[str, object]) -> CategorySettings:
 def effective_config_from_dict(data: dict[str, object]) -> EffectiveConversationConfig:
     payload = dict(data)
     payload["applied_category_titles"] = tuple(payload.get("applied_category_titles") or [])
+    payload.setdefault("context_window", None)
     return EffectiveConversationConfig(**payload)
 
 
@@ -235,6 +254,11 @@ def conversation_snapshot_from_dict(data: dict[str, object]) -> ConversationSnap
         tree_node=tree_node_from_dict(dict(data["tree_node"])),
         path=[tree_node_from_dict(item) for item in data.get("path", [])],
         messages=[message_from_dict(item) for item in data.get("messages", [])],
+        summary=(
+            conversation_summary_from_dict(dict(data["summary"]))
+            if isinstance(data.get("summary"), dict)
+            else None
+        ),
         effective_config=effective_config_from_dict(dict(data["effective_config"])),
         token_usage=conversation_token_usage_summary_from_dict(dict(data.get("token_usage", {}))),
         agents=[agent_from_dict(item) for item in data.get("agents", [])],
@@ -267,6 +291,7 @@ __all__ = [
     "category_summary_from_dict",
     "conversation_from_dict",
     "conversation_snapshot_from_dict",
+    "conversation_summary_from_dict",
     "conversation_token_usage_summary_from_dict",
     "effective_config_from_dict",
     "executor_registration_from_dict",

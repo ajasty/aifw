@@ -15,6 +15,7 @@ DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8765
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_EXTERNAL_BASE_URL = "http://127.0.0.1:8080"
+DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000"
 
 
 @dataclass(slots=True)
@@ -38,6 +39,7 @@ class DatabaseSettings:
 class OllamaProviderSettings:
     base_url: str = DEFAULT_OLLAMA_BASE_URL
     api_key: str = ""
+    request_timeout_seconds: float = 600.0
     max_tool_rounds: int = 6
 
 
@@ -51,10 +53,21 @@ class ExternalProviderSettings:
 
 
 @dataclass(slots=True)
+class VLLMProviderSettings:
+    base_url: str = DEFAULT_VLLM_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = 6
+    tool_format: str = "auto"
+    extra_body_json: str = ""
+
+
+@dataclass(slots=True)
 class EnabledProviderSettings:
     openai: bool = True
     ollama: bool = False
     external: bool = False
+    vllm: bool = False
 
 
 @dataclass(slots=True)
@@ -63,6 +76,7 @@ class ProviderSettings:
     enabled: EnabledProviderSettings = field(default_factory=EnabledProviderSettings)
     ollama: OllamaProviderSettings = field(default_factory=OllamaProviderSettings)
     external: ExternalProviderSettings = field(default_factory=ExternalProviderSettings)
+    vllm: VLLMProviderSettings = field(default_factory=VLLMProviderSettings)
 
 
 @dataclass(slots=True)
@@ -71,10 +85,19 @@ class LoggingSettings:
 
 
 @dataclass(slots=True)
+class AuthSettings:
+    sqlite_allow_all_logins: bool = False
+    no_auth: bool = False
+    saved_login_name: str = ""
+    saved_password: str = ""
+
+
+@dataclass(slots=True)
 class WorkspaceBackendConfig:
     server: ServerSettings = field(default_factory=ServerSettings)
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
     provider: ProviderSettings = field(default_factory=ProviderSettings)
+    auth: AuthSettings = field(default_factory=AuthSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
 
 
@@ -129,6 +152,15 @@ def ensure_workspace_backend_config(
     sqlite_path = default_sqlite_path or default_backend_database_path(base_dir=path.parent)
     config = WorkspaceBackendConfig()
     config.database.sqlite_path = sqlite_path
+    return save_workspace_backend_config(config, config_path=path)
+
+
+def save_workspace_backend_config(
+    config: WorkspaceBackendConfig,
+    *,
+    config_path: Path | None = None,
+) -> Path:
+    path = config_path or default_backend_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(workspace_backend_config_to_yaml(config), encoding="utf-8")
     return path
@@ -159,14 +191,16 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"  kind: {json.dumps(config.provider.kind)}",
         "  # Enable more than one provider to allow mixed-provider agents.",
         "  # When multiple providers are enabled, use model names like",
-        "  # 'openai:gpt-5' or 'ollama:qwen3:8b' to target a specific backend.",
+        "  # 'openai:gpt-5', 'ollama:qwen3:8b', or 'vllm:meta-llama/Llama-3.1-8B-Instruct' to target a specific backend.",
         "  enabled:",
         f"    openai: {json.dumps(bool(config.provider.enabled.openai))}",
         f"    ollama: {json.dumps(bool(config.provider.enabled.ollama))}",
         f"    external: {json.dumps(bool(config.provider.enabled.external))}",
+        f"    vllm: {json.dumps(bool(config.provider.enabled.vllm))}",
         "  ollama:",
         f"    base_url: {json.dumps(config.provider.ollama.base_url)}",
         f"    api_key: {json.dumps(config.provider.ollama.api_key)}",
+        f"    request_timeout_seconds: {float(config.provider.ollama.request_timeout_seconds)}",
         f"    max_tool_rounds: {int(config.provider.ollama.max_tool_rounds)}",
         "  external:",
         f"    base_url: {json.dumps(config.provider.external.base_url)}",
@@ -174,6 +208,19 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"    request_timeout_seconds: {float(config.provider.external.request_timeout_seconds)}",
         f"    max_tool_rounds: {int(config.provider.external.max_tool_rounds)}",
         f"    tool_format: {json.dumps(config.provider.external.tool_format)}",
+        "  vllm:",
+        f"    base_url: {json.dumps(config.provider.vllm.base_url)}",
+        f"    api_key: {json.dumps(config.provider.vllm.api_key)}",
+        f"    request_timeout_seconds: {float(config.provider.vllm.request_timeout_seconds)}",
+        f"    max_tool_rounds: {int(config.provider.vllm.max_tool_rounds)}",
+        f"    tool_format: {json.dumps(config.provider.vllm.tool_format)}",
+        f"    extra_body_json: {json.dumps(config.provider.vllm.extra_body_json)}",
+        "",
+        "auth:",
+        f"  sqlite_allow_all_logins: {json.dumps(bool(config.auth.sqlite_allow_all_logins))}",
+        f"  no_auth: {json.dumps(bool(config.auth.no_auth))}",
+        f"  saved_login_name: {json.dumps(config.auth.saved_login_name)}",
+        f"  saved_password: {json.dumps(config.auth.saved_password)}",
         "",
         "logging:",
         f"  file: {json.dumps(str(log_path) if log_path is not None else '')}",
@@ -190,6 +237,8 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
     provider_enabled_payload = _as_mapping(provider_payload.get("enabled"))
     ollama_payload = _as_mapping(provider_payload.get("ollama"))
     external_payload = _as_mapping(provider_payload.get("external"))
+    vllm_payload = _as_mapping(provider_payload.get("vllm"))
+    auth_payload = _as_mapping(payload.get("auth"))
     logging_payload = _as_mapping(payload.get("logging"))
     provider_kind = _normalize_provider_kind(provider_payload.get("kind"))
     provider_enabled = _provider_enabled_settings(
@@ -218,6 +267,7 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
             ollama=OllamaProviderSettings(
                 base_url=_as_text(ollama_payload.get("base_url"), DEFAULT_OLLAMA_BASE_URL),
                 api_key=_as_text(ollama_payload.get("api_key"), ""),
+                request_timeout_seconds=max(1.0, _as_float(ollama_payload.get("request_timeout_seconds"), 600.0)),
                 max_tool_rounds=max(1, _as_int(ollama_payload.get("max_tool_rounds"), 6)),
             ),
             external=ExternalProviderSettings(
@@ -227,6 +277,20 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
                 max_tool_rounds=max(1, _as_int(external_payload.get("max_tool_rounds"), 6)),
                 tool_format=_normalize_external_tool_format(external_payload.get("tool_format")),
             ),
+            vllm=VLLMProviderSettings(
+                base_url=_as_text(vllm_payload.get("base_url"), DEFAULT_VLLM_BASE_URL),
+                api_key=_as_text(vllm_payload.get("api_key"), ""),
+                request_timeout_seconds=max(1.0, _as_float(vllm_payload.get("request_timeout_seconds"), 600.0)),
+                max_tool_rounds=max(1, _as_int(vllm_payload.get("max_tool_rounds"), 6)),
+                tool_format=_normalize_external_tool_format(vllm_payload.get("tool_format")),
+                extra_body_json=_as_text(vllm_payload.get("extra_body_json"), ""),
+            ),
+        ),
+        auth=AuthSettings(
+            sqlite_allow_all_logins=_as_bool(auth_payload.get("sqlite_allow_all_logins"), default=False),
+            no_auth=_as_bool(auth_payload.get("no_auth"), default=False),
+            saved_login_name=_as_text(auth_payload.get("saved_login_name"), ""),
+            saved_password=_as_text(auth_payload.get("saved_password"), ""),
         ),
         logging=LoggingSettings(
             file=_as_path(logging_payload.get("file")),
@@ -386,7 +450,7 @@ def _normalize_database_backend(value: object) -> str:
 
 def _normalize_provider_kind(value: object) -> str:
     normalized = str(value or "").strip().lower()
-    return normalized if normalized in {"openai", "ollama", "external"} else "openai"
+    return normalized if normalized in {"openai", "ollama", "external", "vllm"} else "openai"
 
 
 def _normalize_external_tool_format(value: object) -> str:
@@ -395,7 +459,7 @@ def _normalize_external_tool_format(value: object) -> str:
         return "auto"
     if normalized == "harmony":
         return "openai_harmony"
-    if normalized in {"auto", "native", "openai_harmony"}:
+    if normalized in {"auto", "native", "openai_harmony", "xml"}:
         return normalized
     return "auto"
 
@@ -411,14 +475,16 @@ def _provider_enabled_settings(
             openai=_as_bool(payload.get("openai"), default=default_provider_kind == "openai"),
             ollama=_as_bool(payload.get("ollama"), default=default_provider_kind == "ollama"),
             external=_as_bool(payload.get("external"), default=default_provider_kind == "external"),
+            vllm=_as_bool(payload.get("vllm"), default=default_provider_kind == "vllm"),
         )
     else:
         enabled = EnabledProviderSettings(
             openai=default_provider_kind == "openai",
             ollama=default_provider_kind == "ollama",
             external=default_provider_kind == "external",
+            vllm=default_provider_kind == "vllm",
         )
-    if not any((enabled.openai, enabled.ollama, enabled.external)):
+    if not any((enabled.openai, enabled.ollama, enabled.external, enabled.vllm)):
         setattr(enabled, default_provider_kind, True)
     return enabled
 
@@ -432,5 +498,6 @@ __all__ = [
     "default_workspace_base_dir",
     "ensure_workspace_backend_config",
     "load_workspace_backend_config",
+    "save_workspace_backend_config",
     "workspace_backend_config_to_yaml",
 ]

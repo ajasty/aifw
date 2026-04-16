@@ -173,21 +173,26 @@ class TreeSitterRepoIndexer:
             raise RuntimeError(f"Repository root is not a directory: {resolved_root}")
         self._store.remember_root(str(resolved_root))
         self.watch_root(resolved_root)
-        indexed_files = 0
-        indexed_symbols = 0
-        indexed_edges = 0
+        refreshed_files = 0
+        cached_files = 0
+        removed_files = 0
         stale_notes = 0
         seen_paths: set[str] = set()
         for path in iter_source_files(resolved_root):
-            result = self.reindex_file(path)
+            resolved_path = path.resolve(strict=False)
+            path_text = str(resolved_path)
+            seen_paths.add(path_text)
+            record = self._store.get_file_record(path_text)
+            stat = resolved_path.stat()
+            if record is not None and float(record.mtime) == float(stat.st_mtime):
+                cached_files += 1
+                continue
+            result = self.reindex_file(resolved_path)
             if not result.get("indexed", False):
                 continue
-            indexed_files += 1
-            indexed_symbols += int(result.get("symbol_count", 0) or 0)
-            indexed_edges += int(result.get("edge_count", 0) or 0)
+            refreshed_files += 1
             stale_notes += int(result.get("stale_note_count", 0) or 0)
-            seen_paths.add(str(path.resolve(strict=False)))
-        for record in self._store.list_files():
+        for record in list(self._store.list_files()):
             record_path = Path(record.path)
             try:
                 record_path.relative_to(resolved_root)
@@ -197,6 +202,21 @@ class TreeSitterRepoIndexer:
                 continue
             removed = self._store.remove_file(record.path)
             stale_notes += int(removed.get("stale_note_count", 0) or 0)
+            removed_files += 1
+        indexed_files = 0
+        indexed_symbols = 0
+        indexed_edges = 0
+        for record in self._store.list_files():
+            record_path = Path(record.path)
+            try:
+                record_path.relative_to(resolved_root)
+            except ValueError:
+                continue
+            indexed_files += 1
+            symbols = self._store.get_symbols_for_path(record.path)
+            indexed_symbols += len(symbols)
+            for symbol in symbols:
+                indexed_edges += len(self._store.get_edges_for_symbol(symbol.id))
         return {
             "root": str(resolved_root),
             "indexed": True,
@@ -204,6 +224,9 @@ class TreeSitterRepoIndexer:
             "symbol_count": indexed_symbols,
             "edge_count": indexed_edges,
             "stale_note_count": stale_notes,
+            "updated_file_count": refreshed_files,
+            "cached_file_count": cached_files,
+            "removed_file_count": removed_files,
         }
 
     def reindex_file(self, path: Path) -> dict[str, object]:

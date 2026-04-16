@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .indexer import TreeSitterRepoIndexer, compute_sha256
 from .memory import RepoMemoryStore
@@ -16,17 +16,25 @@ class RepoSearchService:
         indexer: TreeSitterRepoIndexer,
         *,
         default_roots: list[Path] | None = None,
+        ensure_root_indexed: Callable[[Path], None] | None = None,
     ) -> None:
         self._store = store
         self._indexer = indexer
         self._default_roots = [root.resolve(strict=False) for root in (default_roots or [])]
+        self._ensure_root_indexed = ensure_root_indexed
 
     def ensure_default_indexed(self) -> None:
-        if self._store.indexed_file_count() > 0:
-            return
+        indexed_roots = set(self._store.indexed_roots())
         for root in self._default_roots:
             if root.exists() and root.is_dir():
-                self._indexer.reindex_repo(root)
+                resolved_root = str(root.resolve(strict=False))
+                if resolved_root in indexed_roots:
+                    continue
+                if self._ensure_root_indexed is not None:
+                    self._ensure_root_indexed(root)
+                else:
+                    self._indexer.reindex_repo(root)
+                indexed_roots = set(self._store.indexed_roots())
 
     def candidate_roots(self) -> list[Path]:
         indexed_roots = [Path(root) for root in self._store.indexed_roots()]
@@ -58,16 +66,17 @@ class RepoSearchService:
             "indexed_file_count": self._store.indexed_file_count(),
         }
 
-    def symbol_lookup(self, name: str) -> dict[str, Any]:
+    def symbol_lookup(self, name: str, limit: int = 20) -> dict[str, Any]:
         normalized = str(name or "").strip()
         if not normalized:
             raise RuntimeError("symbol_lookup requires a non-empty name.")
         self.ensure_default_indexed()
+        normalized_limit = max(1, int(limit))
         symbols = sorted(
             self._store.get_symbols_for_name(normalized),
             key=lambda item: (item.name.lower() != normalized.lower(), item.path, item.start_line, item.name),
         )
-        return {"name": normalized, "symbols": symbols}
+        return {"name": normalized, "symbols": symbols[:normalized_limit], "limit": normalized_limit}
 
     def search_code_lexical(self, query: str, limit: int = 20) -> dict[str, Any]:
         normalized = str(query or "").strip()

@@ -14,6 +14,9 @@ class AgentService:
     def get_agent(self, agent_id: int) -> Agent | None:
         return self._agent_repository.get(agent_id)
 
+    def get_agent_by_name(self, name: str, *, include_archived: bool = False) -> Agent | None:
+        return self._agent_repository.get_by_name(name, include_archived=include_archived)
+
     def ensure_default_agent(self) -> Agent:
         return self._agent_repository.ensure_default_agent()
 
@@ -28,6 +31,7 @@ class AgentService:
         instruction_text: str = "",
         instruction_mode: str = "append",
         temperature: float | None = None,
+        context_window: int | None = None,
     ) -> Agent:
         return self._agent_repository.create(
             name=name,
@@ -38,6 +42,7 @@ class AgentService:
             instruction_text=instruction_text,
             instruction_mode=instruction_mode,
             temperature=temperature,
+            context_window=context_window,
         )
 
     def update_agent(
@@ -52,6 +57,7 @@ class AgentService:
         instruction_text: str,
         instruction_mode: str,
         temperature: float | None,
+        context_window: int | None,
         archived: bool,
     ) -> Agent:
         current = self._agent_repository.get(agent_id)
@@ -69,6 +75,7 @@ class AgentService:
             instruction_text=instruction_text,
             instruction_mode=instruction_mode,
             temperature=temperature,
+            context_window=context_window,
             archived=archived,
         )
 

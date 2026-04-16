@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import json
-import re
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -11,6 +11,15 @@ from typing import Any, Callable, Iterable
 
 from app.config import ollama_model_supports_thinking, ollama_reasoning_requests_thinking, ollama_think_argument_for_reasoning_effort
 from backend.logging_utils import get_backend_logger, log_web_request
+from executors.tool_support import (
+    REMOTE_FILE_TOOL_DEFINITIONS,
+    REMOTE_FILE_TOOL_NAMES,
+    WEB_FETCH_TOOL,
+    WEB_SEARCH_TOOL,
+    extract_xml_tool_calls_with_leading_text,
+    is_nemotron_model as _is_nemotron_model,
+    tool_to_compact_function_call_payload,
+)
 from .base import (
     LLMProviderError,
     ProviderCapabilities,
@@ -18,7 +27,9 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
+    tool_result_was_explicitly_rejected,
 )
+from .tool_loop_compaction import compact_tool_loop_messages
 from .ollama_web_tools import (
     FallbackWebToolClient,
     FallbackWebToolConfig,
@@ -113,20 +124,34 @@ class OllamaProvider:
     ) -> Iterable[ProviderStreamEvent]:
         response_id = f"ollama-{uuid.uuid4().hex}"
         messages = self._build_messages(request)
+        base_message_count = len(messages)
+        tool_loop_context_applied = False
+        productive_tool_rounds = 0
+        max_tool_rounds = max(1, self._config.max_tool_rounds)
         yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
 
-        for _ in range(max(1, self._config.max_tool_rounds)):
+        while True:
             if stop_requested and stop_requested():
                 return
 
             try:
-                round_result = self._run_chat_round(messages, request, response_id=response_id, stop_requested=stop_requested)
+                round_result = self._run_chat_round(
+                    messages,
+                    request,
+                    response_id=response_id,
+                    base_message_count=base_message_count,
+                    stop_requested=stop_requested,
+                )
             except _OllamaStoppedError:
                 return
             if round_result.thinking:
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
 
             if round_result.tool_calls:
+                if request.tool_loop_context_messages and not tool_loop_context_applied:
+                    messages = self._build_messages(request, source_messages=request.tool_loop_context_messages)
+                    base_message_count = len(messages)
+                    tool_loop_context_applied = True
                 assistant_message: dict[str, Any] = {
                     "role": "assistant",
                     "content": round_result.content,
@@ -136,9 +161,22 @@ class OllamaProvider:
                     assistant_message["thinking"] = round_result.thinking
                 messages.append(assistant_message)
 
-                yield ProviderStreamEvent(type="progress", response_id=response_id, phase="searching_web")
+                yield ProviderStreamEvent(
+                    type="progress",
+                    response_id=response_id,
+                    phase=_classify_tool_phase(round_result.tool_calls),
+                )
                 tool_messages = self._execute_tool_calls(round_result.tool_calls, request=request, stop_requested=stop_requested)
                 messages.extend(tool_messages)
+                messages = compact_tool_loop_messages(messages, base_message_count=base_message_count, max_raw_rounds=1)
+                yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
+                if tool_messages and not all(
+                    tool_result_was_explicitly_rejected(str(message.get("content") or ""))
+                    for message in tool_messages
+                ):
+                    productive_tool_rounds += 1
+                    if productive_tool_rounds > max_tool_rounds:
+                        raise LLMProviderError("Ollama exceeded the maximum number of tool rounds.")
                 continue
 
             if round_result.content:
@@ -157,14 +195,13 @@ class OllamaProvider:
             )
             return
 
-        raise LLMProviderError("Ollama exceeded the maximum number of tool rounds.")
-
     def _run_chat_round(
         self,
         messages: list[dict[str, Any]],
         request: ProviderStreamRequest,
         *,
         response_id: str,
+        base_message_count: int,
         stop_requested: Callable[[], bool] | None,
     ) -> "_OllamaRoundResult":
         if ollama_reasoning_requests_thinking(request.model, request.reasoning_effort) and not ollama_model_supports_thinking(request.model):
@@ -183,16 +220,21 @@ class OllamaProvider:
         options: dict[str, object] = {}
         if request.temperature is not None:
             options["temperature"] = request.temperature
+        if request.context_window is not None:
+            options["num_ctx"] = request.context_window
         if options:
             body["options"] = options
 
-        tools: list[dict[str, Any]] = [_web_search_tool_spec(), _web_fetch_tool_spec()]
+        tools: list[dict[str, Any]] = []
+        if request.allow_web_tools:
+            tools.extend([_web_search_tool_spec(), _web_fetch_tool_spec()])
         if request.backend_tools and request.backend_tool_callback is not None:
             tools.extend(_backend_function_tool_spec(tool) for tool in request.backend_tools)
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
             tools.extend(_file_tool_specs())
-        body["tools"] = tools
-        if _is_nemotron_model(request.model):
+        if tools:
+            body["tools"] = tools
+        if tools and _is_nemotron_model(request.model):
             body["tool_choice"] = "required"
 
         endpoint = self._normalize_base_url(self._config.base_url) + "/api/chat"
@@ -200,13 +242,15 @@ class OllamaProvider:
         detail_parts = [f"model={request.model}"]
         if think_argument is not None:
             detail_parts.append(f"think={think_argument}")
-        tool_names = ["web_search", "web_fetch"]
+        if request.context_window is not None:
+            detail_parts.append(f"num_ctx={request.context_window}")
+        tool_names = ["web_search", "web_fetch"] if request.allow_web_tools else []
         if request.backend_tools and request.backend_tool_callback is not None:
             tool_names.extend(tool.name for tool in request.backend_tools)
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
             tool_names.extend(_remote_file_tool_names())
         detail_parts.append(f"tools={','.join(tool_names)}")
-        if _is_nemotron_model(request.model):
+        if tools and _is_nemotron_model(request.model):
             detail_parts.append("tool_choice=required")
         LOGGER.info(
             "tools_exposed model=%s tools=%s hosted=%s remote_file_tools=%s",
@@ -214,6 +258,13 @@ class OllamaProvider:
             ",".join(tool_names),
             bool(self._config.api_key),
             bool(request.allow_remote_file_tools and request.remote_tool_callback is not None),
+        )
+        _log_ollama_request_payload(
+            model=request.model,
+            messages=messages,
+            tools=tools,
+            base_message_count=base_message_count,
+            payload_bytes=len(payload),
         )
         log_web_request(LOGGER, method="POST", url=endpoint, detail=" ".join(detail_parts))
         http_request = urllib.request.Request(
@@ -228,48 +279,57 @@ class OllamaProvider:
         tool_calls: list[dict[str, Any]] = []
         usage_payload: dict[str, int] | None = None
 
+        timeout_seconds = max(1.0, float(self._config.request_timeout_seconds))
+        deadline = time.monotonic() + timeout_seconds
         try:
             with urllib.request.urlopen(http_request, timeout=self._config.request_timeout_seconds) as response:
-                while True:
-                    if stop_requested and stop_requested():
-                        raise _OllamaStoppedError()
-                    raw_line = response.readline()
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8").strip()
-                    if not line:
-                        continue
-                    try:
-                        payload_json = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise LLMProviderError(f"Ollama returned malformed JSON: {exc}") from exc
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-http") as reader_executor:
+                    while True:
+                        raw_line = _read_ollama_stream_line(
+                            response,
+                            reader_executor=reader_executor,
+                            model=request.model,
+                            timeout_seconds=timeout_seconds,
+                            deadline=deadline,
+                            stop_requested=stop_requested,
+                        )
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8").strip()
+                        if not line:
+                            continue
+                        try:
+                            payload_json = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise LLMProviderError(f"Ollama returned malformed JSON: {exc}") from exc
 
-                    message = payload_json.get("message")
-                    if isinstance(message, dict):
-                        thinking = str(message.get("thinking") or "")
-                        content = str(message.get("content") or "")
-                        if thinking:
-                            thinking_chunks.append(thinking)
-                        if content:
-                            content_chunks.append(content)
-                        raw_tool_calls = message.get("tool_calls")
-                        if isinstance(raw_tool_calls, list):
-                            tool_calls.extend(item for item in raw_tool_calls if isinstance(item, dict))
-                        if _is_nemotron_model(request.model) and not tool_calls and content:
-                            parsed_content, parsed_tool_calls = _extract_nemotron_tool_calls("".join(content_chunks))
-                            if parsed_tool_calls:
-                                LOGGER.info(
-                                    "tool_call_parsed_from_content model=%s count=%s",
-                                    request.model,
-                                    len(parsed_tool_calls),
-                                )
-                                content = parsed_content
-                                content_chunks = [content] if content else []
-                                tool_calls.extend(parsed_tool_calls)
+                        message = payload_json.get("message")
+                        if isinstance(message, dict):
+                            thinking = str(message.get("thinking") or "")
+                            content = str(message.get("content") or "")
+                            if thinking:
+                                thinking_chunks.append(thinking)
+                            if content:
+                                content_chunks.append(content)
+                            raw_tool_calls = message.get("tool_calls")
+                            if isinstance(raw_tool_calls, list):
+                                tool_calls.extend(item for item in raw_tool_calls if isinstance(item, dict))
+                            if _is_nemotron_model(request.model) and not tool_calls and content:
+                                parsed_content, parsed_tool_calls = _extract_nemotron_tool_calls("".join(content_chunks))
+                                if parsed_tool_calls:
+                                    LOGGER.info(
+                                        "tool_call_parsed_from_content model=%s count=%s",
+                                        request.model,
+                                        len(parsed_tool_calls),
+                                    )
+                                    content = parsed_content
+                                    content_chunks = [content] if content else []
+                                    tool_calls.extend(parsed_tool_calls)
 
-                    if payload_json.get("done"):
-                        usage_payload = _extract_usage_payload(payload_json)
-                        break
+                        if payload_json.get("done"):
+                            usage_payload = _extract_usage_payload(payload_json)
+                            _log_ollama_response_stats(request.model, payload_json)
+                            break
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace").strip()
             raise LLMProviderError(detail or f"Ollama HTTP error {exc.code}") from exc
@@ -355,6 +415,8 @@ class OllamaProvider:
     ) -> str:
         try:
             if name == "web_search":
+                if not request.allow_web_tools:
+                    return "web_search is not enabled for this request."
                 query = str(arguments.get("query") or "").strip()
                 max_results = arguments.get("max_results")
                 if not query:
@@ -362,6 +424,8 @@ class OllamaProvider:
                 result = self._web_tool_client.web_search(query, _safe_int(max_results))
                 return _truncate_tool_text(format_web_search_result(result))
             if name == "web_fetch":
+                if not request.allow_web_tools:
+                    return "web_fetch is not enabled for this request."
                 url = str(arguments.get("url") or "").strip()
                 if not url:
                     return "web_fetch requires a non-empty URL."
@@ -369,7 +433,7 @@ class OllamaProvider:
                 return _truncate_tool_text(format_web_fetch_result(result))
             if request.backend_tool_callback is not None and any(tool.name == name for tool in request.backend_tools):
                 return _truncate_tool_text(request.backend_tool_callback(name, arguments, stop_requested))
-            if name in _REMOTE_FILE_TOOL_NAMES:
+            if name in REMOTE_FILE_TOOL_NAMES:
                 if not request.allow_remote_file_tools or request.remote_tool_callback is None:
                     return f"{name} is not enabled for this conversation."
                 return _truncate_tool_text(request.remote_tool_callback(name, arguments, stop_requested))
@@ -383,19 +447,24 @@ class OllamaProvider:
         return base_url.rstrip("/") or DEFAULT_OLLAMA_BASE_URL
 
     @staticmethod
-    def _build_messages(request: ProviderStreamRequest) -> list[dict[str, Any]]:
+    def _build_messages(
+        request: ProviderStreamRequest,
+        *,
+        source_messages: list[dict[str, str]] | None = None,
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         if request.instructions.strip():
             messages.append({"role": "system", "content": request.instructions.strip()})
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "If web_search or web_fetch tools are available, use them for current or web-dependent "
-                    "questions. When you use web information, include relevant source URLs in the answer."
-                ),
-            }
-        )
+        if request.allow_web_tools:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "If web_search or web_fetch tools are available, use them for current or web-dependent "
+                        "questions. When you use web information, include relevant source URLs in the answer."
+                    ),
+                }
+            )
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
             messages.append(
                 {
@@ -417,7 +486,8 @@ class OllamaProvider:
                     ),
                 }
             )
-        for message in request.messages:
+        input_messages = source_messages if source_messages is not None else request.messages
+        for message in input_messages:
             role = str(message.get("role") or "").strip().lower()
             content = str(message.get("content") or "").strip()
             if role not in {"system", "user", "assistant"} or not content:
@@ -444,210 +514,72 @@ class _OllamaStoppedError(RuntimeError):
 
 
 def _web_search_tool_spec() -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web for current information and return ranked results with titles, URLs, and snippets.",
-            "parameters": {
-                "type": "object",
-                "required": ["query"],
-                "properties": {
-                    "query": {"type": "string", "description": "The web search query."},
-                    "max_results": {"type": "integer", "description": "Maximum number of search results to return, up to 10."},
-                },
-            },
-        },
-    }
+    return tool_to_compact_function_call_payload(WEB_SEARCH_TOOL)
 
 
 def _web_fetch_tool_spec() -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": "web_fetch",
-            "description": "Fetch a web page by URL and return its main content.",
-            "parameters": {
-                "type": "object",
-                "required": ["url"],
-                "properties": {
-                    "url": {"type": "string", "description": "The URL to fetch."},
-                },
-            },
-        },
-    }
+    return tool_to_compact_function_call_payload(WEB_FETCH_TOOL)
 
 
 def _backend_function_tool_spec(tool: ProviderFunctionTool) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters_json_schema,
-        },
-    }
-
-
-_REMOTE_FILE_TOOL_NAMES = (
-    "file.read",
-    "file.write",
-    "file.mkdir",
-    "file.move",
-    "file.patch",
-    "file.list",
-    "file.classify",
-    "file.stat",
-    "file.search_text",
-)
+    return tool_to_compact_function_call_payload(tool)
 
 
 def _remote_file_tool_names() -> list[str]:
-    return list(_REMOTE_FILE_TOOL_NAMES)
+    return list(REMOTE_FILE_TOOL_NAMES)
+
+
+def _classify_tool_phase(tool_calls: list[dict[str, Any]]) -> str:
+    for call in tool_calls:
+        function = call.get("function")
+        if not isinstance(function, dict):
+            continue
+        name = str(function.get("name") or "").strip()
+        if name in {"agent.consult", "agent.address"}:
+            return "consulting_agent"
+    return "running_tools"
 
 
 def _file_tool_specs() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "file.read",
-                "description": "Read a UTF-8 text file from the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {"type": "string", "description": "File path to read."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.write",
-                "description": "Write text or base64-decoded bytes to a file on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path", "content"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Target file path."},
-                        "content": {"type": "string", "description": "Full replacement content as UTF-8 text or base64 data."},
-                        "encoding": {
-                            "type": "string",
-                            "description": "Content encoding. Use 'utf-8' for text or 'base64' for binary data.",
-                            "enum": ["utf-8", "base64"],
-                        },
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.mkdir",
-                "description": "Create a directory on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Directory path to create."},
-                        "parents": {"type": "boolean", "description": "Create parent directories as needed."},
-                        "exist_ok": {"type": "boolean", "description": "Do not fail if the directory already exists."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.move",
-                "description": "Move or rename a file or directory on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["old_path", "new_path"],
-                    "properties": {
-                        "old_path": {"type": "string", "description": "Existing source path."},
-                        "new_path": {"type": "string", "description": "Destination path."},
-                        "create_parent": {"type": "boolean", "description": "Create destination parent directories as needed."},
-                        "overwrite": {"type": "boolean", "description": "Replace an existing destination file if true."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.patch",
-                "description": "Apply a textual patch to a file on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path", "patch"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Target file path."},
-                        "patch": {"type": "string", "description": "Patch text to apply."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.list",
-                "description": "List files or directories under a path on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Directory path to list."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.classify",
-                "description": "Classify a file or directory on the executor machine, similar to the unix file command.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to classify."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.stat",
-                "description": "Return file or directory metadata for a path on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to inspect."},
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file.search_text",
-                "description": "Search for text within files on the executor machine.",
-                "parameters": {
-                    "type": "object",
-                    "required": ["path", "query"],
-                    "properties": {
-                        "path": {"type": "string", "description": "Directory or file path to search."},
-                        "query": {"type": "string", "description": "Text or pattern to search for."},
-                    },
-                },
-            },
-        },
-    ]
+    return [tool_to_compact_function_call_payload(tool) for tool in REMOTE_FILE_TOOL_DEFINITIONS]
+
+
+def _read_ollama_stream_line(
+    response: Any,
+    *,
+    reader_executor: ThreadPoolExecutor,
+    model: str,
+    timeout_seconds: float,
+    deadline: float,
+    stop_requested: Callable[[], bool] | None,
+) -> bytes:
+    future = reader_executor.submit(response.readline)
+    while True:
+        if stop_requested and stop_requested():
+            _close_response(response)
+            future.cancel()
+            raise _OllamaStoppedError()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _close_response(response)
+            future.cancel()
+            LOGGER.warning("ollama_request_timed_out model=%s timeout_seconds=%s", model, timeout_seconds)
+            raise LLMProviderError(
+                f"Ollama request for model '{model}' timed out after {timeout_seconds:.0f}s without completing."
+            )
+        try:
+            return future.result(timeout=min(1.0, remaining))
+        except FutureTimeoutError:
+            continue
+
+
+def _close_response(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 def _truncate_tool_text(text: str, *, limit: int = 12000) -> str:
@@ -657,55 +589,128 @@ def _truncate_tool_text(text: str, *, limit: int = 12000) -> str:
     return normalized[: limit - 3].rstrip() + "..."
 
 
-def _is_nemotron_model(model: str) -> bool:
-    return model.strip().lower().startswith("nemotron-3-super")
+def _log_ollama_request_payload(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    base_message_count: int,
+    payload_bytes: int,
+) -> None:
+    total = _summarize_ollama_messages(messages)
+    base = _summarize_ollama_messages(messages[: max(0, base_message_count)])
+    turn = _summarize_ollama_messages(messages[max(0, base_message_count) :])
+    tool_schema_chars = len(json.dumps(tools, ensure_ascii=False))
+    LOGGER.info(
+        "ollama_request_payload "
+        "model=%s payload_bytes=%s messages=%s message_json_chars=%s content_chars=%s "
+        "role_counts=%s base_messages=%s base_tool_messages=%s base_tool_chars=%s "
+        "turn_messages=%s turn_tool_messages=%s turn_tool_chars=%s "
+        "assistant_tool_call_messages=%s assistant_tool_calls=%s assistant_tool_call_json_chars=%s "
+        "thinking_chars=%s tool_count=%s tool_schema_chars=%s",
+        model,
+        payload_bytes,
+        total["message_count"],
+        total["message_json_chars"],
+        total["content_chars"],
+        total["role_counts"],
+        base["message_count"],
+        base["tool_messages"],
+        base["tool_chars"],
+        turn["message_count"],
+        turn["tool_messages"],
+        turn["tool_chars"],
+        total["assistant_tool_call_messages"],
+        total["assistant_tool_calls"],
+        total["assistant_tool_call_json_chars"],
+        total["thinking_chars"],
+        len(tools),
+        tool_schema_chars,
+    )
 
 
-_TOOL_CALL_BLOCK_RE = re.compile(
-    r"<tool_call>\s*<function=(?P<name>[^>\n]+)>\s*(?P<body>.*?)</function>\s*</tool_call>",
-    re.IGNORECASE | re.DOTALL,
-)
-_TOOL_PARAMETER_RE = re.compile(
-    r"<parameter=(?P<name>[^>\n]+)>\s*(?P<value>.*?)</parameter>",
-    re.IGNORECASE | re.DOTALL,
-)
+def _summarize_ollama_messages(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    role_counts: dict[str, int] = {}
+    content_chars = 0
+    tool_messages = 0
+    tool_chars = 0
+    assistant_tool_call_messages = 0
+    assistant_tool_calls = 0
+    assistant_tool_call_json_chars = 0
+    thinking_chars = 0
+    for message in messages:
+        role = str(message.get("role") or "unknown").strip().lower() or "unknown"
+        role_counts[role] = role_counts.get(role, 0) + 1
+        content = str(message.get("content") or "")
+        content_chars += len(content)
+        if role == "tool":
+            tool_messages += 1
+            tool_chars += len(content)
+        thinking = str(message.get("thinking") or "")
+        thinking_chars += len(thinking)
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            assistant_tool_call_messages += 1
+            assistant_tool_calls += len(tool_calls)
+            assistant_tool_call_json_chars += len(json.dumps(tool_calls, ensure_ascii=False))
+    return {
+        "message_count": len(messages),
+        "message_json_chars": len(json.dumps(messages, ensure_ascii=False)),
+        "content_chars": content_chars,
+        "role_counts": _format_role_counts(role_counts),
+        "tool_messages": tool_messages,
+        "tool_chars": tool_chars,
+        "assistant_tool_call_messages": assistant_tool_call_messages,
+        "assistant_tool_calls": assistant_tool_calls,
+        "assistant_tool_call_json_chars": assistant_tool_call_json_chars,
+        "thinking_chars": thinking_chars,
+    }
+
+
+def _format_role_counts(role_counts: dict[str, int]) -> str:
+    if not role_counts:
+        return "-"
+    return ",".join(f"{role}:{count}" for role, count in sorted(role_counts.items()))
+
+
+def _log_ollama_response_stats(model: str, payload: dict[str, object]) -> None:
+    LOGGER.info(
+        "ollama_response_stats "
+        "model=%s total_ms=%s load_ms=%s prompt_eval_count=%s prompt_eval_ms=%s "
+        "eval_count=%s eval_ms=%s",
+        model,
+        _ns_to_ms(payload.get("total_duration")),
+        _ns_to_ms(payload.get("load_duration")),
+        _safe_int(payload.get("prompt_eval_count")),
+        _ns_to_ms(payload.get("prompt_eval_duration")),
+        _safe_int(payload.get("eval_count")),
+        _ns_to_ms(payload.get("eval_duration")),
+    )
+
+
+def _ns_to_ms(value: object) -> int | None:
+    raw = _safe_int(value)
+    if raw is None:
+        return None
+    return max(0, raw // 1_000_000)
 
 
 def _extract_nemotron_tool_calls(content: str) -> tuple[str, list[dict[str, Any]]]:
-    matches = list(_TOOL_CALL_BLOCK_RE.finditer(content))
-    if not matches:
+    leading_content, calls = extract_xml_tool_calls_with_leading_text(content)
+    if not calls:
         return content, []
     tool_calls: list[dict[str, Any]] = []
-    for match in matches:
-        function_name = match.group("name").strip()
-        body = match.group("body")
-        arguments: dict[str, Any] = {}
-        for parameter_match in _TOOL_PARAMETER_RE.finditer(body):
-            parameter_name = parameter_match.group("name").strip()
-            raw_value = parameter_match.group("value").strip()
-            arguments[parameter_name] = _coerce_tool_argument(raw_value)
-        if function_name:
-            tool_calls.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": function_name,
-                        "arguments": arguments,
-                    },
-                }
-            )
-    leading_content = content[: matches[0].start()].strip() if matches else content
+    for function_name, arguments in calls:
+        tool_calls.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "arguments": arguments,
+                },
+            }
+        )
     return leading_content, tool_calls
-
-
-def _coerce_tool_argument(raw_value: str) -> Any:
-    text = raw_value.strip()
-    if not text:
-        return ""
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return text
 
 
 def _extract_usage_payload(payload: dict[str, object]) -> dict[str, int] | None:

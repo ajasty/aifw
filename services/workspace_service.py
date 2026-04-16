@@ -92,6 +92,7 @@ class WorkspaceService:
         project = self._project_repository.create(
             name=name.strip() or "Untitled Project",
             description=description.strip(),
+            created_by_user_id=self._settings_service.get_current_user_id(),
             default_model=default_model if default_model is not None else global_settings.default_model,
             default_response_profile=(
                 default_response_profile
@@ -576,6 +577,7 @@ class WorkspaceService:
             project_id=parent_node.project_id,
             tree_node_id=tree_node.id,
             title=tree_node.title,
+            created_by_user_id=self._settings_service.get_current_user_id(),
             model_override=model_override,
             response_profile_override=response_profile_override,
             reasoning_effort_override=reasoning_effort_override,

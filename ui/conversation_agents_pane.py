@@ -26,6 +26,7 @@ class ConversationAgentsPane(QWidget):
     remove_agent_requested = pyqtSignal(int)
     activate_agent_requested = pyqtSignal(int)
     respond_as_agent_requested = pyqtSignal(int)
+    summarize_agent_requested = pyqtSignal(int)
     disable_executor_requested = pyqtSignal(str)
     enable_executor_requested = pyqtSignal(str)
 
@@ -55,6 +56,10 @@ class ConversationAgentsPane(QWidget):
         self._respond_button.setToolTip("Trigger a manual reply from the selected agent using the current conversation state.")
         self._respond_button.clicked.connect(self._emit_respond_selected)
 
+        self._summarize_button = QPushButton("Summarize Work")
+        self._summarize_button.setToolTip("Ask the selected agent to summarize its own work in this conversation.")
+        self._summarize_button.clicked.connect(self._emit_summarize_selected)
+
         self._remove_button = QPushButton("Remove Selected")
         self._remove_button.clicked.connect(self._emit_remove_selected)
 
@@ -62,6 +67,7 @@ class ConversationAgentsPane(QWidget):
         actions_row.setContentsMargins(0, 0, 0, 0)
         actions_row.setSpacing(8)
         actions_row.addWidget(self._respond_button)
+        actions_row.addWidget(self._summarize_button)
         actions_row.addWidget(self._remove_button)
 
         self._add_combo = QComboBox()
@@ -197,6 +203,12 @@ class ConversationAgentsPane(QWidget):
             return
         self.respond_as_agent_requested.emit(agent_id)
 
+    def _emit_summarize_selected(self) -> None:
+        agent_id = self.selected_agent_id()
+        if agent_id is None:
+            return
+        self.summarize_agent_requested.emit(agent_id)
+
     def _activate_selected_agent(self, item: QListWidgetItem) -> None:
         value = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(value, dict) or value.get("kind") != "agent":
@@ -281,6 +293,7 @@ class ConversationAgentsPane(QWidget):
     def _sync_controls(self) -> None:
         selected_agent_id = self.selected_agent_id()
         can_respond = self._agent_count() > 1 and selected_agent_id is not None and not self._busy
+        can_summarize = selected_agent_id is not None and not self._busy
         removable = self._agent_count() > 1 and selected_agent_id is not None and not self._busy
         button_text = "Remove Selected"
         item = self._agent_list.currentItem()
@@ -290,9 +303,11 @@ class ConversationAgentsPane(QWidget):
                 removable = not self._busy and bool(str(value.get("executor_key") or "").strip())
                 button_text = "Disable Selected" if bool(value.get("enabled", True)) else "Enable Selected"
                 can_respond = False
+                can_summarize = False
         addable = self._add_combo.currentData() is not None and not self._busy
         self._respond_button.setVisible(self._agent_count() > 1)
         self._respond_button.setEnabled(can_respond)
+        self._summarize_button.setEnabled(can_summarize)
         self._remove_button.setText(button_text)
         self._remove_button.setEnabled(removable)
         self._add_combo.setEnabled(addable)

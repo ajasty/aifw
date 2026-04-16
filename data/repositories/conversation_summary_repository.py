@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import sqlite3
+
+from data.db import Database, utc_now
+from models.conversation_summary import ConversationSummary
+
+
+class ConversationSummaryRepository:
+    def __init__(self, database: Database) -> None:
+        self._database = database
+
+    def get_latest(self, conversation_id: int, *, complete_only: bool = True) -> ConversationSummary | None:
+        status_clause = "AND status = 'complete'" if complete_only else ""
+        with self._database.connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM conversation_summaries
+                WHERE conversation_id = ?
+                {status_clause}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 1
+                """,
+                (conversation_id,),
+            ).fetchone()
+        return self._row_to_summary(row) if row else None
+
+    def create(
+        self,
+        *,
+        conversation_id: int,
+        summary_markdown: str,
+        through_message_id: int,
+        created_by_agent_id: int | None,
+        created_by_agent_name: str,
+        status: str = "complete",
+        error_text: str | None = None,
+    ) -> ConversationSummary:
+        normalized_status = status.strip().lower()
+        if normalized_status not in {"complete", "error"}:
+            raise ValueError(f"Unsupported conversation summary status: {status}")
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO conversation_summaries (
+                    conversation_id, summary_markdown, through_message_id, created_by_agent_id,
+                    created_by_agent_name, status, error_text, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conversation_id,
+                    summary_markdown.strip(),
+                    through_message_id,
+                    created_by_agent_id,
+                    created_by_agent_name.strip(),
+                    normalized_status,
+                    error_text.strip() if error_text else None,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            summary_id = int(cursor.lastrowid)
+            row = conn.execute("SELECT * FROM conversation_summaries WHERE id = ?", (summary_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Conversation summary {summary_id} was not found after creation")
+        return self._row_to_summary(row)
+
+    def get_state_summary(self, conversation_id: int) -> tuple[int, str, int, int]:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS item_count,
+                    COALESCE(MAX(updated_at), '') AS max_updated_at,
+                    COALESCE(MAX(id), 0) AS max_id,
+                    COALESCE(MAX(through_message_id), 0) AS max_through_message_id
+                FROM conversation_summaries
+                WHERE conversation_id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None:
+            return 0, "", 0, 0
+        return (
+            int(row["item_count"] or 0),
+            str(row["max_updated_at"] or ""),
+            int(row["max_id"] or 0),
+            int(row["max_through_message_id"] or 0),
+        )
+
+    @staticmethod
+    def _row_to_summary(row: sqlite3.Row) -> ConversationSummary:
+        return ConversationSummary(
+            id=int(row["id"]),
+            conversation_id=int(row["conversation_id"]),
+            summary_markdown=str(row["summary_markdown"] or ""),
+            through_message_id=int(row["through_message_id"] or 0),
+            created_by_agent_id=int(row["created_by_agent_id"]) if row["created_by_agent_id"] is not None else None,
+            created_by_agent_name=str(row["created_by_agent_name"] or ""),
+            status=str(row["status"] or "complete"),
+            error_text=str(row["error_text"]) if row["error_text"] else None,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )

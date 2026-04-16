@@ -38,7 +38,14 @@ _XLSX_NS = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
 
 class DocumentExecutorToolRunner(BaseExecutorToolRunner):
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del request_context
         if tool_name == "file.read":
             return self._read_file(arguments)
         if tool_name == "file.write":

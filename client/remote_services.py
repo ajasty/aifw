@@ -77,8 +77,26 @@ class RemoteBackendSettingsService:
         value = str(self._snapshot.get("user_display_name") or "").strip()
         return value or "User"
 
+    def get_authenticated_user_id(self) -> int | None:
+        value = self._snapshot.get("authenticated_user_id")
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
     def set_user_display_name(self, user_display_name: str) -> None:
-        self._update(user_display_name=user_display_name)
+        raise RuntimeError("Backend-managed identities cannot be renamed from the client.")
+
+    def get_login_name(self) -> str:
+        return str(self._snapshot.get("login_name") or "")
+
+    def get_user_role(self) -> str:
+        return str(self._snapshot.get("user_role") or "user")
+
+    def can_manage_global_settings(self) -> bool:
+        return bool(self._snapshot.get("can_manage_global_settings", False))
 
     def get_agent_instructions(self) -> str:
         return str(self._snapshot.get("agent_instructions") or "")
@@ -388,6 +406,10 @@ class RemoteChatSessionService:
     def __init__(self, connection: JSONServerConnection) -> None:
         self._connection = connection
 
+    def append_message(self, conversation_id: int, text: str) -> Message:
+        payload = self._connection.request("chat.append_message", {"conversation_id": conversation_id, "text": text})
+        return message_from_dict(dict(payload["user_message"]))
+
     def send_message(self, conversation_id: int, text: str) -> RemotePreparedChatSession:
         payload = self._connection.request("chat.send", {"conversation_id": conversation_id, "text": text})
         return RemotePreparedChatSession(
@@ -409,6 +431,21 @@ class RemoteChatSessionService:
             assistant_message=message_from_dict(dict(payload["assistant_message"])),
             effective_config=effective_config_from_dict(dict(payload["effective_config"])),
         )
+
+    def summarize_agent(self, conversation_id: int, *, agent_id: int) -> RemotePreparedAgentResponse:
+        payload = self._connection.request(
+            "chat.summarize_agent",
+            {"conversation_id": conversation_id, "agent_id": agent_id},
+        )
+        return RemotePreparedAgentResponse(
+            conversation_id=int(payload["conversation_id"]),
+            stream_id=str(payload["stream_id"]),
+            assistant_message=message_from_dict(dict(payload["assistant_message"])),
+            effective_config=effective_config_from_dict(dict(payload["effective_config"])),
+        )
+
+    def generate_summary(self, conversation_id: int) -> dict[str, object]:
+        return dict(self._connection.request("chat.generate_summary", {"conversation_id": conversation_id}))
 
     def stop_stream(self, *, stream_id: str | None = None, conversation_id: int | None = None) -> list[str]:
         payload = self._connection.request(
@@ -506,6 +543,8 @@ class RemoteConversationService:
         return {
             "id": message.id,
             "role": message.role,
+            "visual_role": self._message_visual_role(message),
+            "display_role": self._message_display_role(message),
             "status": message.status,
             "created_at": message.created_at,
             "updated_at": message.updated_at,
@@ -515,6 +554,48 @@ class RemoteConversationService:
 
     def build_transcript_payload(self, conversation_id: int) -> list[dict[str, object]]:
         return [self.build_message_payload(message) for message in self.list_messages(conversation_id)]
+
+    @staticmethod
+    def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
+        latest_assistant_id: int | None = None
+        for message in reversed(messages):
+            if str(message.role or "").strip() == "assistant":
+                latest_assistant_id = int(message.id)
+                break
+        if latest_assistant_id is None:
+            return set()
+
+        visible_ids: set[int] = set()
+        for message in messages:
+            if str(message.role or "").strip() != "tool":
+                continue
+            structured = dict(message.content_structured_json or {})
+            assistant_message_id = RemoteConversationService._safe_int(structured.get("assistant_message_id"))
+            if assistant_message_id == latest_assistant_id or int(message.id) > latest_assistant_id:
+                visible_ids.add(int(message.id))
+        return visible_ids
+
+    @classmethod
+    def has_other_human_participants(
+        cls,
+        messages: list[Message],
+        *,
+        current_user_id: int | None,
+        current_user_display_name: str = "",
+    ) -> bool:
+        normalized_current_name = current_user_display_name.strip().casefold()
+        for message in messages:
+            participant_kind, participant_name = cls._participant_identity(message)
+            if participant_kind != "human":
+                continue
+            if message.user_id is not None:
+                if current_user_id is not None and message.user_id == current_user_id:
+                    continue
+                return True
+            normalized_participant_name = participant_name.strip().casefold()
+            if normalized_current_name and normalized_participant_name and normalized_participant_name != normalized_current_name:
+                return True
+        return False
 
     def update_conversation_settings(self, conversation_id: int, **kwargs: object) -> Conversation:
         payload = self._connection.request(
@@ -679,6 +760,25 @@ class RemoteConversationService:
         return " · ".join(parts)
 
     @staticmethod
+    def _message_visual_role(message: Message) -> str:
+        structured = dict(message.content_structured_json or {})
+        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+        if participant_kind == "human":
+            return "user"
+        if participant_kind == "agent":
+            return "assistant"
+        return message.role
+
+    @classmethod
+    def _message_display_role(cls, message: Message) -> str:
+        participant_kind, _ = cls._participant_identity(message)
+        if participant_kind == "human":
+            return "Human"
+        if participant_kind == "agent":
+            return "Agent"
+        return str(message.role or "message").capitalize()
+
+    @staticmethod
     def _connected_executor_tools(executors: list[object]) -> list[str]:
         ordered: list[str] = []
         seen: set[str] = set()
@@ -710,10 +810,10 @@ class RemoteConversationService:
         provider_name = requested_provider_name or (getter() if callable(getter) else "openai")
         if provider_name == "ollama":
             return ollama_model_supports_thinking(normalized_model or model)
-        if provider_name == "external":
+        if provider_name != "openai":
             capability_getter = getattr(self._settings_service, "get_provider_capabilities", None)
             if callable(capability_getter):
-                capabilities = capability_getter("external")
+                capabilities = capability_getter(provider_name)
                 return bool(capabilities.get("supports_reasoning_effort", False))
             return False
         normalized = (normalized_model or model).strip().lower()
@@ -754,3 +854,25 @@ class RemoteConversationService:
         if minutes:
             return f"{minutes}:{remaining_seconds:02d}"
         return f"{remaining_seconds}s"
+
+    @staticmethod
+    def _safe_int(value: object) -> int | None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _participant_identity(message: Message) -> tuple[str, str]:
+        structured = dict(message.content_structured_json or {})
+        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+        participant_name = str(structured.get("participant_name") or "").strip()
+        if participant_kind == "human":
+            return "human", participant_name or "User"
+        if participant_kind == "agent":
+            return "agent", participant_name or (message.agent_name_snapshot or "Assistant")
+        if message.role == "assistant":
+            return "agent", message.agent_name_snapshot or "Assistant"
+        if message.role == "user":
+            return "human", "User"
+        return "", participant_name

@@ -3,19 +3,27 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, Protocol
 
+from executors.tool_support import ProviderFunctionTool
 
-ProviderKind = Literal["openai", "ollama", "external"]
+
+ProviderKind = Literal["openai", "ollama", "external", "vllm"]
 
 
 class LLMProviderError(RuntimeError):
     pass
 
 
-@dataclass(slots=True, frozen=True)
-class ProviderFunctionTool:
-    name: str
-    description: str
-    parameters_json_schema: dict[str, Any]
+def tool_result_was_explicitly_rejected(result_text: str) -> bool:
+    normalized = str(result_text or "").strip()
+    if not normalized:
+        return False
+    if normalized.startswith("Rejected "):
+        return True
+    lowered = normalized.lower()
+    return (
+        "failed: rejected " in lowered
+        or "tool request rejected by executor operator." in lowered
+    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -34,12 +42,15 @@ class ProviderStreamRequest:
     messages: list[dict[str, str]]
     latest_user_text: str
     instructions: str = ""
+    tool_loop_context_messages: list[dict[str, str]] = field(default_factory=list)
     temperature: float | None = None
+    context_window: int | None = None
     reasoning_effort: str | None = None
     previous_response_id: str | None = None
     api_key: str = ""
     conversation_id: int | None = None
     assistant_message_id: int | None = None
+    allow_web_tools: bool = True
     allow_remote_file_tools: bool = False
     remote_tool_callback: Callable[[str, dict[str, Any], Callable[[], bool] | None], str] | None = None
     backend_tools: list[ProviderFunctionTool] = field(default_factory=list)

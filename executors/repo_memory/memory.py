@@ -3,14 +3,16 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Iterable
 
 from .types import Edge, FileRecord, MemoryNote, SymbolRecord
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+")
+REPO_MAP_CACHE_VERSION = 1
 
 
 def utc_now_text() -> str:
@@ -23,6 +25,14 @@ def _tokenize(text: str) -> list[str]:
 
 def _text_contains(text: str, token: str) -> bool:
     return token in (text or "").lower()
+
+
+def _is_path_under_root(path_text: str, root_path: Path) -> bool:
+    try:
+        Path(path_text).expanduser().resolve(strict=False).relative_to(root_path)
+    except ValueError:
+        return False
+    return True
 
 
 def _note_key_from_fields(
@@ -149,6 +159,148 @@ class RepoMemoryStore:
         with self._lock:
             return list(self.notes_by_key.values())
 
+    def export_root_state(self, root: str) -> dict[str, Any]:
+        root_text = str(root or "").strip()
+        if not root_text:
+            raise ValueError("root is required")
+        resolved_root = str(Path(root_text).expanduser().resolve(strict=False))
+        root_path = Path(resolved_root)
+        with self._lock:
+            file_records = [
+                asdict(record)
+                for path, record in sorted(self.files_by_path.items())
+                if _is_path_under_root(path, root_path)
+            ]
+            symbol_records: list[dict[str, Any]] = []
+            symbol_ids: set[int] = set()
+            for path in sorted(self.symbols_by_path):
+                if not _is_path_under_root(path, root_path):
+                    continue
+                records = sorted(
+                    self.symbols_by_path.get(path, ()),
+                    key=lambda item: (item.start_line, item.end_line, item.name, item.kind),
+                )
+                for record in records:
+                    symbol_records.append(asdict(record))
+                    symbol_ids.add(record.id)
+            edge_records: list[dict[str, Any]] = []
+            for symbol_id in sorted(symbol_ids):
+                for edge in self.edges_by_symbol.get(symbol_id, ()):
+                    edge_records.append(asdict(edge))
+            note_records: list[dict[str, Any]] = []
+            for path in sorted(self.notes_by_path):
+                if not _is_path_under_root(path, root_path):
+                    continue
+                for note in self.notes_by_path.get(path, ()):
+                    note_records.append(asdict(note))
+        return {
+            "version": REPO_MAP_CACHE_VERSION,
+            "root": resolved_root,
+            "files": file_records,
+            "symbols": symbol_records,
+            "edges": edge_records,
+            "notes": note_records,
+        }
+
+    def import_root_state(self, payload: dict[str, Any], *, root: str | None = None) -> dict[str, int]:
+        root_text = str(root or payload.get("root") or "").strip()
+        if not root_text:
+            raise ValueError("Repo map cache payload is missing root.")
+        version = int(payload.get("version", 0) or 0)
+        if version != REPO_MAP_CACHE_VERSION:
+            raise ValueError(f"Unsupported repo map cache version: {version}")
+        resolved_root = str(Path(root_text).expanduser().resolve(strict=False))
+        root_path = Path(resolved_root)
+        file_items = payload.get("files")
+        symbol_items = payload.get("symbols")
+        edge_items = payload.get("edges")
+        note_items = payload.get("notes")
+        if not isinstance(file_items, list):
+            raise ValueError("Repo map cache payload has invalid files.")
+        if not isinstance(symbol_items, list):
+            raise ValueError("Repo map cache payload has invalid symbols.")
+        if not isinstance(edge_items, list):
+            raise ValueError("Repo map cache payload has invalid edges.")
+        if not isinstance(note_items, list):
+            raise ValueError("Repo map cache payload has invalid notes.")
+        with self._lock:
+            self._clear_root_locked(root_path)
+            self._indexed_roots.add(resolved_root)
+            file_count = 0
+            symbol_count = 0
+            edge_count = 0
+            note_count = 0
+            symbol_id_map: dict[int, int] = {}
+            for item in file_items:
+                if not isinstance(item, dict):
+                    continue
+                record = FileRecord(
+                    path=str(item.get("path") or ""),
+                    language=str(item.get("language") or ""),
+                    sha256=str(item.get("sha256") or ""),
+                    mtime=float(item.get("mtime") or 0.0),
+                    summary=str(item.get("summary") or ""),
+                )
+                if not record.path or not _is_path_under_root(record.path, root_path):
+                    continue
+                self.files_by_path[record.path] = record
+                file_count += 1
+            for item in symbol_items:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path") or "")
+                if not path or not _is_path_under_root(path, root_path):
+                    continue
+                original_id = int(item.get("id") or 0)
+                new_id = self._next_symbol_id
+                self._next_symbol_id += 1
+                record = SymbolRecord(
+                    id=new_id,
+                    name=str(item.get("name") or ""),
+                    kind=str(item.get("kind") or ""),
+                    path=path,
+                    start_line=int(item.get("start_line") or 0),
+                    end_line=int(item.get("end_line") or 0),
+                    signature=str(item.get("signature") or ""),
+                    parent=str(item.get("parent") or ""),
+                    file_sha256=str(item.get("file_sha256") or ""),
+                )
+                symbol_id_map[original_id] = new_id
+                self._symbols_by_id[new_id] = record
+                self.symbols_by_path.setdefault(record.path, []).append(record)
+                self.symbols_by_name.setdefault(record.name, []).append(record)
+                symbol_count += 1
+            for item in edge_items:
+                if not isinstance(item, dict):
+                    continue
+                source_id = symbol_id_map.get(int(item.get("src_symbol_id") or 0))
+                if source_id is None:
+                    continue
+                edge = Edge(
+                    src_symbol_id=source_id,
+                    dst_name=str(item.get("dst_name") or ""),
+                    edge_type=str(item.get("edge_type") or ""),
+                )
+                self.edges_by_symbol.setdefault(source_id, []).append(edge)
+                edge_count += 1
+            for item in note_items:
+                if not isinstance(item, dict):
+                    continue
+                note = coerce_memory_note(item)
+                if not _is_path_under_root(note.path, root_path):
+                    continue
+                self._write_note_locked(note)
+                note_count += 1
+            for path, records in self.symbols_by_path.items():
+                if _is_path_under_root(path, root_path):
+                    records.sort(key=lambda item: (item.start_line, item.end_line, item.name, item.kind))
+        return {
+            "file_count": file_count,
+            "symbol_count": symbol_count,
+            "edge_count": edge_count,
+            "note_count": note_count,
+        }
+
     def get_symbols_for_name(self, name: str) -> list[SymbolRecord]:
         normalized = str(name or "").strip()
         lowered = normalized.lower()
@@ -207,18 +359,7 @@ class RepoMemoryStore:
     def write_note(self, note: MemoryNote | dict[str, Any]) -> MemoryNote:
         normalized = coerce_memory_note(note)
         with self._lock:
-            existing = self.notes_by_key.get(normalized.key)
-            if existing is not None and existing.path != normalized.path:
-                self.notes_by_path[existing.path] = [
-                    item for item in self.notes_by_path.get(existing.path, ()) if item.key != existing.key
-                ]
-                if not self.notes_by_path[existing.path]:
-                    self.notes_by_path.pop(existing.path, None)
-            self.notes_by_key[normalized.key] = normalized
-            path_notes = [item for item in self.notes_by_path.get(normalized.path, ()) if item.key != normalized.key]
-            path_notes.append(normalized)
-            path_notes.sort(key=lambda item: (item.stale, item.created_at, item.key))
-            self.notes_by_path[normalized.path] = path_notes
+            self._write_note_locked(normalized)
             return normalized
 
     def memory_lookup(self, query: str, limit: int = 10) -> list[MemoryNote]:
@@ -294,6 +435,31 @@ class RepoMemoryStore:
         self.notes_by_path[path] = updated
         return stale_count
 
+    def _clear_root_locked(self, root_path: Path) -> None:
+        root_text = str(root_path)
+        paths_to_clear = {
+            path
+            for path in self.files_by_path
+            if _is_path_under_root(path, root_path)
+        }
+        paths_to_clear.update(
+            path
+            for path in self.symbols_by_path
+            if _is_path_under_root(path, root_path)
+        )
+        for path in paths_to_clear:
+            self.files_by_path.pop(path, None)
+            self._remove_file_symbols_locked(path)
+        note_paths = [
+            path
+            for path in self.notes_by_path
+            if _is_path_under_root(path, root_path)
+        ]
+        for path in note_paths:
+            for note in self.notes_by_path.pop(path, ()):
+                self.notes_by_key.pop(note.key, None)
+        self._indexed_roots.discard(root_text)
+
     def _remove_file_symbols_locked(self, path: str) -> None:
         removed_symbols = self.symbols_by_path.pop(path, [])
         removed_ids = {symbol.id for symbol in removed_symbols}
@@ -306,3 +472,17 @@ class RepoMemoryStore:
                 self.symbols_by_name.pop(symbol.name, None)
         for symbol_id in removed_ids:
             self.edges_by_symbol.pop(symbol_id, None)
+
+    def _write_note_locked(self, normalized: MemoryNote) -> None:
+        existing = self.notes_by_key.get(normalized.key)
+        if existing is not None and existing.path != normalized.path:
+            self.notes_by_path[existing.path] = [
+                item for item in self.notes_by_path.get(existing.path, ()) if item.key != existing.key
+            ]
+            if not self.notes_by_path[existing.path]:
+                self.notes_by_path.pop(existing.path, None)
+        self.notes_by_key[normalized.key] = normalized
+        path_notes = [item for item in self.notes_by_path.get(normalized.path, ()) if item.key != normalized.key]
+        path_notes.append(normalized)
+        path_notes.sort(key=lambda item: (item.stale, item.created_at, item.key))
+        self.notes_by_path[normalized.path] = path_notes

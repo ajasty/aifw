@@ -8,6 +8,28 @@ from backend.container import build_backend_services
 
 
 class ChatSessionServiceTests(unittest.TestCase):
+    def test_append_user_message_persists_without_creating_assistant_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="shell",
+            )
+
+            message = backend.chat_session_service.append_user_message(
+                conversation.id,
+                "Queue this up while the agent is busy.",
+            )
+            history = backend.message_repository.list_by_conversation(conversation.id)
+
+            self.assertEqual(message.role, "user")
+            self.assertEqual(message.content_markdown, "Queue this up while the agent is busy.")
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0].role, "user")
+            self.assertEqual(history[0].content_markdown, "Queue this up while the agent is busy.")
+
     def test_prepare_manual_agent_response_uses_selected_agent_without_persisting_user_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -69,6 +91,197 @@ class ChatSessionServiceTests(unittest.TestCase):
             self.assertEqual(prepared.latest_user_text, prepared.request_messages[-1]["content"])
             self.assertIn("Manual response mode:", prepared.instructions)
             self.assertIn("You are currently responding as the agent 'qwen-agent'.", prepared.instructions)
+
+    def test_prepare_manual_agent_response_carries_agent_context_window_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+
+            default_agent = backend.agent_service.ensure_default_agent()
+            deep_agent = backend.agent_service.create_agent(name="deep-agent", context_window=32768)
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id, deep_agent.id],
+                active_agent_id=deep_agent.id,
+            )
+
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Summarize the latest state.",
+                status="complete",
+                content_structured_json={
+                    "participant_kind": "human",
+                    "participant_name": "User",
+                },
+            )
+
+            prepared = backend.chat_session_service.prepare_manual_agent_response(
+                conversation.id,
+                agent_id=deep_agent.id,
+            )
+
+            self.assertEqual(prepared.target_agent.id, deep_agent.id)
+            self.assertEqual(prepared.effective_config.context_window, 32768)
+
+    def test_prepare_agent_summary_response_uses_summary_mode_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+
+            default_agent = backend.agent_service.ensure_default_agent()
+            summary_agent = backend.agent_service.create_agent(name="summary-agent")
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id, summary_agent.id],
+                active_agent_id=default_agent.id,
+            )
+
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="I inspected jsondb/include/GenPtr.hpp and found the root issue.",
+                status="complete",
+                agent_name_snapshot="summary-agent",
+                content_structured_json={
+                    "participant_kind": "agent",
+                    "participant_name": "summary-agent",
+                },
+            )
+
+            prepared = backend.chat_session_service.prepare_manual_agent_response(
+                conversation.id,
+                agent_id=summary_agent.id,
+                response_mode="summary",
+            )
+
+            self.assertIn("[Agent work summary trigger]", prepared.latest_user_text)
+            self.assertEqual(prepared.request_messages[-1]["content"], prepared.latest_user_text)
+            self.assertIn("Agent work summary mode:", prepared.instructions)
+            self.assertIn("Do not continue the main task", prepared.instructions)
+            self.assertEqual(
+                (prepared.assistant_message.content_structured_json or {}).get("response_mode"),
+                "agent_work_summary",
+            )
+
+    def test_stored_conversation_summary_is_reserved_for_tool_loop_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+            default_agent = backend.agent_service.ensure_default_agent()
+            old_user = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Old detail that should be summarized away.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            old_assistant = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="Old assistant detail that should not replay.",
+                status="complete",
+                content_structured_json={"participant_kind": "agent", "participant_name": "Default"},
+            )
+            new_user = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="New detail after the summary.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Compact durable state from the old turns.",
+                through_message_id=old_assistant.id,
+                created_by_agent_id=default_agent.id,
+                created_by_agent_name=default_agent.name,
+            )
+
+            prepared = backend.chat_session_service.prepare_manual_agent_response(
+                conversation.id,
+                agent_id=default_agent.id,
+            )
+
+            serialized = "\n".join(item["content"] for item in prepared.request_messages)
+            tool_loop_serialized = "\n".join(item["content"] for item in prepared.tool_loop_context_messages)
+            self.assertNotIn("[Conversation summary through message", prepared.request_messages[0]["content"])
+            self.assertIn("Old detail that should be summarized away.", serialized)
+            self.assertIn("Old assistant detail that should not replay.", serialized)
+            self.assertIn("[Conversation summary through message", prepared.tool_loop_context_messages[0]["content"])
+            self.assertIn("Compact durable state from the old turns.", tool_loop_serialized)
+            self.assertIn("New detail after the summary.", tool_loop_serialized)
+            self.assertIn("New detail after the summary.", serialized)
+            self.assertNotIn("Old detail that should be summarized away.", tool_loop_serialized)
+            self.assertNotIn("Old assistant detail that should not replay.", tool_loop_serialized)
+            self.assertEqual(
+                prepared.tool_loop_context_messages[1]["content"],
+                f"[Human participant: User]\n{new_user.content_markdown}",
+            )
+
+    def test_prepare_conversation_summary_uses_summarizer_agent_without_visible_message(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+            summarizer = backend.agent_service.create_agent(name="summarizer", context_window=32768)
+            first = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="First chunk.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            second = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="Second chunk.",
+                status="complete",
+                content_structured_json={"participant_kind": "agent", "participant_name": "Default"},
+            )
+            backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Existing summary.",
+                through_message_id=first.id,
+                created_by_agent_id=summarizer.id,
+                created_by_agent_name=summarizer.name,
+            )
+            before_messages = backend.message_repository.list_by_conversation(conversation.id)
+
+            prepared = backend.chat_session_service.prepare_conversation_summary(
+                conversation.id,
+                summarizer_agent=summarizer,
+            )
+            after_messages = backend.message_repository.list_by_conversation(conversation.id)
+
+            serialized = "\n".join(item["content"] for item in prepared.request_messages)
+            self.assertEqual(before_messages, after_messages)
+            self.assertEqual(prepared.summarizer_agent.id, summarizer.id)
+            self.assertEqual(prepared.effective_config.context_window, 32768)
+            self.assertEqual(prepared.through_message_id, second.id)
+            self.assertIn("Existing summary.", serialized)
+            self.assertIn("Second chunk.", serialized)
+            self.assertNotIn("First chunk.", serialized)
+            self.assertIn("[Conversation summary trigger]", prepared.latest_user_text)
 
 
 if __name__ == "__main__":

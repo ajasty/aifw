@@ -9,6 +9,7 @@ from data.db import utc_now
 from data.repositories.conversation_repository import ConversationRepository
 from data.repositories.tree_repository import TreeRepository
 from data.repositories.tool_request_repository import ToolRequestRepository
+from executors.tool_support import EMAIL_TOOL_NAMES
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_NAMES
 from models.conversation import Conversation
@@ -44,16 +45,7 @@ GLOBAL_MEMORY_TOOL_NAMES = set(MEMORY_TOOL_NAMES)
 ROOTLESS_SAFE_TOOL_NAMES = {
     "browser.get_url",
     "browser.set_url",
-    "email.check_connection",
-    "email.list_mailboxes",
-    "email.list_messages",
-    "email.read_message",
-    "email.read_attachment",
-    "email.write_message",
-    "email.create_mailbox",
-    "email.rename_mailbox",
-    "email.delete_mailbox",
-} | GLOBAL_MEMORY_TOOL_NAMES
+} | set(EMAIL_TOOL_NAMES) | GLOBAL_MEMORY_TOOL_NAMES
 
 SAFE_TOOL_NAMES = (
     FILE_TOOL_NAMES
@@ -109,6 +101,7 @@ class ToolRequestService:
         conversation_id: int,
         tool_name: str,
         arguments_json: dict[str, Any],
+        requested_by_user_id: int | None = None,
         requested_by_client_id: str | None = None,
         request_message_id: int | None = None,
         assistant_message_id: int | None = None,
@@ -125,6 +118,7 @@ class ToolRequestService:
             conversation_id=conversation_id,
             tool_name=resolved_tool_name,
             arguments_json=arguments_json,
+            requested_by_user_id=requested_by_user_id,
             requested_by_client_id=requested_by_client_id,
             request_message_id=request_message_id,
             assistant_message_id=assistant_message_id,

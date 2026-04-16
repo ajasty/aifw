@@ -9,11 +9,14 @@ from data.repositories.agent_instance_repository import AgentInstanceRepository
 from data.repositories.agent_repository import AgentRepository
 from data.repositories.app_settings_repository import AppSettingsRepository
 from data.repositories.change_event_repository import ChangeEventRepository
+from data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from data.repositories.conversation_repository import ConversationRepository
 from data.repositories.message_repository import MessageRepository
 from data.repositories.project_repository import ProjectRepository
 from data.repositories.tool_request_repository import ToolRequestRepository
 from data.repositories.tree_repository import TreeRepository
+from data.repositories.user_repository import UserRepository
+from backend.auth_service import AuthService
 from services.agent_address_service import AgentAddressService
 from services.agent_consult_service import AgentConsultService
 from services.agent_service import AgentService
@@ -31,6 +34,8 @@ from .shared_settings import BackendSettingsService
 class BackendServices:
     database: Database
     llm_provider: LLMProvider
+    user_repository: UserRepository
+    auth_service: AuthService
     settings_repository: AppSettingsRepository
     change_event_repository: ChangeEventRepository
     settings_service: BackendSettingsService
@@ -42,6 +47,7 @@ class BackendServices:
     project_repository: ProjectRepository
     tree_repository: TreeRepository
     conversation_repository: ConversationRepository
+    conversation_summary_repository: ConversationSummaryRepository
     message_repository: MessageRepository
     tool_request_repository: ToolRequestRepository
     workspace_service: WorkspaceService
@@ -54,6 +60,9 @@ def build_backend_services(
     database_path: Path | None = None,
     database_config: DatabaseConfig | None = None,
     provider_config: ProviderConfig | None = None,
+    *,
+    sqlite_allow_all_logins: bool = False,
+    no_auth: bool = False,
 ) -> BackendServices:
     config = database_config
     if config is None:
@@ -62,15 +71,23 @@ def build_backend_services(
     database.initialize()
     llm_provider = build_provider(provider_config)
 
+    user_repository = UserRepository(database)
+    auth_service = AuthService(
+        user_repository,
+        database_backend=database.backend,
+        sqlite_allow_all_logins=sqlite_allow_all_logins,
+    )
+    auth_service.set_no_auth(no_auth)
     settings_repository = AppSettingsRepository(database)
     change_event_repository = ChangeEventRepository(database)
-    settings_service = BackendSettingsService(settings_repository)
+    settings_service = BackendSettingsService(settings_repository, user_repository)
     agent_repository = AgentRepository(database)
     agent_instance_repository = AgentInstanceRepository(database)
     agent_service = AgentService(agent_repository)
     project_repository = ProjectRepository(database)
     tree_repository = TreeRepository(database)
     conversation_repository = ConversationRepository(database)
+    conversation_summary_repository = ConversationSummaryRepository(database)
     message_repository = MessageRepository(database)
     tool_request_repository = ToolRequestRepository(database)
 
@@ -88,6 +105,7 @@ def build_backend_services(
         agent_repository,
         agent_instance_repository,
         conversation_repository,
+        conversation_summary_repository,
         message_repository,
         tree_repository,
         project_repository,
@@ -110,6 +128,7 @@ def build_backend_services(
     )
     chat_session_service = ChatSessionService(
         conversation_repository,
+        conversation_summary_repository,
         message_repository,
         conversation_service,
         settings_service,
@@ -124,6 +143,8 @@ def build_backend_services(
     return BackendServices(
         database=database,
         llm_provider=llm_provider,
+        user_repository=user_repository,
+        auth_service=auth_service,
         settings_repository=settings_repository,
         change_event_repository=change_event_repository,
         settings_service=settings_service,
@@ -135,6 +156,7 @@ def build_backend_services(
         project_repository=project_repository,
         tree_repository=tree_repository,
         conversation_repository=conversation_repository,
+        conversation_summary_repository=conversation_summary_repository,
         message_repository=message_repository,
         tool_request_repository=tool_request_repository,
         workspace_service=workspace_service,

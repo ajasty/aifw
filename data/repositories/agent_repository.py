@@ -31,6 +31,25 @@ class AgentRepository:
             row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
         return self._row_to_agent(row) if row else None
 
+    def get_by_name(self, name: str, *, include_archived: bool = False) -> Agent | None:
+        normalized = name.strip().casefold()
+        if not normalized:
+            return None
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agents
+                WHERE ? = 1 OR archived = 0
+                ORDER BY LOWER(name), name, id ASC
+                """,
+                (1 if include_archived else 0,),
+            ).fetchall()
+        for row in rows:
+            agent = self._row_to_agent(row)
+            if agent.name.strip().casefold() == normalized:
+                return agent
+        return None
+
     def get_by_builtin_key(self, builtin_key: str) -> Agent | None:
         with self._database.connection() as conn:
             row = conn.execute(
@@ -57,6 +76,7 @@ class AgentRepository:
             instruction_text="",
             instruction_mode="append",
             temperature=None,
+            context_window=None,
             builtin_key="default",
             archived=False,
         )
@@ -72,6 +92,7 @@ class AgentRepository:
         instruction_text: str,
         instruction_mode: str,
         temperature: float | None,
+        context_window: int | None,
         builtin_key: str | None = None,
         archived: bool = False,
     ) -> Agent:
@@ -81,10 +102,10 @@ class AgentRepository:
                 """
                 INSERT INTO agents (
                     name, description, model, response_profile, reasoning_effort,
-                    instruction_text, instruction_mode, temperature, builtin_key, archived,
+                    instruction_text, instruction_mode, temperature, context_window, builtin_key, archived,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name.strip() or "Untitled Agent",
@@ -95,6 +116,7 @@ class AgentRepository:
                     instruction_text.strip(),
                     _normalize_instruction_mode(instruction_mode),
                     temperature,
+                    context_window,
                     _clean_optional_text(builtin_key),
                     1 if archived else 0,
                     timestamp,
@@ -117,6 +139,7 @@ class AgentRepository:
         instruction_text: str,
         instruction_mode: str,
         temperature: float | None,
+        context_window: int | None,
         archived: bool,
     ) -> Agent:
         timestamp = utc_now()
@@ -125,7 +148,7 @@ class AgentRepository:
                 """
                 UPDATE agents
                 SET name = ?, description = ?, model = ?, response_profile = ?, reasoning_effort = ?,
-                    instruction_text = ?, instruction_mode = ?, temperature = ?, archived = ?, updated_at = ?
+                    instruction_text = ?, instruction_mode = ?, temperature = ?, context_window = ?, archived = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -137,6 +160,7 @@ class AgentRepository:
                     instruction_text.strip(),
                     _normalize_instruction_mode(instruction_mode),
                     temperature,
+                    context_window,
                     1 if archived else 0,
                     timestamp,
                     agent_id,
@@ -161,6 +185,7 @@ class AgentRepository:
             instruction_text=current.instruction_text,
             instruction_mode=current.instruction_mode,
             temperature=current.temperature,
+            context_window=current.context_window,
             archived=archived,
         )
 
@@ -188,6 +213,7 @@ class AgentRepository:
             instruction_text=str(row["instruction_text"] or ""),
             instruction_mode=_normalize_instruction_mode(row["instruction_mode"]),
             temperature=float(row["temperature"]) if row["temperature"] is not None else None,
+            context_window=int(row["context_window"]) if row["context_window"] is not None else None,
             builtin_key=_clean_optional_text(row["builtin_key"]),
             archived=bool(row["archived"]),
             created_at=str(row["created_at"]),

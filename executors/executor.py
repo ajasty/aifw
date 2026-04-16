@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import getpass
 import json
 import mimetypes
 import os
@@ -59,7 +60,14 @@ class BaseExecutorToolRunner:
             else Path.cwd().resolve(strict=False)
         )
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del request_context
         raise NotImplementedError
 
     def supported_tools(self) -> list[str]:
@@ -80,8 +88,59 @@ class BaseExecutorToolRunner:
             return None
         return self._resolve_path(text)
 
+    def _resolve_existing_path(self, raw_path: object, *, label: str = "Path") -> Path:
+        path = self._resolve_path(raw_path)
+        if not path.exists():
+            raise RuntimeError(self._missing_path_message(raw_path, resolved=path, label=label))
+        return path
+
+    def _missing_path_message(
+        self,
+        raw_path: object,
+        *,
+        resolved: Path | None = None,
+        label: str = "Path",
+    ) -> str:
+        path = resolved if resolved is not None else self._resolve_path(raw_path)
+        suggestions = self._suggest_missing_paths(raw_path, resolved=path)
+        if not suggestions:
+            return f"{label} does not exist: {path}"
+        if len(suggestions) == 1:
+            return f"{label} does not exist: {path}. Did you mean: {suggestions[0]}?"
+        joined = "; ".join(str(item) for item in suggestions)
+        return f"{label} does not exist: {path}. Did you mean one of: {joined}?"
+
+    def _suggest_missing_paths(self, raw_path: object, *, resolved: Path) -> list[Path]:
+        if self._unsafe_full_access:
+            search_roots = [self._default_root]
+        else:
+            search_roots = list(self._roots)
+        if not search_roots:
+            return []
+        raw_text = str(raw_path or "").strip()
+        candidate = Path(raw_text).expanduser() if raw_text else resolved
+        parts = [part for part in candidate.parts if part not in {"", os.sep}]
+        if not parts:
+            parts = [part for part in resolved.parts if part not in {"", os.sep}]
+        suffixes: list[tuple[int, Path]] = []
+        max_suffix_parts = min(len(parts), 6)
+        for size in range(max_suffix_parts, 0, -1):
+            suffixes.append((size, Path(*parts[-size:])))
+        matches: dict[Path, int] = {}
+        for root in search_roots:
+            resolved_root = root.expanduser().resolve(strict=False)
+            for size, suffix in suffixes:
+                proposal = (resolved_root / suffix).resolve(strict=False)
+                if proposal == resolved or not proposal.exists():
+                    continue
+                prior_score = matches.get(proposal, 0)
+                if size > prior_score:
+                    matches[proposal] = size
+        ranked = sorted(matches.items(), key=lambda item: (-item[1], len(str(item[0])), str(item[0])))
+        return [path for path, _score in ranked[:3]]
+
     def _read_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_path(arguments.get("path"))
+        path = self._resolve_existing_path(arguments.get("path"))
         content = path.read_text(encoding="utf-8", errors="replace")
         return {"path": str(path), "content": content, "size": len(content)}
 
@@ -120,7 +179,13 @@ class BaseExecutorToolRunner:
         old_path = self._resolve_path(arguments.get("old_path") or arguments.get("src_path") or arguments.get("path"))
         new_path = self._resolve_path(arguments.get("new_path") or arguments.get("dst_path") or arguments.get("target_path"))
         if not old_path.exists():
-            raise RuntimeError(f"Source path does not exist: {old_path}")
+            raise RuntimeError(
+                self._missing_path_message(
+                    arguments.get("old_path") or arguments.get("src_path") or arguments.get("path"),
+                    resolved=old_path,
+                    label="Source path",
+                )
+            )
         create_parent = bool(arguments.get("create_parent", True))
         overwrite = bool(arguments.get("overwrite", False))
         if new_path.exists():
@@ -191,9 +256,7 @@ class BaseExecutorToolRunner:
         )
 
     def _list_path(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_path(arguments.get("path"))
-        if not path.exists():
-            raise RuntimeError(f"Path does not exist: {path}")
+        path = self._resolve_existing_path(arguments.get("path"))
         if path.is_file():
             return {"path": str(path), "entries": [{"name": path.name, "type": "file"}]}
         entries: list[dict[str, Any]] = []
@@ -203,16 +266,13 @@ class BaseExecutorToolRunner:
         return {"path": str(path), "entries": entries}
 
     def _find_files(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        base_path = self._resolve_path(arguments.get("path"))
+        base_path = self._resolve_existing_path(arguments.get("path"))
         query = str(arguments.get("query") or "").strip()
         glob = str(arguments.get("glob") or "").strip()
         limit = _clamp_int(arguments.get("limit"), default=100, minimum=1, maximum=1000)
         include_directories = bool(arguments.get("include_directories", False))
         if not query and not glob:
             raise RuntimeError("file.find requires a non-empty query or glob.")
-        if not base_path.exists():
-            raise RuntimeError(f"Path does not exist: {base_path}")
-
         normalized_query = query.lower()
         matches: list[dict[str, Any]] = []
         candidates = [base_path] if base_path.is_file() else sorted(base_path.rglob("*"))
@@ -252,7 +312,7 @@ class BaseExecutorToolRunner:
         }
 
     def _stat_path(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_path(arguments.get("path"))
+        path = self._resolve_existing_path(arguments.get("path"))
         stat = path.stat()
         return {
             "path": str(path),
@@ -264,9 +324,7 @@ class BaseExecutorToolRunner:
         }
 
     def _classify_path(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        path = self._resolve_path(arguments.get("path"))
-        if not path.exists():
-            raise RuntimeError(f"Path does not exist: {path}")
+        path = self._resolve_existing_path(arguments.get("path"))
         stat = path.stat()
         description = ""
         mime_type = ""
@@ -323,7 +381,7 @@ class BaseExecutorToolRunner:
         }
 
     def _search_text(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        base_path = self._resolve_path(arguments.get("path"))
+        base_path = self._resolve_existing_path(arguments.get("path"))
         query = str(arguments.get("query") or "").strip()
         limit = _clamp_int(arguments.get("limit"), default=200, minimum=1, maximum=2000)
         if not query:
@@ -441,6 +499,17 @@ class BaseExecutorToolRunner:
                 return resolved
             except ValueError:
                 continue
+        resolved_candidate = candidate.resolve(strict=False)
+        suggestions = self._suggest_missing_paths(text, resolved=resolved_candidate)
+        if suggestions:
+            if len(suggestions) == 1:
+                raise RuntimeError(
+                    f"Path '{text}' is outside the allowed roots. Did you mean: {suggestions[0]}?"
+                )
+            joined = "; ".join(str(item) for item in suggestions)
+            raise RuntimeError(
+                f"Path '{text}' is outside the allowed roots. Did you mean one of: {joined}?"
+            )
         raise RuntimeError(f"Path '{text}' is outside the allowed roots.")
 
 
@@ -541,6 +610,8 @@ class BaseExecutorApp:
             default=loaded_config.server.port or BACKEND_DEFAULT_PORT,
             help=f"Backend port, default {loaded_config.server.port or BACKEND_DEFAULT_PORT}",
         )
+        parser.add_argument("--login", default="", help="Backend login name for executor authentication")
+        parser.add_argument("--password", default="", help="Backend password for executor authentication")
         parser.add_argument("--name", default=socket.gethostname(), help="Executor name shown to the backend")
         parser.add_argument("--root", action="append", default=[], help="Allowed root directory in safe mode; repeatable")
         parser.add_argument("--secure", action="store_true", help="Explicit alias for safe mode (the default)")
@@ -593,6 +664,16 @@ class BaseExecutorApp:
         try:
             self.startup(args=args, runner=runner)
             connection.connect()
+            auth_status = _authenticate_executor_connection(
+                connection,
+                login_name=str(args.login or "").strip(),
+                password=str(args.password or ""),
+            )
+            auth_display_name = str(auth_status.get("display_name") or auth_status.get("login_name") or "").strip()
+            auth_role = str(auth_status.get("user_role") or "").strip()
+            if auth_display_name:
+                role_suffix = f" ({auth_role})" if auth_role else ""
+                print(f"Executor backend identity: {auth_display_name}{role_suffix}", flush=True)
             resolved: ResolvedWorkspaceTarget | None = None
             if needs_target:
                 workspace = connection.request("workspace.load")
@@ -696,6 +777,57 @@ def _heartbeat_loop(connection: ExecutorJSONConnection, stop_event: threading.Ev
             return
 
 
+def _authenticate_executor_connection(
+    connection: ExecutorJSONConnection,
+    *,
+    login_name: str,
+    password: str,
+) -> dict[str, object]:
+    status = connection.request("auth.status", {}, timeout=15.0)
+    normalized_login = str(login_name or "").strip()
+    if normalized_login:
+        password_optional = bool(status.get("sqlite_allow_all_logins", False))
+        resolved_password = _resolve_executor_password(
+            login_name=normalized_login,
+            provided_password=password,
+            password_optional=password_optional,
+        )
+        status = connection.request(
+            "auth.login",
+            {
+                "login_name": normalized_login,
+                "password": resolved_password,
+            },
+            timeout=30.0,
+        )
+    if bool(status.get("authenticated")) or bool(status.get("guest")):
+        return status
+    if bool(status.get("auth_required")):
+        raise RuntimeError(
+            "Backend authentication is required for executors. "
+            "Start this executor with --login <name> and --password <password>, or run the backend with --noauth."
+        )
+    raise RuntimeError("Executor could not establish an authenticated backend session.")
+
+
+def _resolve_executor_password(
+    *,
+    login_name: str,
+    provided_password: str,
+    password_optional: bool,
+) -> str:
+    if str(provided_password or ""):
+        return str(provided_password)
+    if password_optional:
+        return ""
+    if sys.stdin.isatty():
+        return getpass.getpass(f"Backend password for executor login '{login_name}': ")
+    raise RuntimeError(
+        f"Backend password is required for executor login '{login_name}'. "
+        "Pass it with --password or use a backend mode that allows passwordless login."
+    )
+
+
 def _handle_tool_request(
     connection: ExecutorJSONConnection,
     runner: BaseExecutorToolRunner,
@@ -746,7 +878,7 @@ def _handle_tool_request(
         return
 
     try:
-        result = runner.execute(tool_name, arguments)
+        result = runner.execute(tool_name, arguments, request_context=tool_request)
     except Exception as exc:
         if stop_event.is_set():
             return

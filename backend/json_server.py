@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
+from backend.auth import reset_current_user, set_current_user
 from backend.container import BackendServices, build_backend_services
 from backend.logging_utils import configure_backend_logging, get_backend_logger
 from backend.metrics import build_api_metrics_snapshot
@@ -26,9 +27,16 @@ from data.repositories.change_event_repository import ChangeEventRepository
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.controller_policy import REPO_MEMORY_PROMPT_BLOCK
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_DEFINITIONS, REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME
+from executors.tool_support import (
+    BUILTIN_EXECUTOR_TOOL_DEFINITIONS,
+    EMAIL_TOOL_NAMES,
+    preferred_tool_format_for_model,
+    render_tool_format_guidance,
+)
 from llm_backends.base import LLMProviderError, ProviderFunctionTool, ProviderResponse, ProviderStreamRequest
 from models.category_settings import CategorySettings
 from models.tool_request import ExecutorRegistration, ToolRequest
+from models.user import User
 from llm_backends.factory import ProviderConfig
 from llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from services.agent_consult_service import CONSULT_CONTEXT_MODES
@@ -62,444 +70,11 @@ CLIENT_SESSION_IDLE_SECONDS = 45.0
 MAX_EVENT_POLL_SECONDS = 25.0
 
 _EXECUTOR_FUNCTION_TOOLS = (
-    ProviderFunctionTool(
-        name="file.read",
-        description="Read a UTF-8 text file from a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "File path to read."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.write",
-        description="Write text or base64-decoded bytes to a file on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path", "content"],
-            "properties": {
-                "path": {"type": "string", "description": "Target file path."},
-                "content": {"type": "string", "description": "Full replacement content, as UTF-8 text or base64 data."},
-                "encoding": {
-                    "type": "string",
-                    "description": "Content encoding. Use 'utf-8' for text or 'base64' for binary uploads.",
-                    "enum": ["utf-8", "base64"],
-                },
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.mkdir",
-        description="Create a directory on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Directory path to create."},
-                "parents": {"type": "boolean", "description": "Create parent directories as needed. Defaults to true."},
-                "exist_ok": {"type": "boolean", "description": "Do not fail if the directory already exists. Defaults to true."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.move",
-        description="Move or rename a file or directory on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["old_path", "new_path"],
-            "properties": {
-                "old_path": {"type": "string", "description": "Existing source path to move or rename."},
-                "new_path": {"type": "string", "description": "Destination path after the move or rename."},
-                "create_parent": {"type": "boolean", "description": "Create destination parent directories as needed. Defaults to true."},
-                "overwrite": {"type": "boolean", "description": "Replace an existing destination file when true."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.patch",
-        description="Apply a textual patch to a file on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path", "patch"],
-            "properties": {
-                "path": {"type": "string", "description": "Target file path."},
-                "patch": {"type": "string", "description": "Patch text to apply."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.list",
-        description="List files or directories under a path on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Directory or file path to inspect."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.find",
-        description="Find files or directories by name under a path on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Directory or file path to search under."},
-                "query": {"type": "string", "description": "Optional case-insensitive substring to match in names or relative paths."},
-                "glob": {"type": "string", "description": "Optional glob pattern such as '*.pdf' or 'drivers/*hwmon*'."},
-                "limit": {"type": "integer", "description": "Maximum number of matches to return."},
-                "include_directories": {"type": "boolean", "description": "Whether to include directory matches in addition to files."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.classify",
-        description="Classify a file or directory on a connected executor, similar to the unix file command.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Path to classify."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.stat",
-        description="Return file or directory metadata for a path on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Path to inspect."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="file.search_text",
-        description="Search for plain text within files on a connected executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path", "query"],
-            "properties": {
-                "path": {"type": "string", "description": "Base file or directory path to search."},
-                "query": {"type": "string", "description": "Plain text query to search for."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="document.read",
-        description=(
-            "Read a supported document from a connected document executor and return structured data. "
-            "Supports PDF, DOC(X), PPT(X), XLS(X), and common image formats when the executor has a compatible parser."
-        ),
-        parameters_json_schema={
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path": {"type": "string", "description": "Document path to read."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="git.exec",
-        description=(
-            "Run a git command on a connected executor that was started with --enable git. "
-            "This uses direct argv execution, not a shell."
-        ),
-        parameters_json_schema={
-            "type": "object",
-            "required": ["argv"],
-            "properties": {
-                "argv": {
-                    "type": "array",
-                    "description": "Git arguments, for example ['status', '--short'] or ['diff', '--stat'].",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                },
-                "cwd": {"type": "string", "description": "Optional working directory for the git command."},
-                "timeout_seconds": {"type": "integer", "description": "Optional timeout for the command."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="build.exec",
-        description=(
-            "Run a whitelisted build command on a connected executor that was started with --enable build. "
-            "Allowed commands include make, cmake, ctest, ninja, meson, mvn, gradle, bazel, pants, and approved local wrappers."
-        ),
-        parameters_json_schema={
-            "type": "object",
-            "required": ["argv"],
-            "properties": {
-                "argv": {
-                    "type": "array",
-                    "description": "Command argv, for example ['make', 'test'] or ['./gradlew', 'build'].",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                },
-                "cwd": {"type": "string", "description": "Optional working directory for the build command."},
-                "timeout_seconds": {"type": "integer", "description": "Optional timeout for the command."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.check_connection",
-        description="Check IMAP/SMTP connectivity and account defaults on a connected email executor.",
-        parameters_json_schema={"type": "object", "properties": {}},
-    ),
-    ProviderFunctionTool(
-        name="email.list_mailboxes",
-        description="List mailboxes or folders from a connected email executor.",
-        parameters_json_schema={"type": "object", "properties": {}},
-    ),
-    ProviderFunctionTool(
-        name="email.list_messages",
-        description="List messages from a mailbox on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "properties": {
-                "mailbox": {"type": "string", "description": "Mailbox to read from. Defaults to INBOX."},
-                "limit": {"type": "integer", "description": "Maximum number of messages to return."},
-                "search": {"type": "string", "description": "Raw IMAP search query, for example ALL or UNSEEN."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.read_message",
-        description="Read message headers, body, and attachment metadata from a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["uid"],
-            "properties": {
-                "mailbox": {"type": "string", "description": "Mailbox containing the message. Defaults to INBOX."},
-                "uid": {"type": "string", "description": "IMAP UID of the message to read."},
-                "body_limit_chars": {"type": "integer", "description": "Maximum body characters to return per body variant."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.read_attachment",
-        description="Read one attachment from a message on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["uid"],
-            "properties": {
-                "mailbox": {"type": "string", "description": "Mailbox containing the message. Defaults to INBOX."},
-                "uid": {"type": "string", "description": "IMAP UID of the message containing the attachment."},
-                "attachment_index": {"type": "integer", "description": "Zero-based attachment index."},
-                "attachment_filename": {"type": "string", "description": "Attachment filename to select."},
-                "decode_text": {"type": "boolean", "description": "Decode text attachments as text when true."},
-                "max_bytes": {"type": "integer", "description": "Maximum attachment bytes to return."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.delete_messages",
-        description="Delete one or more messages from a mailbox on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "properties": {
-                "mailbox": {"type": "string", "description": "Mailbox containing the messages. Defaults to INBOX."},
-                "uid": {"type": "string", "description": "Single IMAP UID to delete."},
-                "uids": {
-                    "type": ["array", "string"],
-                    "description": "One or more IMAP UIDs to delete. May be an array or comma-separated string.",
-                },
-                "expunge": {
-                    "type": "boolean",
-                    "description": "Expunge immediately after marking deleted. Defaults to true.",
-                },
-            },
-            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.copy_messages",
-        description="Copy one or more messages from one mailbox to another on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["destination_mailbox"],
-            "properties": {
-                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
-                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
-                "uid": {"type": "string", "description": "Single IMAP UID to copy."},
-                "uids": {
-                    "type": ["array", "string"],
-                    "description": "One or more IMAP UIDs to copy. May be an array or comma-separated string.",
-                },
-            },
-            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.move_messages",
-        description="Move one or more messages from one mailbox to another on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["destination_mailbox"],
-            "properties": {
-                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
-                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
-                "uid": {"type": "string", "description": "Single IMAP UID to move."},
-                "uids": {
-                    "type": ["array", "string"],
-                    "description": "One or more IMAP UIDs to move. May be an array or comma-separated string.",
-                },
-            },
-            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.write_message",
-        description="Send an email through a connected email executor using SMTP.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["to", "subject"],
-            "properties": {
-                "to": {"type": ["array", "string"], "description": "Recipient or recipient list for the To field."},
-                "cc": {"type": ["array", "string"], "description": "Optional CC recipients."},
-                "bcc": {"type": ["array", "string"], "description": "Optional BCC recipients."},
-                "subject": {"type": "string", "description": "Message subject."},
-                "text_body": {"type": "string", "description": "Plain-text body."},
-                "html_body": {"type": "string", "description": "Optional HTML body."},
-                "from_email": {"type": "string", "description": "Optional override for the From email address."},
-                "from_name": {"type": "string", "description": "Optional override for the From display name."},
-                "save_copy": {"type": "boolean", "description": "Whether to append a copy to the configured sent mailbox."},
-                "attachments": {
-                    "type": "array",
-                    "description": "Optional base64 attachments.",
-                    "items": {
-                        "type": "object",
-                        "required": ["filename", "content_base64"],
-                        "properties": {
-                            "filename": {"type": "string"},
-                            "content_base64": {"type": "string"},
-                            "content_type": {"type": "string"},
-                        },
-                    },
-                },
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.create_mailbox",
-        description="Create a mailbox or folder on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["mailbox"],
-            "properties": {"mailbox": {"type": "string", "description": "Mailbox name to create."}},
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.rename_mailbox",
-        description="Rename a mailbox or folder on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["old_mailbox", "new_mailbox"],
-            "properties": {
-                "old_mailbox": {"type": "string", "description": "Existing mailbox name."},
-                "new_mailbox": {"type": "string", "description": "New mailbox name."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="email.delete_mailbox",
-        description="Delete a mailbox or folder on a connected email executor.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["mailbox"],
-            "properties": {"mailbox": {"type": "string", "description": "Mailbox name to delete."}},
-        },
-    ),
-    ProviderFunctionTool(
-        name="memory.lookup",
-        description="Search category-scoped memories from a connected memory executor.",
-        parameters_json_schema={
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Text to search in available memories. Leave empty for recent memories."},
-                "limit": {"type": "integer", "description": "Maximum number of memories to return.", "minimum": 1, "maximum": 100},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="memory.write",
-        description="Write a structured memory note for the current category or its parent category.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["summary"],
-            "properties": {
-                "summary": {"type": "string", "description": "Short memory summary to save."},
-                "facts": {
-                    "type": "array",
-                    "description": "Optional concrete facts to store with the memory.",
-                    "items": {"type": "string"},
-                },
-                "confidence": {
-                    "type": "number",
-                    "description": "Optional confidence score between 0 and 1.",
-                },
-                "scope": {
-                    "type": "string",
-                    "description": "Where to write the memory relative to the current conversation category.",
-                    "enum": ["current_category", "parent_category"],
-                },
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="browser.get_url",
-        description="Return the current page URL from a connected browser executor.",
-        parameters_json_schema={
-            "type": "object",
-            "properties": {},
-        },
-    ),
-    ProviderFunctionTool(
-        name="browser.set_url",
-        description="Navigate a connected browser executor to a URL.",
-        parameters_json_schema={
-            "type": "object",
-            "required": ["url"],
-            "properties": {
-                "url": {"type": "string", "description": "Destination URL to open in the browser."},
-            },
-        },
-    ),
-    ProviderFunctionTool(
-        name="shell.exec",
-        description=(
-            "Run a shell command on a connected unsafe executor. "
-            "Use only when file tools are insufficient and a concrete shell action is required."
-        ),
-        parameters_json_schema={
-            "type": "object",
-            "required": ["command"],
-            "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command to execute with bash -lc on the executor machine.",
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Optional working directory for the command.",
-                },
-            },
-        },
-    ),
-    *tuple(
-        ProviderFunctionTool(
-            name=tool.name,
-            description=tool.description,
-            parameters_json_schema=tool.parameters_json_schema,
-        )
-        for tool in REPO_MEMORY_TOOL_DEFINITIONS
-    ),
+    *BUILTIN_EXECUTOR_TOOL_DEFINITIONS,
+    *REPO_MEMORY_TOOL_DEFINITIONS,
 )
 _EXECUTOR_FUNCTION_TOOL_BY_NAME = {tool.name: tool for tool in _EXECUTOR_FUNCTION_TOOLS}
+_EMAIL_TOOL_NAMES = frozenset(EMAIL_TOOL_NAMES)
 
 
 @dataclass(slots=True)
@@ -516,11 +91,13 @@ class ActiveStream:
     phase: str = "starting"
     last_event_type: str = ""
     response_id: str = ""
+    auth_user: User | None = None
 
 
 @dataclass(slots=True)
 class ClientSession:
     client_id: str
+    user: User | None = None
     event_queue: queue.Queue[dict[str, object] | None] = field(default_factory=queue.Queue)
     last_seen_monotonic: float = field(default_factory=time.monotonic)
 
@@ -543,6 +120,8 @@ class WorkspaceJSONServer:
         self._executors_lock = threading.Lock()
         self._streams: dict[str, ActiveStream] = {}
         self._streams_lock = threading.Lock()
+        self._summary_jobs_by_conversation: dict[int, str] = {}
+        self._summary_jobs_lock = threading.Lock()
         self._change_event_repository: ChangeEventRepository = backend_services.change_event_repository
         self._last_seen_change_event_id = self._change_event_repository.latest_id()
         self._change_poller_stop = threading.Event()
@@ -630,12 +209,14 @@ class WorkspaceJSONServer:
     def open_client_session(self) -> str:
         client_id = uuid.uuid4().hex
         session = ClientSession(client_id=client_id)
+        if self.backend.auth_service.no_auth:
+            session.user = self.backend.auth_service.issue_guest_user()
         with self._client_sessions_lock:
             self._client_sessions[client_id] = session
         self.register_client(client_id, lambda payload: self._enqueue_client_event(client_id, payload))
         self._enqueue_client_event(
             client_id,
-            {"type": "event", "event": "server.ready", "data": {"client_id": client_id}},
+            {"type": "event", "event": "server.ready", "data": {"client_id": client_id, **self._auth_status_payload(session)}},
         )
         return client_id
 
@@ -746,6 +327,8 @@ class WorkspaceJSONServer:
             "llm_provider": self._llm_provider.capabilities().provider_name,
             "managed_token": self._managed_token,
             "enabled_llm_providers": list_enabled_provider_names(self.backend.llm_provider),
+            "auth_required": not self.backend.auth_service.no_auth,
+            "no_auth": self.backend.auth_service.no_auth,
         }
 
     async def _handle_options(self, request: web.Request) -> web.Response:
@@ -985,159 +568,276 @@ class WorkspaceJSONServer:
             params = {}
         if not isinstance(params, dict):
             raise ValueError("params must be an object.")
+        session = self._require_client_session(client_id) if client_id else None
+        current_user = self._refresh_session_user(session) if session is not None else None
+        token = set_current_user(current_user)
+        try:
+            if method == "ping":
+                return self.health_payload()
+            if method == "auth.status":
+                return self._auth_status(client_id)
+            if method == "auth.login":
+                return self._auth_login(client_id, params)
+            if method == "auth.logout":
+                return self._auth_logout(client_id)
+            if self._method_requires_identity(method) and current_user is None:
+                raise PermissionError("Authentication is required for this method.")
+            if method == "settings.get":
+                return self._settings_snapshot()
+            if method == "settings.update":
+                return self._settings_update(params)
+            if method == "agents.list":
+                include_archived = bool(params.get("include_archived", False))
+                return {"agents": [serialize_agent(agent) for agent in self.backend.agent_service.list_agents(include_archived=include_archived)]}
+            if method == "agents.get":
+                agent_id = _require_int(params, "agent_id")
+                agent = self.backend.agent_service.get_agent(agent_id)
+                if agent is None:
+                    raise LookupError(f"Agent {agent_id} was not found")
+                return {"agent": serialize_agent(agent)}
+            if method == "agents.create":
+                return self._agents_create(params)
+            if method == "agents.update":
+                return self._agents_update(params)
+            if method == "agents.archive":
+                return self._agents_archive(params)
+            if method == "agents.address":
+                return self._agents_address(params)
+            if method == "agents.consult":
+                return self._agents_consult(params)
+            if method == "workspace.load":
+                return serialize_workspace_snapshot(self.backend.workspace_service.load_workspace())
+            if method == "workspace.list":
+                return serialize_workspace_browse_result(
+                    self.backend.workspace_service.list_channels(str(params.get("path") or "/"))
+                )
+            if method == "workspace.get_state_token":
+                return {"token": self.backend.workspace_service.get_state_token()}
+            if method == "workspace.get_node":
+                node_id = _require_int(params, "node_id")
+                node = self.backend.workspace_service.get_node(node_id)
+                if node is None:
+                    raise LookupError(f"Tree node {node_id} was not found")
+                return serialize_dataclass(node)
+            if method == "workspace.get_project":
+                project_id = _require_int(params, "project_id")
+                project = self.backend.workspace_service.get_project(project_id)
+                if project is None:
+                    raise LookupError(f"Project {project_id} was not found")
+                return serialize_dataclass(project)
+            if method == "workspace.get_conversation_for_node":
+                node_id = _require_int(params, "node_id")
+                conversation = self.backend.workspace_service.get_conversation_for_node(node_id)
+                if conversation is None:
+                    raise LookupError(f"Conversation for node {node_id} was not found")
+                return serialize_dataclass(conversation)
+            if method == "workspace.get_node_path":
+                node_id = _require_int(params, "node_id")
+                return {
+                    "path": [serialize_dataclass(node) for node in self.backend.workspace_service.get_node_path(node_id)]
+                }
+            if method == "workspace.get_project_summary":
+                project_id = _require_int(params, "project_id")
+                return serialize_project_summary(self.backend.workspace_service.get_project_summary(project_id))
+            if method == "workspace.get_category_settings":
+                node_id = _require_int(params, "node_id")
+                return serialize_category_settings(self.backend.workspace_service.get_category_settings(node_id))
+            if method == "workspace.get_category_summary":
+                node_id = _require_int(params, "node_id")
+                return serialize_category_summary(self.backend.workspace_service.get_category_summary(node_id))
+            if method == "workspace.list_move_targets":
+                node_id = _require_int(params, "node_id")
+                return {"targets": serialize_move_targets(self.backend.workspace_service.list_move_targets(node_id))}
+            if method == "workspace.create_project":
+                return self._workspace_create_project(params)
+            if method == "workspace.update_project_settings":
+                return self._workspace_update_project(params)
+            if method == "workspace.create_category":
+                return self._workspace_create_category(params)
+            if method == "workspace.update_category_settings":
+                return self._workspace_update_category(params)
+            if method == "workspace.create_conversation":
+                return self._workspace_create_conversation(params)
+            if method == "workspace.move_node":
+                return self._workspace_move_node(params)
+            if method == "workspace.delete_node":
+                return self._workspace_delete_node(params)
+            if method == "conversation.get_snapshot":
+                conversation_id = _require_int(params, "conversation_id")
+                snapshot = serialize_conversation_snapshot(self.backend.conversation_service.get_snapshot(conversation_id))
+                snapshot["executors"] = [
+                    serialize_executor_registration(executor)
+                    for executor in self._list_executors_for_snapshot(conversation_id)
+                ]
+                snapshot["state_token"] = self._conversation_state_token(
+                    conversation_id,
+                    base_token=str(snapshot.get("state_token") or ""),
+                )
+                snapshot["global_state_token"] = self.backend.workspace_service.get_state_token()
+                return snapshot
+            if method == "conversation.get_state_token":
+                conversation_id = _require_int(params, "conversation_id")
+                return {"token": self._conversation_state_token(conversation_id)}
+            if method == "conversation.get":
+                conversation_id = _require_int(params, "conversation_id")
+                conversation = self.backend.conversation_service.get_conversation(conversation_id)
+                if conversation is None:
+                    raise LookupError(f"Conversation {conversation_id} was not found")
+                return serialize_dataclass(conversation)
+            if method == "conversation.set_agent_roster":
+                return self._conversation_set_agent_roster(params)
+            if method in {"conversation.set_disabled_executors", "conversation.set_disabled_global_executors"}:
+                return self._conversation_set_disabled_executors(params)
+            if method == "conversation.update_settings":
+                return self._conversation_update_settings(params)
+            if method == "conversation.export_markdown":
+                conversation_id = _require_int(params, "conversation_id")
+                return {"markdown": self.backend.conversation_service.export_transcript_markdown(conversation_id)}
+            if method == "conversation.upload_file":
+                return self._conversation_upload_file(client_id, params)
+            if method == "metrics.get_snapshot":
+                return build_api_metrics_snapshot(
+                    self.backend.settings_service,
+                    self.backend.message_repository,
+                    self.backend.llm_provider.capabilities(),
+                )
+            if method == "executor.register":
+                return self._executor_register(client_id, params)
+            if method == "executor.list_global":
+                return self._executor_list_global()
+            if method == "executor.heartbeat":
+                return self._executor_heartbeat(client_id, params)
+            if method == "executor.unregister":
+                return self._executor_unregister(client_id)
+            if method == "tool.create_request":
+                return self._tool_create_request(client_id, params)
+            if method == "tool.get_request":
+                tool_request_id = _require_int(params, "tool_request_id")
+                tool_request = self.backend.tool_request_service.get_request(tool_request_id)
+                if tool_request is None:
+                    raise LookupError(f"Tool request {tool_request_id} was not found")
+                return {"tool_request": serialize_tool_request(tool_request)}
+            if method == "tool.list_requests":
+                return self._tool_list_requests(client_id, params)
+            if method == "tool.claim":
+                return self._tool_claim(client_id, params)
+            if method == "tool.submit_result":
+                return self._tool_submit_result(client_id, params)
+            if method == "tool.submit_error":
+                return self._tool_submit_error(client_id, params)
+            if method == "chat.send":
+                return self._chat_send(client_id, params)
+            if method == "chat.append_message":
+                return self._chat_append_message(params)
+            if method == "chat.respond_as_agent":
+                return self._chat_respond_as_agent(client_id, params)
+            if method == "chat.summarize_agent":
+                return self._chat_summarize_agent(client_id, params)
+            if method == "chat.generate_summary":
+                return self._chat_generate_summary(client_id, params)
+            if method == "chat.stop":
+                return self._chat_stop(params)
+            raise ValueError(f"Unknown method: {method}")
+        finally:
+            reset_current_user(token)
 
-        if method == "ping":
-            return self.health_payload()
-        if method == "settings.get":
+    @staticmethod
+    def _method_requires_identity(method: str) -> bool:
+        return method not in {
+            "ping",
+            "auth.status",
+            "auth.login",
+            "auth.logout",
+            "executor.register",
+            "executor.list_global",
+            "executor.heartbeat",
+            "executor.unregister",
+            "tool.get_request",
+            "tool.list_requests",
+            "tool.claim",
+            "tool.submit_result",
+            "tool.submit_error",
+        }
+
+    def _require_client_session(self, client_id: str) -> ClientSession:
+        session = self._get_client_session(client_id)
+        if session is None:
+            raise LookupError(f"Client session {client_id} was not found.")
+        return session
+
+    def _refresh_session_user(self, session: ClientSession | None) -> User | None:
+        if session is None or session.user is None:
+            return None
+        refreshed = self.backend.user_repository.get(session.user.id)
+        if refreshed is None or refreshed.disabled:
+            session.user = None
+            return None
+        session.user = refreshed
+        return refreshed
+
+    @staticmethod
+    def _serialize_user(user: User | None) -> dict[str, object] | None:
+        if user is None:
+            return None
+        return {
+            "id": user.id,
+            "login_name": user.login_name,
+            "display_name": user.display_name,
+            "role": user.role,
+            "disabled": user.disabled,
+            "created_at": user.created_at,
+            "updated_at": user.updated_at,
+        }
+
+    def _auth_status_payload(self, session: ClientSession) -> dict[str, object]:
+        user = self._refresh_session_user(session)
+        is_guest = user is not None and user.role == "guest" and not user.disabled
+        is_authenticated = user is not None and user.role != "guest" and not user.disabled
+        return {
+            "authenticated": is_authenticated,
+            "guest": is_guest,
+            "auth_required": not self.backend.auth_service.no_auth,
+            "no_auth": self.backend.auth_service.no_auth,
+            "sqlite_allow_all_logins": self.backend.auth_service.sqlite_allow_all_logins,
+            "user_id": user.id if user is not None else None,
+            "login_name": user.login_name if user is not None else "",
+            "display_name": user.display_name if user is not None else "",
+            "user_role": user.role if user is not None else "",
+            "user": self._serialize_user(user),
+        }
+
+    def _settings_snapshot_for_user(self, user: User | None) -> dict[str, object]:
+        token = set_current_user(user)
+        try:
             return self._settings_snapshot()
-        if method == "settings.update":
-            return self._settings_update(params)
-        if method == "agents.list":
-            include_archived = bool(params.get("include_archived", False))
-            return {"agents": [serialize_agent(agent) for agent in self.backend.agent_service.list_agents(include_archived=include_archived)]}
-        if method == "agents.get":
-            agent_id = _require_int(params, "agent_id")
-            agent = self.backend.agent_service.get_agent(agent_id)
-            if agent is None:
-                raise LookupError(f"Agent {agent_id} was not found")
-            return {"agent": serialize_agent(agent)}
-        if method == "agents.create":
-            return self._agents_create(params)
-        if method == "agents.update":
-            return self._agents_update(params)
-        if method == "agents.archive":
-            return self._agents_archive(params)
-        if method == "agents.address":
-            return self._agents_address(params)
-        if method == "agents.consult":
-            return self._agents_consult(params)
-        if method == "workspace.load":
-            return serialize_workspace_snapshot(self.backend.workspace_service.load_workspace())
-        if method == "workspace.list":
-            return serialize_workspace_browse_result(
-                self.backend.workspace_service.list_channels(str(params.get("path") or "/"))
-            )
-        if method == "workspace.get_state_token":
-            return {"token": self.backend.workspace_service.get_state_token()}
-        if method == "workspace.get_node":
-            node_id = _require_int(params, "node_id")
-            node = self.backend.workspace_service.get_node(node_id)
-            if node is None:
-                raise LookupError(f"Tree node {node_id} was not found")
-            return serialize_dataclass(node)
-        if method == "workspace.get_project":
-            project_id = _require_int(params, "project_id")
-            project = self.backend.workspace_service.get_project(project_id)
-            if project is None:
-                raise LookupError(f"Project {project_id} was not found")
-            return serialize_dataclass(project)
-        if method == "workspace.get_conversation_for_node":
-            node_id = _require_int(params, "node_id")
-            conversation = self.backend.workspace_service.get_conversation_for_node(node_id)
-            if conversation is None:
-                raise LookupError(f"Conversation for node {node_id} was not found")
-            return serialize_dataclass(conversation)
-        if method == "workspace.get_node_path":
-            node_id = _require_int(params, "node_id")
-            return {
-                "path": [serialize_dataclass(node) for node in self.backend.workspace_service.get_node_path(node_id)]
-            }
-        if method == "workspace.get_project_summary":
-            project_id = _require_int(params, "project_id")
-            return serialize_project_summary(self.backend.workspace_service.get_project_summary(project_id))
-        if method == "workspace.get_category_settings":
-            node_id = _require_int(params, "node_id")
-            return serialize_category_settings(self.backend.workspace_service.get_category_settings(node_id))
-        if method == "workspace.get_category_summary":
-            node_id = _require_int(params, "node_id")
-            return serialize_category_summary(self.backend.workspace_service.get_category_summary(node_id))
-        if method == "workspace.list_move_targets":
-            node_id = _require_int(params, "node_id")
-            return {"targets": serialize_move_targets(self.backend.workspace_service.list_move_targets(node_id))}
-        if method == "workspace.create_project":
-            return self._workspace_create_project(params)
-        if method == "workspace.update_project_settings":
-            return self._workspace_update_project(params)
-        if method == "workspace.create_category":
-            return self._workspace_create_category(params)
-        if method == "workspace.update_category_settings":
-            return self._workspace_update_category(params)
-        if method == "workspace.create_conversation":
-            return self._workspace_create_conversation(params)
-        if method == "workspace.move_node":
-            return self._workspace_move_node(params)
-        if method == "workspace.delete_node":
-            return self._workspace_delete_node(params)
-        if method == "conversation.get_snapshot":
-            conversation_id = _require_int(params, "conversation_id")
-            snapshot = serialize_conversation_snapshot(self.backend.conversation_service.get_snapshot(conversation_id))
-            snapshot["executors"] = [
-                serialize_executor_registration(executor)
-                for executor in self._list_executors_for_snapshot(conversation_id)
-            ]
-            snapshot["state_token"] = self._conversation_state_token(
-                conversation_id,
-                base_token=str(snapshot.get("state_token") or ""),
-            )
-            snapshot["global_state_token"] = self.backend.workspace_service.get_state_token()
-            return snapshot
-        if method == "conversation.get_state_token":
-            conversation_id = _require_int(params, "conversation_id")
-            return {"token": self._conversation_state_token(conversation_id)}
-        if method == "conversation.get":
-            conversation_id = _require_int(params, "conversation_id")
-            conversation = self.backend.conversation_service.get_conversation(conversation_id)
-            if conversation is None:
-                raise LookupError(f"Conversation {conversation_id} was not found")
-            return serialize_dataclass(conversation)
-        if method == "conversation.set_agent_roster":
-            return self._conversation_set_agent_roster(params)
-        if method in {"conversation.set_disabled_executors", "conversation.set_disabled_global_executors"}:
-            return self._conversation_set_disabled_executors(params)
-        if method == "conversation.update_settings":
-            return self._conversation_update_settings(params)
-        if method == "conversation.export_markdown":
-            conversation_id = _require_int(params, "conversation_id")
-            return {"markdown": self.backend.conversation_service.export_transcript_markdown(conversation_id)}
-        if method == "conversation.upload_file":
-            return self._conversation_upload_file(client_id, params)
-        if method == "metrics.get_snapshot":
-            return build_api_metrics_snapshot(
-                self.backend.settings_service,
-                self.backend.message_repository,
-                self.backend.llm_provider.capabilities(),
-            )
-        if method == "executor.register":
-            return self._executor_register(client_id, params)
-        if method == "executor.list_global":
-            return self._executor_list_global()
-        if method == "executor.heartbeat":
-            return self._executor_heartbeat(client_id, params)
-        if method == "executor.unregister":
-            return self._executor_unregister(client_id)
-        if method == "tool.create_request":
-            return self._tool_create_request(client_id, params)
-        if method == "tool.get_request":
-            tool_request_id = _require_int(params, "tool_request_id")
-            tool_request = self.backend.tool_request_service.get_request(tool_request_id)
-            if tool_request is None:
-                raise LookupError(f"Tool request {tool_request_id} was not found")
-            return {"tool_request": serialize_tool_request(tool_request)}
-        if method == "tool.list_requests":
-            return self._tool_list_requests(client_id, params)
-        if method == "tool.claim":
-            return self._tool_claim(client_id, params)
-        if method == "tool.submit_result":
-            return self._tool_submit_result(client_id, params)
-        if method == "tool.submit_error":
-            return self._tool_submit_error(client_id, params)
-        if method == "chat.send":
-            return self._chat_send(client_id, params)
-        if method == "chat.respond_as_agent":
-            return self._chat_respond_as_agent(client_id, params)
-        if method == "chat.stop":
-            return self._chat_stop(params)
-        raise ValueError(f"Unknown method: {method}")
+        finally:
+            reset_current_user(token)
+
+    def _auth_status(self, client_id: str) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        return self._auth_status_payload(session)
+
+    def _auth_login(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        result = self.backend.auth_service.authenticate(
+            login_name=_require_str(params, "login_name"),
+            password=str(params.get("password") or ""),
+        )
+        session.user = result.user
+        snapshot = self._settings_snapshot_for_user(result.user)
+        self.send_event(client_id, "settings.changed", {"settings": snapshot})
+        payload = self._auth_status_payload(session)
+        payload["settings"] = snapshot
+        return payload
+
+    def _auth_logout(self, client_id: str) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        session.user = self.backend.auth_service.issue_guest_user() if self.backend.auth_service.no_auth else None
+        snapshot = self._settings_snapshot_for_user(session.user)
+        self.send_event(client_id, "settings.changed", {"settings": snapshot})
+        payload = self._auth_status_payload(session)
+        payload["settings"] = snapshot
+        return payload
 
     def _conversation_state_token(self, conversation_id: int, *, base_token: str = "") -> str:
         base = base_token or self.backend.conversation_service.get_state_token(conversation_id)
@@ -1156,10 +856,11 @@ class WorkspaceJSONServer:
         return f"{base}|executors:{len(executors)}:{executor_signature}"
 
     def _settings_update(self, params: dict[str, object]) -> dict[str, object]:
+        if not self.backend.settings_service.current_user_is_admin():
+            raise PermissionError("Only admin accounts can update backend-global settings.")
         setters = {
             "api_key": self.backend.settings_service.set_api_key,
             "admin_api_key": self.backend.settings_service.set_admin_api_key,
-            "user_display_name": self.backend.settings_service.set_user_display_name,
             "agent_instructions": self.backend.settings_service.set_agent_instructions,
             "default_model": self.backend.settings_service.set_default_model,
             "default_response_profile": self.backend.settings_service.set_default_response_profile,
@@ -1190,6 +891,9 @@ class WorkspaceJSONServer:
         }
         snapshot["enabled_llm_providers"] = list_enabled_provider_names(self._llm_provider)
         snapshot["available_models"] = self._llm_provider.list_models()
+        snapshot["auth_required"] = not self.backend.auth_service.no_auth
+        snapshot["no_auth"] = self.backend.auth_service.no_auth
+        snapshot["sqlite_allow_all_logins"] = self.backend.auth_service.sqlite_allow_all_logins
         return snapshot
 
     def _agents_create(self, params: dict[str, object]) -> dict[str, object]:
@@ -1202,6 +906,7 @@ class WorkspaceJSONServer:
             instruction_text=str(params.get("instruction_text") or ""),
             instruction_mode=_optional_str(params.get("instruction_mode")) or "append",
             temperature=_optional_float(params.get("temperature")),
+            context_window=_optional_positive_int(params.get("context_window"), name="context_window"),
         )
         self.broadcast_event("workspace.changed", {"reason": "agent_created", "agent_id": agent.id})
         return {"agent": serialize_agent(agent)}
@@ -1217,6 +922,7 @@ class WorkspaceJSONServer:
             instruction_text=str(params.get("instruction_text") or ""),
             instruction_mode=_optional_str(params.get("instruction_mode")) or "append",
             temperature=_optional_float(params.get("temperature")),
+            context_window=_optional_positive_int(params.get("context_window"), name="context_window"),
             archived=bool(params.get("archived", False)),
         )
         self.broadcast_event("workspace.changed", {"reason": "agent_updated", "agent_id": agent.id})
@@ -1426,6 +1132,11 @@ class WorkspaceJSONServer:
         return {"conversation": serialize_dataclass(conversation)}
 
     def _executor_register(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if not self.backend.auth_service.no_auth:
+            if user is None or user.disabled or user.role not in {"admin", "executor"}:
+                raise PermissionError("Executor registration requires an executor or admin account.")
         registration = self.backend.tool_request_service.sanitize_registration(
             client_id=client_id,
             name=_optional_str(params.get("name")) or "",
@@ -1509,6 +1220,7 @@ class WorkspaceJSONServer:
             conversation_id=_require_int(params, "conversation_id"),
             tool_name=_require_str(params, "tool_name"),
             arguments_json=_require_dict(params, "arguments"),
+            requested_by_user_id=self.backend.settings_service.get_current_user_id(),
             requested_by_client_id=client_id,
             request_message_id=_optional_int(params.get("request_message_id")),
             assistant_message_id=_optional_int(params.get("assistant_message_id")),
@@ -1572,24 +1284,13 @@ class WorkspaceJSONServer:
     def _chat_send(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
-        original_conversation = self.backend.conversation_service.get_conversation(conversation_id)
-        titled_conversation = self.backend.conversation_service.auto_title_from_first_user_message(conversation_id, text)
+        titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
         prepared = self.backend.chat_session_service.prepare_send(conversation_id, text)
-        if original_conversation is not None and titled_conversation.title != original_conversation.title:
-            self.broadcast_event(
-                "workspace.changed",
-                {
-                    "reason": "conversation_updated",
-                    "scope": "metadata",
-                    "project_id": titled_conversation.project_id,
-                    "conversation_id": titled_conversation.id,
-                    "node_id": titled_conversation.tree_node_id,
-                },
-            )
         backend_tools = self._build_backend_function_tools(
             conversation_id=conversation_id,
             caller_agent_instance_id=prepared.active_agent_instance.id,
         )
+        resolved_provider = resolve_provider_for_model(self._llm_provider, prepared.effective_config.model)
         request = ProviderStreamRequest(
             api_key=self.backend.settings_service.get_resolved_api_key(),
             model=prepared.effective_config.model,
@@ -1598,12 +1299,16 @@ class WorkspaceJSONServer:
             instructions=self._augment_instructions_with_backend_tools(
                 prepared.instructions,
                 backend_tools=backend_tools,
+                model=resolved_provider.model,
             ),
+            tool_loop_context_messages=prepared.tool_loop_context_messages,
             temperature=prepared.temperature,
+            context_window=prepared.effective_config.context_window,
             reasoning_effort=prepared.reasoning_effort,
             previous_response_id=prepared.previous_response_id,
             conversation_id=conversation_id,
             assistant_message_id=prepared.assistant_message.id,
+            allow_web_tools=True,
             backend_tools=backend_tools,
             backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
                 requested_by_client_id=client_id,
@@ -1624,6 +1329,7 @@ class WorkspaceJSONServer:
             stop_event=threading.Event(),
             started_monotonic=time.monotonic(),
             last_activity_monotonic=time.monotonic(),
+            auth_user=self._refresh_session_user(self._require_client_session(client_id)),
         )
         with self._streams_lock:
             self._streams[stream.stream_id] = stream
@@ -1656,31 +1362,148 @@ class WorkspaceJSONServer:
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
 
+    def _chat_append_message(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        text = _require_str(params, "text")
+        titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
+        user_message = self.backend.chat_session_service.append_user_message(conversation_id, text)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "message_appended",
+                "conversation_id": conversation_id,
+                "node_id": titled_conversation.tree_node_id,
+                "user_message_id": user_message.id,
+            },
+        )
+        return {
+            "conversation_id": conversation_id,
+            "user_message_id": user_message.id,
+            "user_message": serialize_dataclass(user_message),
+        }
+
     def _chat_respond_as_agent(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         agent_id = _require_int(params, "agent_id")
+        prepared, stream = self._start_manual_agent_response_stream(
+            client_id,
+            conversation_id=conversation_id,
+            agent_id=agent_id,
+        )
+        return {
+            "stream_id": stream.stream_id,
+            "conversation_id": conversation_id,
+            "assistant_message_id": prepared.assistant_message.id,
+            "assistant_message": serialize_dataclass(prepared.assistant_message),
+            "effective_config": serialize_effective_config(prepared.effective_config),
+        }
+
+    def _chat_summarize_agent(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        agent_id = _require_int(params, "agent_id")
+        prepared, stream = self._start_manual_agent_response_stream(
+            client_id,
+            conversation_id=conversation_id,
+            agent_id=agent_id,
+            response_mode="summary",
+        )
+        return {
+            "stream_id": stream.stream_id,
+            "conversation_id": conversation_id,
+            "assistant_message_id": prepared.assistant_message.id,
+            "assistant_message": serialize_dataclass(prepared.assistant_message),
+            "effective_config": serialize_effective_config(prepared.effective_config),
+        }
+
+    def _chat_generate_summary(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        summarizer = self.backend.agent_service.get_agent_by_name("summarizer")
+        if summarizer is None:
+            raise LookupError("Create an agent named 'summarizer' before generating chat summaries.")
+        prepared = self.backend.chat_session_service.prepare_conversation_summary(
+            conversation_id,
+            summarizer_agent=summarizer,
+        )
+        job_id = uuid.uuid4().hex
+        with self._summary_jobs_lock:
+            existing_job_id = self._summary_jobs_by_conversation.get(conversation_id)
+            if existing_job_id:
+                return {
+                    "status": "already_running",
+                    "summary_job_id": existing_job_id,
+                    "conversation_id": conversation_id,
+                }
+            self._summary_jobs_by_conversation[conversation_id] = job_id
+
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "summary_started",
+                "conversation_id": conversation_id,
+                "node_id": prepared.conversation.tree_node_id,
+                "summary_job_id": job_id,
+            },
+        )
+        worker = threading.Thread(
+            target=self._run_conversation_summary_job,
+            args=(job_id, prepared),
+            daemon=True,
+            name=f"workspace-summary-{job_id[:8]}",
+        )
+        worker.start()
+        return {
+            "status": "started",
+            "summary_job_id": job_id,
+            "conversation_id": conversation_id,
+            "through_message_id": prepared.through_message_id,
+            "effective_config": serialize_effective_config(prepared.effective_config),
+        }
+
+    def _start_manual_agent_response_stream(
+        self,
+        client_id: str,
+        *,
+        conversation_id: int,
+        agent_id: int,
+        response_mode: str = "manual",
+    ):
         prepared = self.backend.chat_session_service.prepare_manual_agent_response(
             conversation_id,
             agent_id=agent_id,
+            response_mode=response_mode,
         )
-        backend_tools = self._build_backend_function_tools(
-            conversation_id=conversation_id,
-            caller_agent_instance_id=prepared.target_agent_instance.id,
+        expose_backend_tools = response_mode != "summary"
+        backend_tools = (
+            self._build_backend_function_tools(
+                conversation_id=conversation_id,
+                caller_agent_instance_id=prepared.target_agent_instance.id,
+            )
+            if expose_backend_tools
+            else []
         )
+        resolved_provider = resolve_provider_for_model(self._llm_provider, prepared.effective_config.model)
         request = ProviderStreamRequest(
             api_key=self.backend.settings_service.get_resolved_api_key(),
             model=prepared.effective_config.model,
             messages=prepared.request_messages,
             latest_user_text=prepared.latest_user_text,
-            instructions=self._augment_instructions_with_backend_tools(
-                prepared.instructions,
-                backend_tools=backend_tools,
+            instructions=(
+                self._augment_instructions_with_backend_tools(
+                    prepared.instructions,
+                    backend_tools=backend_tools,
+                    model=resolved_provider.model,
+                )
+                if backend_tools
+                else prepared.instructions
             ),
+            tool_loop_context_messages=prepared.tool_loop_context_messages,
             temperature=prepared.temperature,
+            context_window=prepared.effective_config.context_window,
             reasoning_effort=prepared.reasoning_effort,
             previous_response_id=prepared.previous_response_id,
             conversation_id=conversation_id,
             assistant_message_id=prepared.assistant_message.id,
+            allow_web_tools=expose_backend_tools,
             backend_tools=backend_tools,
             backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
                 requested_by_client_id=client_id,
@@ -1701,6 +1524,7 @@ class WorkspaceJSONServer:
             stop_event=threading.Event(),
             started_monotonic=time.monotonic(),
             last_activity_monotonic=time.monotonic(),
+            auth_user=self._refresh_session_user(self._require_client_session(client_id)),
         )
         with self._streams_lock:
             self._streams[stream.stream_id] = stream
@@ -1722,13 +1546,23 @@ class WorkspaceJSONServer:
             name=f"workspace-chat-{stream.stream_id[:8]}",
         )
         worker.start()
-        return {
-            "stream_id": stream.stream_id,
-            "conversation_id": conversation_id,
-            "assistant_message_id": prepared.assistant_message.id,
-            "assistant_message": serialize_dataclass(prepared.assistant_message),
-            "effective_config": serialize_effective_config(prepared.effective_config),
-        }
+        return prepared, stream
+
+    def _auto_title_from_first_user_message(self, conversation_id: int, text: str):
+        original_conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        titled_conversation = self.backend.conversation_service.auto_title_from_first_user_message(conversation_id, text)
+        if original_conversation is not None and titled_conversation.title != original_conversation.title:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "conversation_updated",
+                    "scope": "metadata",
+                    "project_id": titled_conversation.project_id,
+                    "conversation_id": titled_conversation.id,
+                    "node_id": titled_conversation.tree_node_id,
+                },
+            )
+        return titled_conversation
 
     def _chat_stop(self, params: dict[str, object]) -> dict[str, object]:
         stream_id = _optional_str(params.get("stream_id"))
@@ -1842,7 +1676,7 @@ class WorkspaceJSONServer:
             registration
             for registration in registrations
             if self.backend.tool_request_service.executor_matches_conversation(registration, conversation_id)
-            and self.backend.tool_request_service.executor_supports_tool(registration, tool_name)
+            and self._executor_registration_exposes_tool(registration, tool_name)
         ]
         return sorted(
             matching,
@@ -1972,6 +1806,7 @@ class WorkspaceJSONServer:
             conversation_id=conversation_id,
             tool_name=tool_name,
             arguments_json=request_arguments,
+            requested_by_user_id=self.backend.settings_service.get_current_user_id(),
             requested_by_client_id=requested_by_client_id,
             assistant_message_id=assistant_message_id,
         )
@@ -2138,6 +1973,27 @@ class WorkspaceJSONServer:
                 },
             )
             )
+            tools.append(
+                ProviderFunctionTool(
+                    name="agent.instruct",
+                    description=(
+                        "Trigger another agent that is already participating in this conversation to write the next reply "
+                        "using the current transcript. This is equivalent to manually using Reply as Selected for that agent. "
+                        "Available target labels: " + ", ".join(target_labels)
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "required": ["target_agent"],
+                        "properties": {
+                            "target_agent": {
+                                "type": "string",
+                                "description": "Exact conversation participant label to trigger.",
+                                "enum": target_labels,
+                            },
+                        },
+                    },
+                )
+            )
         if self._can_address_other_conversations(conversation_id):
             tools.append(
                 ProviderFunctionTool(
@@ -2184,6 +2040,7 @@ class WorkspaceJSONServer:
         instructions: str,
         *,
         backend_tools: list[ProviderFunctionTool],
+        model: str,
     ) -> str:
         if not backend_tools:
             return instructions
@@ -2208,6 +2065,18 @@ class WorkspaceJSONServer:
                     "Pass the destination chat as its workspace path or conversation id, and the target agent by exact name when unique.",
                 ]
             )
+        instruct_tool = next((tool for tool in backend_tools if tool.name == "agent.instruct"), None)
+        if instruct_tool is not None:
+            target_schema = instruct_tool.parameters_json_schema.get("properties", {}).get("target_agent", {})
+            target_labels = target_schema.get("enum") if isinstance(target_schema, dict) else None
+            lines.extend(
+                [
+                    "A current-conversation agent trigger tool is available.",
+                    "Use `agent.instruct` when you want another participating agent to write the next reply in this same conversation.",
+                ]
+            )
+            if isinstance(target_labels, list) and target_labels:
+                lines.append("Available instruction targets: " + ", ".join(str(item) for item in target_labels))
         file_tools = [tool.name for tool in backend_tools if tool.name.startswith("file.")]
         if file_tools:
             lines.extend(
@@ -2282,6 +2151,10 @@ class WorkspaceJSONServer:
                     REPO_MEMORY_PROMPT_BLOCK.strip(),
                 ]
             )
+        tool_format = preferred_tool_format_for_model(model)
+        tool_guidance = render_tool_format_guidance(backend_tools, tool_format=tool_format)
+        if tool_guidance:
+            lines.append(tool_guidance)
         return "\n\n".join(line for line in lines if line.strip())
 
     def _list_known_executor_tools_for_conversation(self, conversation_id: int) -> list[ProviderFunctionTool]:
@@ -2291,11 +2164,20 @@ class WorkspaceJSONServer:
             for tool_name, tool in _EXECUTOR_FUNCTION_TOOL_BY_NAME.items():
                 if tool_name in seen:
                     continue
-                if not self.backend.tool_request_service.executor_supports_tool(registration, tool_name):
+                if not self._executor_registration_exposes_tool(registration, tool_name):
                     continue
                 seen.add(tool_name)
                 tools.append(tool)
         return tools
+
+    def _executor_registration_exposes_tool(self, registration: ExecutorRegistration, tool_name: str) -> bool:
+        normalized = str(tool_name or "").strip()
+        if not normalized:
+            return False
+        if normalized in _EMAIL_TOOL_NAMES:
+            advertised = {str(item or "").strip() for item in registration.supported_tools}
+            return normalized in advertised
+        return self.backend.tool_request_service.executor_supports_tool(registration, normalized)
 
     def _execute_backend_function_tool(
         self,
@@ -2310,6 +2192,15 @@ class WorkspaceJSONServer:
     ) -> str:
         if tool_name == "agent.consult":
             return self._execute_agent_consult_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                caller_agent_instance_id=caller_agent_instance_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
+        if tool_name == "agent.instruct":
+            return self._execute_agent_instruct_tool(
                 requested_by_client_id=requested_by_client_id,
                 conversation_id=conversation_id,
                 caller_agent_instance_id=caller_agent_instance_id,
@@ -2414,6 +2305,75 @@ class WorkspaceJSONServer:
                     "target_agent_label": target_label,
                     "task_text": task_text,
                     "context_mode": context_mode,
+                    "error": str(exc),
+                },
+            )
+            return error_text
+
+    def _execute_agent_instruct_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        caller_agent_instance_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        if stop_requested and stop_requested():
+            return "Tool agent.instruct cancelled because the response was stopped."
+
+        target_label = _optional_str(arguments.get("target_agent")) or ""
+        if not target_label:
+            return "Tool agent.instruct requires a non-empty target_agent."
+
+        try:
+            target_agent_id, target_agent_name, resolved_label = self._resolve_agent_consult_target(
+                conversation_id=conversation_id,
+                caller_agent_instance_id=caller_agent_instance_id,
+                target_label=target_label,
+            )
+            prepared, stream = self._start_manual_agent_response_stream(
+                requested_by_client_id,
+                conversation_id=conversation_id,
+                agent_id=target_agent_id,
+            )
+            result_text = self._format_agent_instruct_result(
+                target_label=resolved_label,
+                target_agent_name=target_agent_name,
+                stream_id=stream.stream_id,
+                assistant_message_id=prepared.assistant_message.id,
+            )
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="agent.instruct",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=result_text,
+                structured_json={
+                    "kind": "agent_instruct",
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "target_agent_id": target_agent_id,
+                    "target_agent_name": target_agent_name,
+                    "target_agent_label": resolved_label,
+                    "triggered_stream_id": stream.stream_id,
+                    "triggered_assistant_message_id": prepared.assistant_message.id,
+                    "status": "started",
+                },
+            )
+            return result_text
+        except Exception as exc:
+            error_text = f"Tool agent.instruct failed: {exc}"
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="agent.instruct",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=error_text,
+                structured_json={
+                    "kind": "agent_instruct",
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "target_agent_label": target_label,
                     "error": str(exc),
                 },
             )
@@ -2570,6 +2530,22 @@ class WorkspaceJSONServer:
         ]
         return "\n".join(lines).strip()
 
+    @staticmethod
+    def _format_agent_instruct_result(
+        *,
+        target_label: str,
+        target_agent_name: str,
+        stream_id: str,
+        assistant_message_id: int,
+    ) -> str:
+        lines = [
+            f"Triggered {target_label} to reply in this conversation.",
+            f"Agent name: {target_agent_name}",
+            f"Stream id: {stream_id}",
+            f"Assistant message id: {assistant_message_id}",
+        ]
+        return "\n".join(lines).strip()
+
     def _can_address_other_conversations(self, conversation_id: int) -> bool:
         snapshot = self.backend.workspace_service.load_workspace()
         conversation_ids = [conversation.id for conversation in snapshot.conversations_by_tree_node.values()]
@@ -2614,6 +2590,7 @@ class WorkspaceJSONServer:
             content_structured_json={
                 "tool_request_id": tool_request.id,
                 "tool_name": tool_request.tool_name,
+                "assistant_message_id": tool_request.assistant_message_id,
                 "result": tool_request.result_json,
                 "error": tool_request.error_text,
                 "claimed_by_client_id": tool_request.claimed_by_client_id,
@@ -2644,12 +2621,107 @@ class WorkspaceJSONServer:
             payload.update(extra)
         self.broadcast_event(event_name, payload)
 
+    def _run_conversation_summary_job(self, job_id: str, prepared) -> None:
+        conversation_id = prepared.conversation.id
+        summary_text = ""
+        response_completed = False
+        error_text = ""
+        request = ProviderStreamRequest(
+            api_key=self.backend.settings_service.get_resolved_api_key(),
+            model=prepared.effective_config.model,
+            messages=prepared.request_messages,
+            latest_user_text=prepared.latest_user_text,
+            instructions=prepared.instructions,
+            temperature=prepared.temperature,
+            context_window=prepared.effective_config.context_window,
+            reasoning_effort=prepared.reasoning_effort,
+            previous_response_id=None,
+            conversation_id=conversation_id,
+            allow_web_tools=False,
+            backend_tools=[],
+        )
+        try:
+            for event in self._llm_provider.stream_response(request, stop_requested=None):
+                if event.type == "response.output_text.delta":
+                    summary_text += event.delta or ""
+                    continue
+                if event.type == "response.output_text.done":
+                    if event.text:
+                        summary_text = event.text
+                    continue
+                if event.type == "response.completed":
+                    response_completed = True
+                    if event.text:
+                        summary_text = _prefer_longer_text(summary_text, event.text)
+                    continue
+                if event.type == "response.incomplete":
+                    reason = event.incomplete_reason or "unknown_reason"
+                    raise LLMProviderError(f"Response incomplete: {reason}")
+                if event.type == "response.failed":
+                    raise LLMProviderError(event.error_message or "Response failed")
+                if event.type == "error":
+                    raise LLMProviderError(event.error_message or "Unknown streaming error")
+
+            if not response_completed:
+                raise LLMProviderError("Response stream ended before a completed event was received.")
+            final_summary = summary_text.strip()
+            if not final_summary:
+                raise LLMProviderError("The summarizer returned an empty summary.")
+            summary = self.backend.conversation_summary_repository.create(
+                conversation_id=conversation_id,
+                summary_markdown=final_summary,
+                through_message_id=prepared.through_message_id,
+                created_by_agent_id=prepared.summarizer_agent.id,
+                created_by_agent_name=prepared.summarizer_agent.name,
+                status="complete",
+            )
+            self.backend.conversation_repository.touch(conversation_id)
+            self.broadcast_event(
+                "conversation.changed",
+                {
+                    "reason": "summary_updated",
+                    "conversation_id": conversation_id,
+                    "node_id": prepared.conversation.tree_node_id,
+                    "summary_job_id": job_id,
+                    "summary_id": summary.id,
+                    "through_message_id": summary.through_message_id,
+                },
+            )
+        except Exception as exc:
+            error_text = str(exc).strip() or "Unknown summary error"
+            with suppress(Exception):
+                self.backend.conversation_summary_repository.create(
+                    conversation_id=conversation_id,
+                    summary_markdown="",
+                    through_message_id=prepared.through_message_id,
+                    created_by_agent_id=prepared.summarizer_agent.id,
+                    created_by_agent_name=prepared.summarizer_agent.name,
+                    status="error",
+                    error_text=error_text,
+                )
+                self.backend.conversation_repository.touch(conversation_id)
+            self.broadcast_event(
+                "conversation.changed",
+                {
+                    "reason": "summary_failed",
+                    "conversation_id": conversation_id,
+                    "node_id": prepared.conversation.tree_node_id,
+                    "summary_job_id": job_id,
+                    "error": error_text,
+                },
+            )
+        finally:
+            with self._summary_jobs_lock:
+                if self._summary_jobs_by_conversation.get(conversation_id) == job_id:
+                    self._summary_jobs_by_conversation.pop(conversation_id, None)
+
     def _run_chat_stream(
         self,
         stream: ActiveStream,
         request: ProviderStreamRequest,
         tree_node_id: int,
     ) -> None:
+        token = set_current_user(stream.auth_user)
         full_text = ""
         response_id = ""
         usage_payload: dict[str, int] | None = None
@@ -2793,6 +2865,7 @@ class WorkspaceJSONServer:
                 usage_payload,
                 self._stream_timing(stream),
             )
+            self._finish_stream(stream)
             self.send_event(
                 stream.client_id,
                 "chat.completed",
@@ -2819,6 +2892,7 @@ class WorkspaceJSONServer:
                 usage_payload,
                 self._stream_timing(stream),
             )
+            self._finish_stream(stream)
             self.send_event(
                 stream.client_id,
                 "chat.cancelled",
@@ -2845,6 +2919,7 @@ class WorkspaceJSONServer:
             )
             if recovered is not None:
                 message, recovered_response_id = recovered
+                self._finish_stream(stream)
                 self.send_event(
                     stream.client_id,
                     "chat.completed",
@@ -2869,6 +2944,7 @@ class WorkspaceJSONServer:
                 response_id or None,
                 self._stream_timing(stream),
             )
+            self._finish_stream(stream)
             self.send_event(
                 stream.client_id,
                 "chat.failed",
@@ -2885,8 +2961,8 @@ class WorkspaceJSONServer:
                 {"reason": "chat_failed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
             )
         finally:
-            with self._streams_lock:
-                self._streams.pop(stream.stream_id, None)
+            self._finish_stream(stream)
+            reset_current_user(token)
 
     def _recover_completed_response_after_stream_error(
         self,
@@ -2932,24 +3008,28 @@ class WorkspaceJSONServer:
         while True:
             with self._streams_lock:
                 active_stream = self._streams.get(stream.stream_id)
-            if active_stream is not stream:
-                return
-            self.send_event(
-                stream.client_id,
-                "chat.progress",
-                {
-                    "stream_id": stream.stream_id,
-                    "conversation_id": stream.conversation_id,
-                    "assistant_message_id": stream.assistant_message_id,
-                    "phase": stream.phase,
-                    "last_event_type": stream.last_event_type,
-                    "response_id": stream.response_id or None,
-                    "elapsed_seconds": round(max(0.0, time.monotonic() - stream.started_monotonic), 1),
-                    "idle_seconds": round(max(0.0, time.monotonic() - stream.last_activity_monotonic), 1),
-                    **self._stream_timing(stream),
-                },
-            )
+                if active_stream is not stream:
+                    return
+                self.send_event(
+                    stream.client_id,
+                    "chat.progress",
+                    {
+                        "stream_id": stream.stream_id,
+                        "conversation_id": stream.conversation_id,
+                        "assistant_message_id": stream.assistant_message_id,
+                        "phase": stream.phase,
+                        "last_event_type": stream.last_event_type,
+                        "response_id": stream.response_id or None,
+                        "elapsed_seconds": round(max(0.0, time.monotonic() - stream.started_monotonic), 1),
+                        "idle_seconds": round(max(0.0, time.monotonic() - stream.last_activity_monotonic), 1),
+                        **self._stream_timing(stream),
+                    },
+                )
             time.sleep(1.0)
+
+    def _finish_stream(self, stream: ActiveStream) -> None:
+        with self._streams_lock:
+            self._streams.pop(stream.stream_id, None)
 
     def _mark_stream_progress(
         self,
@@ -3079,6 +3159,8 @@ def serve_json_server(
     log_path: Path | None = None,
     managed_token: str | None = None,
     managed_state_file: Path | None = None,
+    sqlite_allow_all_logins: bool = False,
+    no_auth: bool = False,
 ) -> None:
     resolved_log_path = configure_backend_logging(log_path)
     LOGGER.info(
@@ -3092,6 +3174,8 @@ def serve_json_server(
         database_path=database_path,
         database_config=database_config,
         provider_config=provider_config,
+        sqlite_allow_all_logins=sqlite_allow_all_logins,
+        no_auth=no_auth,
     )
     with WorkspaceJSONServer((host, port), backend, managed_token=managed_token) as server:
         server.start_change_poller()
@@ -3160,9 +3244,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mysql-user", default=loaded_config.database.mysql_user, help="MySQL username")
     parser.add_argument("--mysql-password", default=loaded_config.database.mysql_password, help="MySQL password")
     parser.add_argument("--mysql-database", default=loaded_config.database.mysql_database, help="MySQL database name")
-    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
+    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external", "vllm"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
     parser.add_argument("--ollama-base-url", default=loaded_config.provider.ollama.base_url, help=f"Ollama base URL, default {loaded_config.provider.ollama.base_url}")
     parser.add_argument("--ollama-api-key", default=loaded_config.provider.ollama.api_key, help="Optional Ollama API key for hosted web search/fetch tools")
+    parser.add_argument("--ollama-request-timeout", type=float, default=loaded_config.provider.ollama.request_timeout_seconds, help=f"Ollama request timeout in seconds, default {loaded_config.provider.ollama.request_timeout_seconds}")
     parser.add_argument("--ollama-max-tool-rounds", type=int, default=loaded_config.provider.ollama.max_tool_rounds, help=f"Maximum Ollama tool rounds before failing, default {loaded_config.provider.ollama.max_tool_rounds}")
     parser.add_argument("--external-base-url", default=loaded_config.provider.external.base_url, help=f"External provider base URL, default {loaded_config.provider.external.base_url}")
     parser.add_argument("--external-api-key", default=loaded_config.provider.external.api_key, help="Optional external provider API key")
@@ -3173,7 +3258,33 @@ def main(argv: list[str] | None = None) -> int:
         default=loaded_config.provider.external.tool_format,
         help=f"External provider tool protocol, default {loaded_config.provider.external.tool_format}",
     )
+    parser.add_argument("--vllm-base-url", default=loaded_config.provider.vllm.base_url, help=f"vLLM base URL, default {loaded_config.provider.vllm.base_url}")
+    parser.add_argument("--vllm-api-key", default=loaded_config.provider.vllm.api_key, help="Optional vLLM API key")
+    parser.add_argument("--vllm-request-timeout", type=float, default=loaded_config.provider.vllm.request_timeout_seconds, help=f"vLLM request timeout in seconds, default {loaded_config.provider.vllm.request_timeout_seconds}")
+    parser.add_argument("--vllm-max-tool-rounds", type=int, default=loaded_config.provider.vllm.max_tool_rounds, help=f"Maximum vLLM tool rounds before failing, default {loaded_config.provider.vllm.max_tool_rounds}")
+    parser.add_argument(
+        "--vllm-tool-format",
+        default=loaded_config.provider.vllm.tool_format,
+        help=f"vLLM tool protocol, default {loaded_config.provider.vllm.tool_format}",
+    )
+    parser.add_argument(
+        "--vllm-extra-body-json",
+        default=loaded_config.provider.vllm.extra_body_json,
+        help="Optional JSON object merged into vLLM chat-completions requests.",
+    )
     parser.add_argument("--log-file", type=Path, default=loaded_config.logging.file, help="Optional backend log file path")
+    parser.add_argument(
+        "--sqlite-allow-all-logins",
+        action="store_true",
+        default=loaded_config.auth.sqlite_allow_all_logins,
+        help="On SQLite only, allow any login name and auto-create missing local users.",
+    )
+    parser.add_argument(
+        "--noauth",
+        action="store_true",
+        default=loaded_config.auth.no_auth,
+        help="Allow anonymous guest sessions without an explicit login.",
+    )
     parser.add_argument("--managed-token", default="", help=argparse.SUPPRESS)
     parser.add_argument("--managed-state-file", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv_list)
@@ -3185,6 +3296,8 @@ def main(argv: list[str] | None = None) -> int:
         enabled_provider_names.append("ollama")
     if loaded_config.provider.enabled.external:
         enabled_provider_names.append("external")
+    if loaded_config.provider.enabled.vllm:
+        enabled_provider_names.append("vllm")
     if str(args.llm_provider or "").strip().lower() not in enabled_provider_names:
         enabled_provider_names.insert(0, str(args.llm_provider or "openai").strip().lower())
     provider_config = ProviderConfig(
@@ -3192,12 +3305,19 @@ def main(argv: list[str] | None = None) -> int:
         enabled_providers=tuple(enabled_provider_names),
         ollama_base_url=str(args.ollama_base_url or "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434",
         ollama_api_key=str(args.ollama_api_key or "").strip() or None,
+        ollama_request_timeout_seconds=max(1.0, float(args.ollama_request_timeout)),
         ollama_max_tool_rounds=max(1, int(args.ollama_max_tool_rounds)),
         external_base_url=str(args.external_base_url or "http://127.0.0.1:8080").strip() or "http://127.0.0.1:8080",
         external_api_key=str(args.external_api_key or "").strip() or None,
         external_request_timeout_seconds=max(1.0, float(args.external_request_timeout)),
         external_max_tool_rounds=max(1, int(args.external_max_tool_rounds)),
         external_tool_format=str(args.external_tool_format or "auto").strip() or "auto",
+        vllm_base_url=str(args.vllm_base_url or "http://127.0.0.1:8000").strip() or "http://127.0.0.1:8000",
+        vllm_api_key=str(args.vllm_api_key or "").strip() or None,
+        vllm_request_timeout_seconds=max(1.0, float(args.vllm_request_timeout)),
+        vllm_max_tool_rounds=max(1, int(args.vllm_max_tool_rounds)),
+        vllm_tool_format=str(args.vllm_tool_format or "auto").strip() or "auto",
+        vllm_extra_body_json=str(args.vllm_extra_body_json or "").strip(),
     )
     if args.backend == "mysql":
         database_config = DatabaseConfig.mysql(
@@ -3217,6 +3337,8 @@ def main(argv: list[str] | None = None) -> int:
             log_path=args.log_file,
             managed_token=str(args.managed_token or "").strip() or None,
             managed_state_file=args.managed_state_file,
+            sqlite_allow_all_logins=bool(args.sqlite_allow_all_logins),
+            no_auth=bool(args.noauth),
         )
     except KeyboardInterrupt:
         LOGGER.info("backend_stopped reason=keyboard_interrupt")
@@ -3345,6 +3467,15 @@ def _optional_int(value: object) -> int | None:
     if value is None or value == "":
         return None
     return int(value)
+
+
+def _optional_positive_int(value: object, *, name: str) -> int | None:
+    parsed = _optional_int(value)
+    if parsed is None:
+        return None
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return parsed
 
 
 def _require_bool(params: dict[str, object], name: str) -> bool:

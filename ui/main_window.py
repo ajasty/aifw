@@ -666,7 +666,10 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(
             api_key=global_settings.api_key,
             admin_api_key=global_settings.admin_api_key,
+            login_name=global_settings.login_name,
             user_display_name=global_settings.user_display_name,
+            user_role=global_settings.user_role,
+            can_manage_global_settings=global_settings.can_manage_global_settings,
             agent_instructions=global_settings.agent_instructions,
             model=global_settings.default_model,
             default_response_profile=global_settings.default_response_profile,
@@ -683,21 +686,22 @@ class MainWindow(QMainWindow):
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
         try:
-            self._services.settings_service.set_api_key(dialog.api_key())
-            self._services.settings_service.set_admin_api_key(dialog.admin_api_key())
-            self._services.settings_service.set_user_display_name(dialog.user_display_name())
-            self._services.settings_service.set_agent_instructions(dialog.agent_instructions())
-            self._services.settings_service.set_default_model(dialog.model())
-            self._services.settings_service.set_default_response_profile(dialog.default_response_profile())
-            self._services.settings_service.set_default_reasoning_effort(dialog.default_reasoning_effort())
-            self._services.settings_service.set_default_instruction_text(dialog.default_instruction_text())
-            self._services.settings_service.set_default_temperature(dialog.default_temperature())
+            if global_settings.can_manage_global_settings:
+                self._services.settings_service.set_api_key(dialog.api_key())
+                self._services.settings_service.set_admin_api_key(dialog.admin_api_key())
+                self._services.settings_service.set_agent_instructions(dialog.agent_instructions())
+                self._services.settings_service.set_default_model(dialog.model())
+                self._services.settings_service.set_default_response_profile(dialog.default_response_profile())
+                self._services.settings_service.set_default_reasoning_effort(dialog.default_reasoning_effort())
+                self._services.settings_service.set_default_instruction_text(dialog.default_instruction_text())
+                self._services.settings_service.set_default_temperature(dialog.default_temperature())
             self._services.settings_service.set_theme(dialog.theme())
             self._services.settings_service.set_restore_open_windows(dialog.restore_open_windows())
-            self._services.settings_service.set_new_conversations_inherit_project_settings(
-                dialog.new_conversation_inherits_project_settings()
-            )
-            self._services.settings_service.set_auto_generate_titles(dialog.auto_generate_titles())
+            if global_settings.can_manage_global_settings:
+                self._services.settings_service.set_new_conversations_inherit_project_settings(
+                    dialog.new_conversation_inherits_project_settings()
+                )
+                self._services.settings_service.set_auto_generate_titles(dialog.auto_generate_titles())
         except ValueError:
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
             return

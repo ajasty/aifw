@@ -1,15 +1,28 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import re
 
 
 SQLITE_SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    login_name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    created_by_user_id INTEGER NULL,
     default_model TEXT NULL,
     default_response_profile TEXT NULL,
     default_reasoning_effort TEXT NULL,
@@ -18,7 +31,8 @@ CREATE TABLE IF NOT EXISTS projects (
     inherit_by_default INTEGER NOT NULL DEFAULT 1,
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS tree_nodes (
@@ -40,6 +54,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     project_id INTEGER NOT NULL,
     tree_node_id INTEGER NOT NULL UNIQUE,
     title TEXT NOT NULL,
+    created_by_user_id INTEGER NULL,
     model TEXT NOT NULL DEFAULT '',
     system_prompt TEXT NOT NULL DEFAULT '',
     model_override TEXT NULL,
@@ -56,7 +71,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
-    FOREIGN KEY(tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+    FOREIGN KEY(tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS agents (
@@ -69,6 +85,7 @@ CREATE TABLE IF NOT EXISTS agents (
     instruction_text TEXT NOT NULL DEFAULT '',
     instruction_mode TEXT NOT NULL DEFAULT 'append' CHECK(instruction_mode IN ('override', 'append')),
     temperature REAL NULL,
+    context_window INTEGER NULL,
     builtin_key TEXT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -98,13 +115,30 @@ CREATE TABLE IF NOT EXISTS messages (
     conversation_id INTEGER NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('system', 'user', 'assistant', 'tool')),
     content_markdown TEXT NOT NULL DEFAULT '',
+    user_id INTEGER NULL,
     agent_instance_id INTEGER NULL,
     agent_name_snapshot TEXT NULL,
     content_structured_json TEXT NULL,
     status TEXT NOT NULL CHECK(status IN ('complete', 'streaming', 'error')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_summaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    summary_markdown TEXT NOT NULL DEFAULT '',
+    through_message_id INTEGER NOT NULL DEFAULT 0,
+    created_by_agent_id INTEGER NULL,
+    created_by_agent_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('complete', 'error')),
+    error_text TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(created_by_agent_id) REFERENCES agents(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -127,6 +161,7 @@ CREATE TABLE IF NOT EXISTS tool_requests (
     tool_name TEXT NOT NULL,
     arguments_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending', 'claimed', 'complete', 'error', 'timed_out', 'cancelled')),
+    requested_by_user_id INTEGER NULL,
     requested_by_client_id TEXT NULL,
     request_message_id INTEGER NULL,
     assistant_message_id INTEGER NULL,
@@ -139,9 +174,13 @@ CREATE TABLE IF NOT EXISTS tool_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
     FOREIGN KEY(request_message_id) REFERENCES messages(id) ON DELETE SET NULL,
     FOREIGN KEY(assistant_message_id) REFERENCES messages(id) ON DELETE SET NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name
+ON users(login_name);
 
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_project_parent_order
 ON tree_nodes(project_id, parent_id, sort_order, id);
@@ -167,6 +206,12 @@ ON agent_instances(conversation_id, is_active, id);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
 ON messages(conversation_id, created_at, id);
 
+CREATE INDEX IF NOT EXISTS idx_messages_user
+ON messages(user_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_summaries_conversation
+ON conversation_summaries(conversation_id, updated_at, id);
+
 CREATE INDEX IF NOT EXISTS idx_app_settings_updated
 ON app_settings(updated_at);
 
@@ -178,15 +223,32 @@ ON tool_requests(conversation_id, status, created_at, id);
 
 CREATE INDEX IF NOT EXISTS idx_tool_requests_claimed
 ON tool_requests(claimed_by_client_id, status, lease_expires_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_tool_requests_requested_by_user
+ON tool_requests(requested_by_user_id, status, created_at, id);
 """
 
 
 MYSQL_SCHEMA_STATEMENTS = [
     """
+    CREATE TABLE IF NOT EXISTS users (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        login_name VARCHAR(191) NOT NULL,
+        display_name VARCHAR(255) NOT NULL,
+        password_hash LONGTEXT NOT NULL,
+        role VARCHAR(32) NOT NULL,
+        disabled TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_users_login_name (login_name)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
     CREATE TABLE IF NOT EXISTS projects (
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
         description LONGTEXT NULL,
+        created_by_user_id BIGINT NULL,
         default_model VARCHAR(255) NULL,
         default_response_profile VARCHAR(64) NULL,
         default_reasoning_effort VARCHAR(64) NULL,
@@ -195,7 +257,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         inherit_by_default TINYINT(1) NOT NULL DEFAULT 1,
         archived TINYINT(1) NOT NULL DEFAULT 0,
         created_at VARCHAR(64) NOT NULL,
-        updated_at VARCHAR(64) NOT NULL
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_projects_created_by_user
+            FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -221,6 +285,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         project_id BIGINT NOT NULL,
         tree_node_id BIGINT NOT NULL,
         title VARCHAR(255) NOT NULL,
+        created_by_user_id BIGINT NULL,
         model VARCHAR(255) NOT NULL DEFAULT '',
         system_prompt LONGTEXT NULL,
         model_override VARCHAR(255) NULL,
@@ -240,7 +305,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         CONSTRAINT fk_conversations_project
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
         CONSTRAINT fk_conversations_tree_node
-            FOREIGN KEY (tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+            FOREIGN KEY (tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversations_created_by_user
+            FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -254,6 +321,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         instruction_text LONGTEXT NULL,
         instruction_mode VARCHAR(32) NOT NULL DEFAULT 'append',
         temperature DOUBLE NULL,
+        context_window BIGINT NULL,
         builtin_key VARCHAR(128) NULL,
         archived TINYINT(1) NOT NULL DEFAULT 0,
         created_at VARCHAR(64) NOT NULL,
@@ -285,6 +353,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         conversation_id BIGINT NOT NULL,
         role VARCHAR(32) NOT NULL,
         content_markdown LONGTEXT NULL,
+        user_id BIGINT NULL,
         agent_instance_id BIGINT NULL,
         agent_name_snapshot VARCHAR(255) NULL,
         content_structured_json LONGTEXT NULL,
@@ -292,7 +361,27 @@ MYSQL_SCHEMA_STATEMENTS = [
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
         CONSTRAINT fk_messages_conversation
-            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_messages_user
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        conversation_id BIGINT NOT NULL,
+        summary_markdown LONGTEXT NULL,
+        through_message_id BIGINT NOT NULL DEFAULT 0,
+        created_by_agent_id BIGINT NULL,
+        created_by_agent_name VARCHAR(255) NOT NULL DEFAULT '',
+        status VARCHAR(32) NOT NULL,
+        error_text LONGTEXT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_conversation_summaries_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversation_summaries_created_by_agent
+            FOREIGN KEY (created_by_agent_id) REFERENCES agents(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -318,6 +407,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         tool_name VARCHAR(191) NOT NULL,
         arguments_json LONGTEXT NOT NULL,
         status VARCHAR(32) NOT NULL,
+        requested_by_user_id BIGINT NULL,
         requested_by_client_id VARCHAR(64) NULL,
         request_message_id BIGINT NULL,
         assistant_message_id BIGINT NULL,
@@ -331,6 +421,8 @@ MYSQL_SCHEMA_STATEMENTS = [
         updated_at VARCHAR(64) NOT NULL,
         CONSTRAINT fk_tool_requests_conversation
             FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_tool_requests_requested_by_user
+            FOREIGN KEY (requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
         CONSTRAINT fk_tool_requests_request_message
             FOREIGN KEY (request_message_id) REFERENCES messages(id) ON DELETE SET NULL,
         CONSTRAINT fk_tool_requests_assistant_message
@@ -340,18 +432,23 @@ MYSQL_SCHEMA_STATEMENTS = [
 ]
 
 MYSQL_INDEX_STATEMENTS = {
+    "idx_projects_created_by_user": "CREATE INDEX idx_projects_created_by_user ON projects(created_by_user_id)",
     "idx_tree_nodes_project_parent_order": "CREATE INDEX idx_tree_nodes_project_parent_order ON tree_nodes(project_id, parent_id, sort_order, id)",
     "idx_tree_nodes_type": "CREATE INDEX idx_tree_nodes_type ON tree_nodes(node_type)",
     "idx_projects_archived": "CREATE INDEX idx_projects_archived ON projects(archived, updated_at)",
+    "idx_conversations_created_by_user": "CREATE INDEX idx_conversations_created_by_user ON conversations(created_by_user_id)",
     "idx_conversations_project_archived": "CREATE INDEX idx_conversations_project_archived ON conversations(project_id, archived, updated_at)",
     "idx_agents_archived": "CREATE INDEX idx_agents_archived ON agents(archived, updated_at, id)",
     "idx_agent_instances_conversation_order": "CREATE INDEX idx_agent_instances_conversation_order ON agent_instances(conversation_id, sort_order, id)",
     "idx_agent_instances_active": "CREATE INDEX idx_agent_instances_active ON agent_instances(conversation_id, is_active, id)",
     "idx_messages_conversation_created": "CREATE INDEX idx_messages_conversation_created ON messages(conversation_id, created_at, id)",
+    "idx_messages_user": "CREATE INDEX idx_messages_user ON messages(user_id, created_at, id)",
+    "idx_conversation_summaries_conversation": "CREATE INDEX idx_conversation_summaries_conversation ON conversation_summaries(conversation_id, updated_at, id)",
     "idx_app_settings_updated": "CREATE INDEX idx_app_settings_updated ON app_settings(updated_at)",
     "idx_change_events_created": "CREATE INDEX idx_change_events_created ON change_events(created_at, id)",
     "idx_tool_requests_conversation_status": "CREATE INDEX idx_tool_requests_conversation_status ON tool_requests(conversation_id, status, created_at, id)",
     "idx_tool_requests_claimed": "CREATE INDEX idx_tool_requests_claimed ON tool_requests(claimed_by_client_id, status, lease_expires_at, id)",
+    "idx_tool_requests_requested_by_user": "CREATE INDEX idx_tool_requests_requested_by_user ON tool_requests(requested_by_user_id, status, created_at, id)",
 }
 
 SCHEMA_SQL = SQLITE_SCHEMA_SQL
@@ -370,6 +467,8 @@ def apply_schema(conn: object, *, backend: str) -> None:
 
 def migrate_schema(conn: object, *, backend: str) -> None:
     if backend == "sqlite":
+        _ensure_sqlite_user_role_support(conn)
+        _ensure_sqlite_column(conn, "projects", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "projects", "description", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "projects", "default_model", "TEXT NULL")
         _ensure_sqlite_column(conn, "projects", "default_response_profile", "TEXT NULL")
@@ -379,6 +478,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "projects", "inherit_by_default", "INTEGER NOT NULL DEFAULT 1")
         _ensure_sqlite_column(conn, "projects", "archived", "INTEGER NOT NULL DEFAULT 0")
 
+        _ensure_sqlite_column(conn, "conversations", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "conversations", "model", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "conversations", "system_prompt", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "conversations", "model_override", "TEXT NULL")
@@ -398,6 +498,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "agents", "instruction_text", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "agents", "instruction_mode", "TEXT NOT NULL DEFAULT 'append'")
         _ensure_sqlite_column(conn, "agents", "temperature", "REAL NULL")
+        _ensure_sqlite_column(conn, "agents", "context_window", "INTEGER NULL")
         _ensure_sqlite_column(conn, "agents", "builtin_key", "TEXT NULL")
         _ensure_sqlite_column(conn, "agents", "archived", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "agents", "created_at", "TEXT NOT NULL DEFAULT ''")
@@ -412,6 +513,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "agent_instances", "created_at", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "agent_instances", "updated_at", "TEXT NOT NULL DEFAULT ''")
 
+        _ensure_sqlite_column(conn, "messages", "user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
 
@@ -419,6 +521,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "tool_requests", "tool_name", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "tool_requests", "arguments_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_sqlite_column(conn, "tool_requests", "status", "TEXT NOT NULL DEFAULT 'pending'")
+        _ensure_sqlite_column(conn, "tool_requests", "requested_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "tool_requests", "requested_by_client_id", "TEXT NULL")
         _ensure_sqlite_column(conn, "tool_requests", "request_message_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "tool_requests", "assistant_message_id", "INTEGER NULL")
@@ -436,6 +539,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "change_events", "payload_json", "LONGTEXT NOT NULL")
         _ensure_mysql_column(conn, "change_events", "created_at", "VARCHAR(64) NOT NULL")
 
+        _ensure_mysql_column(conn, "projects", "created_by_user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "projects", "description", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "projects", "default_model", "VARCHAR(255) NULL")
         _ensure_mysql_column(conn, "projects", "default_response_profile", "VARCHAR(64) NULL")
@@ -445,6 +549,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "projects", "inherit_by_default", "TINYINT(1) NOT NULL DEFAULT 1")
         _ensure_mysql_column(conn, "projects", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
 
+        _ensure_mysql_column(conn, "conversations", "created_by_user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "conversations", "model", "VARCHAR(255) NOT NULL DEFAULT ''")
         _ensure_mysql_column(conn, "conversations", "system_prompt", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "conversations", "model_override", "VARCHAR(255) NULL")
@@ -464,6 +569,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "agents", "instruction_text", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "agents", "instruction_mode", "VARCHAR(32) NOT NULL DEFAULT 'append'")
         _ensure_mysql_column(conn, "agents", "temperature", "DOUBLE NULL")
+        _ensure_mysql_column(conn, "agents", "context_window", "BIGINT NULL")
         _ensure_mysql_column(conn, "agents", "builtin_key", "VARCHAR(128) NULL")
         _ensure_mysql_column(conn, "agents", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_mysql_column(conn, "agents", "created_at", "VARCHAR(64) NOT NULL")
@@ -478,6 +584,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "agent_instances", "created_at", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "agent_instances", "updated_at", "VARCHAR(64) NOT NULL")
 
+        _ensure_mysql_column(conn, "messages", "user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
 
@@ -485,6 +592,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "tool_requests", "tool_name", "VARCHAR(191) NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "arguments_json", "LONGTEXT NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "status", "VARCHAR(32) NOT NULL")
+        _ensure_mysql_column(conn, "tool_requests", "requested_by_user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "tool_requests", "requested_by_client_id", "VARCHAR(64) NULL")
         _ensure_mysql_column(conn, "tool_requests", "request_message_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "tool_requests", "assistant_message_id", "BIGINT NULL")
@@ -497,10 +605,14 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "tool_requests", "created_at", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "updated_at", "VARCHAR(64) NOT NULL")
         for index_name in (
+            "idx_projects_created_by_user",
             "idx_change_events_created",
+            "idx_conversations_created_by_user",
             "idx_agents_archived",
             "idx_agent_instances_conversation_order",
             "idx_agent_instances_active",
+            "idx_messages_user",
+            "idx_tool_requests_requested_by_user",
         ):
             _ensure_mysql_index(
                 conn,
@@ -552,6 +664,45 @@ def _ensure_sqlite_column(conn: object, table_name: str, column_name: str, defin
     conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
 
 
+def _ensure_sqlite_user_role_support(conn: object) -> None:
+    row = conn.execute(
+        """
+        SELECT sql
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'users'
+        """
+    ).fetchone()
+    create_sql = str(row["sql"] or "") if row is not None else ""
+    if "guest" in create_sql and "executor" in create_sql:
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("ALTER TABLE users RENAME TO users__legacy")
+    conn.execute(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            login_name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+            disabled INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO users (id, login_name, display_name, password_hash, role, disabled, created_at, updated_at)
+        SELECT id, login_name, display_name, password_hash, role, disabled, created_at, updated_at
+        FROM users__legacy
+        """
+    )
+    conn.execute("DROP TABLE users__legacy")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name ON users(login_name)")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
 def _ensure_mysql_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
     if column_name in _table_columns(conn, table_name, backend="mysql"):
         return
@@ -562,15 +713,31 @@ def _ensure_mysql_column(conn: object, table_name: str, column_name: str, defini
 
 
 def _ensure_mysql_index(conn: object, *, index_name: str, create_statement: str) -> None:
-    row = conn.execute(
-        """
-        SELECT INDEX_NAME AS name
-        FROM information_schema.statistics
-        WHERE table_schema = DATABASE() AND index_name = ?
-        LIMIT 1
-        """,
-        (index_name,),
-    ).fetchone()
+    table_name, column_names = _parse_mysql_index_create_statement(create_statement)
+    if table_name is not None and column_names:
+        existing_columns = _table_columns(conn, table_name, backend="mysql")
+        if not set(column_names).issubset(existing_columns):
+            return
+    if table_name is not None:
+        row = conn.execute(
+            """
+            SELECT INDEX_NAME AS name
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?
+            LIMIT 1
+            """,
+            (table_name, index_name),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT INDEX_NAME AS name
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND index_name = ?
+            LIMIT 1
+            """,
+            (index_name,),
+        ).fetchone()
     if row is None:
         conn.execute(create_statement)
 
@@ -700,3 +867,22 @@ def _table_columns(conn: object, table_name: str, *, backend: str) -> set[str]:
 def _quote_mysql_identifier(value: str) -> str:
     escaped = value.replace("`", "``")
     return f"`{escaped}`"
+
+
+def _parse_mysql_index_create_statement(statement: str) -> tuple[str | None, list[str]]:
+    normalized = " ".join(str(statement or "").split())
+    match = re.search(
+        r"CREATE\s+INDEX\s+[`\"]?[\w]+[`\"]?\s+ON\s+[`\"]?([\w]+)[`\"]?\s*\(([^)]+)\)",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None, []
+    table_name = str(match.group(1) or "").strip() or None
+    raw_columns = str(match.group(2) or "")
+    columns = [
+        part.strip().strip("`").strip('"')
+        for part in raw_columns.split(",")
+        if part.strip()
+    ]
+    return table_name, columns

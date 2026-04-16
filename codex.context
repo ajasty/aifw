@@ -89,6 +89,8 @@ Project Layout
     tool contract
   - `openai_provider.py`: OpenAI Responses implementation
   - `ollama_provider.py`: Ollama `/api/chat` implementation
+  - `vllm_provider.py`: vLLM `/v1/chat/completions` implementation with local
+    tool loops and request-extra passthrough
   - `factory.py`: startup provider selection
 - `data/`
   - `db.py`: DB wrapper for SQLite/MySQL
@@ -434,6 +436,7 @@ Key JSON methods relevant to the current system:
 - `conversation.update_settings`
 - `chat.send`
 - `chat.respond_as_agent`
+- `chat.summarize_agent`
 - `chat.stop`
 - `executor.register`
 - `executor.heartbeat`
@@ -594,6 +597,21 @@ External provider:
   - otherwise use native structured tools when available
 - Harmony mode decorates tools with `functions.<name>` recipients and parses
   Harmony-formatted tool calls back into canonical backend tool calls
+
+vLLM provider:
+- speaks directly to vLLM's `/v1/chat/completions` and `/v1/models` endpoints
+- never uses remote response threads or response retrieval
+- supports `provider.vllm.tool_format` / `--vllm-tool-format` with:
+  - `auto`
+  - `native`
+  - `openai_harmony`
+  - `xml`
+- auto selection prefers:
+  - Harmony for `gpt-oss*`
+  - XML for `nemotron*`
+  - native chat-completions tools otherwise
+- `provider.vllm.extra_body_json` is parsed as a JSON object and merged into
+  each vLLM request for sampling/guided-decoding extras
 
 Thinking / Response Profile Rules
 ---------------------------------
@@ -815,6 +833,17 @@ Transcript rendering:
 - incremental JS updates
 - right-side minimap remains part of the transcript surface
 - code copy goes through the QWebChannel bridge back to Python
+
+Hidden chat summaries:
+- chat header has a `Summarizing` button for conversation-level prompt compaction
+- it calls backend RPC `chat.generate_summary`
+- backend requires a global agent named `summarizer`; that agent does not need
+  to participate in the chat roster
+- summaries are stored in `conversation_summaries`, not as visible messages
+- future prompt construction sends the latest complete summary plus messages
+  newer than `through_message_id`
+- visible per-agent `Summarize Work` remains separate and still creates a normal
+  assistant message
 
 API Usage Metric
 ----------------

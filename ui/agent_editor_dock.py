@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -118,6 +119,26 @@ class AgentEditorDock(QDockWidget):
         self._temperature_edit = QLineEdit()
         self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
 
+        self._context_window_checkbox = QCheckBox("Override")
+        self._context_window_checkbox.setToolTip(
+            "When enabled for Ollama-backed models, sends options.num_ctx for this agent."
+        )
+        self._context_window_spin = QSpinBox()
+        self._context_window_spin.setRange(256, 1_000_000)
+        self._context_window_spin.setSingleStep(1024)
+        self._context_window_spin.setValue(8192)
+        self._context_window_spin.setSuffix(" tokens")
+        self._context_window_spin.setEnabled(False)
+        self._context_window_checkbox.toggled.connect(self._context_window_spin.setEnabled)
+
+        context_window_row = QWidget()
+        context_window_layout = QHBoxLayout(context_window_row)
+        context_window_layout.setContentsMargins(0, 0, 0, 0)
+        context_window_layout.setSpacing(8)
+        context_window_layout.addWidget(self._context_window_checkbox)
+        context_window_layout.addWidget(self._context_window_spin)
+        context_window_layout.addStretch(1)
+
         self._status_label = QLabel("")
         self._status_label.setWordWrap(True)
         self._status_label.setStyleSheet("color: palette(mid);")
@@ -138,6 +159,7 @@ class AgentEditorDock(QDockWidget):
         form.addRow("Instruction Mode", self._instruction_mode_combo)
         form.addRow("Instructions", self._instruction_edit)
         form.addRow("Temperature", self._temperature_edit)
+        form.addRow("Context Size", context_window_row)
 
         self._revert_button = QPushButton("Revert")
         self._revert_button.clicked.connect(self._revert_form)
@@ -299,6 +321,8 @@ class AgentEditorDock(QDockWidget):
         self._instruction_mode_combo.setCurrentIndex(0)
         self._instruction_edit.setPlainText("")
         self._temperature_edit.setText("")
+        self._context_window_checkbox.setChecked(False)
+        self._context_window_spin.setValue(8192)
         self._save_button.setText("Create Agent")
         self._revert_button.setText("Discard Draft")
         self._archive_button.setEnabled(False)
@@ -317,6 +341,8 @@ class AgentEditorDock(QDockWidget):
         self._instruction_mode_combo.setCurrentIndex(0 if instruction_mode == "append" else 1)
         self._instruction_edit.setPlainText(agent.instruction_text)
         self._temperature_edit.setText("" if agent.temperature is None else f"{agent.temperature:g}")
+        self._context_window_checkbox.setChecked(agent.context_window is not None)
+        self._context_window_spin.setValue(agent.context_window or 8192)
         self._save_button.setText("Save Agent")
         self._revert_button.setText("Revert")
         self._archive_button.setEnabled(not bool(agent.builtin_key))
@@ -420,6 +446,7 @@ class AgentEditorDock(QDockWidget):
             "instruction_text": self._instruction_edit.toPlainText().strip(),
             "instruction_mode": self._instruction_mode(),
             "temperature": temperature,
+            "context_window": self._context_window_spin.value() if self._context_window_checkbox.isChecked() else None,
         }
 
     def _instruction_mode(self) -> str:

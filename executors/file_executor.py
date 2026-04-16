@@ -70,9 +70,15 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
         self._repo_memory_tools = set(REPO_MEMORY_TOOL_NAMES)
         self._repo_policy = RepoMemoryControllerPolicy()
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if tool_name in self._repo_memory_tools:
-            return self._execute_repo_memory_tool(tool_name, arguments)
+            return self._execute_repo_memory_tool(tool_name, arguments, request_context=request_context)
         if tool_name == "file.read":
             return self._read_file(arguments)
         if tool_name == "file.write":
@@ -147,8 +153,29 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
             results.append(self._repo_memory.execute("reindex_repo", {"root": str(root)}))
         return results
 
-    def _execute_repo_memory_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _execute_repo_memory_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         normalized_arguments = self._normalize_repo_memory_arguments(arguments)
+        scope_id = self._repo_policy_scope_id(request_context)
+        if tool_name in {"read_file", "read_span", "get_file_hash", "reindex_file"}:
+            normalized_arguments["path"] = str(
+                self._resolve_existing_path(
+                    arguments.get("path"),
+                    label="Path",
+                )
+            )
+        if tool_name == "reindex_repo":
+            normalized_arguments["root"] = str(
+                self._resolve_existing_path(
+                    arguments.get("root"),
+                    label="Repository root",
+                )
+            )
         current_file_hash = None
         if tool_name in {"read_file", "read_span"}:
             path_text = str(normalized_arguments.get("path") or "").strip()
@@ -158,10 +185,22 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
             tool_name,
             normalized_arguments,
             current_file_hash=current_file_hash,
+            scope_id=scope_id,
         )
         result = self._repo_memory.execute(tool_name, normalized_arguments)
-        self._repo_policy.record_result(tool_name, normalized_arguments, result)
+        self._repo_policy.record_result(tool_name, normalized_arguments, result, scope_id=scope_id)
         return result
+
+    def _repo_policy_scope_id(self, request_context: dict[str, Any] | None) -> str | None:
+        if not isinstance(request_context, dict):
+            return None
+        assistant_message_id = _coerce_optional_int(request_context.get("assistant_message_id"))
+        if assistant_message_id is not None:
+            return f"assistant:{assistant_message_id}"
+        tool_request_id = _coerce_optional_int(request_context.get("id"))
+        if tool_request_id is not None:
+            return f"tool_request:{tool_request_id}"
+        return None
 
     def _normalize_repo_memory_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(arguments)
@@ -324,6 +363,13 @@ def _coerce_timeout(raw_value: object, *, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, min(resolved, 3600))
+
+
+def _coerce_optional_int(raw_value: object) -> int | None:
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_allowed_build_command(command: str) -> bool:

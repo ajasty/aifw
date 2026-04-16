@@ -20,6 +20,7 @@ The backend LLM connector is now modular. It can speak to either:
 
 - OpenAI Responses
 - Ollama `/api/chat`
+- vLLM `/v1/chat/completions`
 
 The desktop app now talks to that backend server by default. On launch it will:
 
@@ -87,23 +88,36 @@ provider:
     openai: true
     ollama: true
     external: false
+    vllm: false
   ollama:
     base_url: "http://127.0.0.1:11434"
   external:
     base_url: "http://127.0.0.1:8080"
     tool_format: "auto"
+  vllm:
+    base_url: "http://127.0.0.1:8000"
+    tool_format: "auto"
+    extra_body_json: "{\"top_k\": 40}"
 ```
 
 When multiple providers are enabled, use explicit model names such as
-`openai:gpt-5` or `ollama:qwen3:8b` for agents or defaults that should target a
-specific backend. Unqualified model names continue to use the configured
-default provider.
+`openai:gpt-5`, `ollama:qwen3:8b`, or
+`vllm:meta-llama/Llama-3.1-8B-Instruct` for agents or defaults that should
+target a specific backend. Unqualified model names continue to use the
+configured default provider.
 
 For external providers, `provider.external.tool_format` can be set to
 `openai_harmony` to enable Harmony-style tool calling for `gpt-oss`-style
 models. The default `auto` mode keeps native structured tools when the external
 provider advertises them and otherwise auto-enables Harmony tool parsing for
 `gpt-oss*` model names.
+
+For vLLM, `provider.vllm.tool_format` accepts `auto`, `native`,
+`openai_harmony`, and `xml`. The default `auto` mode prefers Harmony for
+`gpt-oss*`, XML for `nemotron*`, and native chat-completions tools otherwise.
+`provider.vllm.extra_body_json` is merged into each `/v1/chat/completions`
+request so you can pass vLLM-specific options such as guided decoding or
+sampling parameters.
 
 ## Run The Backend JSON Server
 
@@ -144,6 +158,7 @@ python3 serve_json.py --llm-provider openai
 python3 serve_json.py --llm-provider ollama --ollama-base-url http://127.0.0.1:11434
 python3 serve_json.py --llm-provider ollama --ollama-api-key YOUR_OLLAMA_API_KEY
 python3 serve_json.py --llm-provider external --external-base-url http://127.0.0.1:8080
+python3 serve_json.py --llm-provider vllm --vllm-base-url http://127.0.0.1:8000
 ```
 
 MySQL is also supported for the backend server. SQLite remains the default.

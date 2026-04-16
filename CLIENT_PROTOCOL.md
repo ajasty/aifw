@@ -19,11 +19,12 @@ The backend is the shared source of truth for:
 - global agents
 - per-conversation agent instances
 - messages
+- hidden conversation summaries
 - remote tool requests for executor clients
 - shared backend settings
 - backend-managed agent consultation
 - backend-managed cross-conversation agent handoff
-- LLM request execution through OpenAI, Ollama, or an external provider
+- LLM request execution through OpenAI, Ollama, vLLM, or an external provider
 
 The intended deployment model is:
 
@@ -116,11 +117,14 @@ The backend can now run against either:
 
 - `openai`
 - `ollama`
+- `external`
+- `vllm`
 
 Provider selection is done at backend startup, not per request.
 
-The protocol is browser-friendly now because it is plain HTTP. There is still no
-TLS or auth layer built into it today. It is intended for localhost or another
+The protocol is browser-friendly now because it is plain HTTP. The backend now
+has application-level login state and roles, but it still does not provide
+built-in transport security or TLS. It is intended for localhost or another
 trusted network boundary. If exposing it to a phone or remote machine, use a
 secure tunnel or VPN rather than opening it publicly.
 
@@ -139,7 +143,23 @@ Successful result:
 After session creation, the first event returned from `/events` is:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>"}}
+{
+  "type": "event",
+  "event": "server.ready",
+  "data": {
+    "client_id": "<server-generated-id>",
+    "authenticated": false,
+    "guest": false,
+    "auth_required": true,
+    "no_auth": false,
+    "sqlite_allow_all_logins": false,
+    "user_id": null,
+    "login_name": "",
+    "display_name": "",
+    "user_role": "",
+    "user": null
+  }
+}
 ```
 
 The client must include `X-Workspace-Client-ID: <client-id>` on `POST /rpc`
@@ -306,6 +326,27 @@ All dates are string timestamps as stored by the backend.
 - `category`
 - `conversation`
 
+### `User`
+
+```json
+{
+  "id": 3,
+  "login_name": "builder",
+  "display_name": "Builder",
+  "role": "executor",
+  "disabled": false,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+`role` is one of:
+
+- `admin`
+- `executor`
+- `guest`
+- `user`
+
 ### `WorkspaceBrowseEntry`
 
 Direct child entry returned by `workspace.list`.
@@ -451,6 +492,36 @@ Notes:
 - `complete`
 - `streaming`
 - `error`
+
+### `ConversationSummary`
+
+Returned inside `conversation.get_snapshot` as `summary` when a stored hidden
+summary is available.
+
+```json
+{
+  "id": 9,
+  "conversation_id": 100,
+  "summary_markdown": "Durable compact state for future prompts.",
+  "through_message_id": 240,
+  "created_by_agent_id": 4,
+  "created_by_agent_name": "summarizer",
+  "status": "complete",
+  "error_text": null,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+Notes:
+
+- summaries are not visible chat messages
+- the backend sends the latest complete summary plus messages newer than
+  `through_message_id` when constructing future model prompts
+- summary-backed prompts do not continue OpenAI remote response threads, so the
+  compacted prompt is authoritative
+- `status = "error"` rows are persisted for diagnostics but are not used as the
+  active prompt summary
 
 ### `CategorySettings`
 
@@ -646,7 +717,11 @@ Returns shared backend settings:
   "resolved_api_key": "",
   "admin_api_key": "",
   "resolved_admin_api_key": "",
-  "user_display_name": "User",
+  "authenticated_user_id": 3,
+  "login_name": "builder",
+  "user_display_name": "Builder",
+  "user_role": "executor",
+  "can_manage_global_settings": false,
   "agent_instructions": "",
   "default_model": "gpt-5",
   "default_response_profile": "balanced",
@@ -668,10 +743,126 @@ Returns shared backend settings:
 }
 ```
 
+Notes:
+
+- `authenticated_user_id` is `null` when no logged-in user is attached to the
+  session
+- `user_role` is the backend-authoritative role for the current session
+- `can_manage_global_settings` is currently `true` only for `admin`
+
+### `auth.status`
+
+Returns the current authentication state for the client session.
+
+Result:
+
+```json
+{
+  "authenticated": true,
+  "guest": false,
+  "auth_required": true,
+  "no_auth": false,
+  "sqlite_allow_all_logins": false,
+  "user_id": 3,
+  "login_name": "builder",
+  "display_name": "Builder",
+  "user_role": "executor",
+  "user": {
+    "id": 3,
+    "login_name": "builder",
+    "display_name": "Builder",
+    "role": "executor",
+    "disabled": false,
+    "created_at": "...",
+    "updated_at": "..."
+  }
+}
+```
+
+Meaning:
+
+- `authenticated = true` means a non-guest backend user is attached
+- `guest = true` means the session is running under guest access
+- `auth_required` is `false` only when the backend is running in a guest/noauth
+  mode
+- `sqlite_allow_all_logins` is a SQLite-only convenience mode where unknown
+  login names can be auto-created server-side
+
+### `auth.login`
+
+Authenticates the current client session as a backend user.
+
+Params:
+
+```json
+{
+  "login_name": "builder",
+  "password": "secret"
+}
+```
+
+Result:
+
+```json
+{
+  "authenticated": true,
+  "guest": false,
+  "auth_required": true,
+  "no_auth": false,
+  "sqlite_allow_all_logins": false,
+  "user_id": 3,
+  "login_name": "builder",
+  "display_name": "Builder",
+  "user_role": "executor",
+  "user": {
+    "id": 3,
+    "login_name": "builder",
+    "display_name": "Builder",
+    "role": "executor",
+    "disabled": false,
+    "created_at": "...",
+    "updated_at": "..."
+  },
+  "settings": {
+    "...": "current settings snapshot for that user"
+  }
+}
+```
+
+Notes:
+
+- the backend is authoritative for `display_name` and `user_role`
+- on SQLite with `sqlite_allow_all_logins`, `password` may be blank and an
+  unknown login name may be auto-created
+- normal authenticated roles are `admin`, `user`, and `executor`
+
+### `auth.logout`
+
+Logs out the current client session.
+
+Result:
+
+- when the backend is running with `--noauth`, logout falls back to a new guest
+  session
+- otherwise the session returns to an unauthenticated state
+
+The returned payload has the same shape as `auth.status` plus a refreshed
+`settings` snapshot.
+
 ### `executor.register`
 
 Marks the current client session as an executor-capable client. This is separate from
 normal UI clients.
+
+Authentication rules:
+
+- when backend auth is enabled, the session must already be logged in as an
+  `executor` or `admin` account
+- normal `user` accounts cannot register executors
+- when the backend runs with `--noauth`, guest sessions may still register
+  executors
+- the shared headless executor CLI now performs `auth.status` and optionally
+  `auth.login` before calling `executor.register`
 
 Params:
 
@@ -1233,6 +1424,7 @@ Result:
   "tree_node": TreeNode,
   "path": [TreeNode, ...],
   "messages": [Message, ...],
+  "summary": ConversationSummary,
   "effective_config": EffectiveConversationConfig,
   "token_usage": ConversationTokenUsageSummary,
   "agents": [Agent, ...],
@@ -1244,6 +1436,8 @@ Result:
 ```
 
 This is the main canonical fetch for a chat screen.
+
+`summary` is `null` until a hidden chat summary has been generated.
 
 ### `conversation.get_state_token`
 
@@ -1704,6 +1898,73 @@ Immediate result:
 
 Followed by the same async `chat.*` events as `chat.send`.
 
+### `chat.summarize_agent`
+
+Manually ask a specific agent already present in the conversation roster to
+summarize its own work in the current conversation. This does not persist a new
+human message; it creates a streaming assistant message from the selected agent
+using summary-mode instructions. Backend executor tools are not exposed for this
+summary turn.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "agent_id": 2
+}
+```
+
+Immediate result:
+
+```json
+{
+  "stream_id": "stream-uuid",
+  "conversation_id": 100,
+  "assistant_message_id": 201,
+  "assistant_message": Message,
+  "effective_config": EffectiveConversationConfig
+}
+```
+
+Followed by the same async `chat.*` events as `chat.send`.
+
+### `chat.generate_summary`
+
+Generate a hidden conversation-level summary using the global agent named
+`summarizer`. The summarizer agent does not need to be in the conversation
+roster. The call starts a background job, does not create a visible message, and
+stores the returned summary for future prompt compaction.
+
+Params:
+
+```json
+{
+  "conversation_id": 100
+}
+```
+
+Immediate result:
+
+```json
+{
+  "status": "started",
+  "summary_job_id": "job-uuid",
+  "conversation_id": 100,
+  "through_message_id": 240,
+  "effective_config": EffectiveConversationConfig
+}
+```
+
+If a summary job is already running for the conversation, `status` is
+`"already_running"` and the existing `summary_job_id` is returned.
+
+Broadcasts:
+
+- `conversation.changed` with `reason = "summary_started"`
+- `conversation.changed` with `reason = "summary_updated"` when the summary is stored
+- `conversation.changed` with `reason = "summary_failed"` if generation fails
+
 ### `chat.stop`
 
 Params:
@@ -2042,6 +2303,9 @@ Current reason:
 - `participants_updated`
 - `executors_updated`
 - `agent_addressed`
+- `summary_started`
+- `summary_updated`
+- `summary_failed`
 - `stream_delta`
 - `tool_result`
 
@@ -2256,11 +2520,29 @@ External provider tool behavior:
   - `auto`
   - `native`
   - `openai_harmony`
+  - `xml`
 - `auto` keeps native structured tools when the external provider advertises
   them and otherwise auto-enables Harmony tool parsing for `gpt-oss*` model
-  names
+  names, plus XML tool parsing for `nemotron*` model names
 - Harmony mode decorates tool specs with `functions.<tool_name>` recipients and
   accepts Harmony-formatted tool calls in assistant text
+
+vLLM provider behavior:
+
+- the backend uses vLLM's `/v1/chat/completions` API directly
+- `previous_response_id` is not used
+- response retrieval is not available
+- reasoning-effort features are not currently emulated
+- `provider.vllm.tool_format` / `--vllm-tool-format` accepts:
+  - `auto`
+  - `native`
+  - `openai_harmony`
+  - `xml`
+- `auto` prefers Harmony parsing for `gpt-oss*`, XML parsing for `nemotron*`,
+  and native structured tools otherwise
+- `provider.vllm.extra_body_json` / `--vllm-extra-body-json` is merged into each
+  chat-completions request for vLLM-specific sampling or guided-decoding
+  options
 
 ## Client Recommendations
 

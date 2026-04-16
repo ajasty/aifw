@@ -90,6 +90,24 @@ class FileExecutorTests(unittest.TestCase):
         self.assertEqual(result["returncode"], 0)
         self.assertEqual(result["command"], "make")
 
+    def test_file_list_suggests_repo_rooted_path_for_missing_absolute_path(self) -> None:
+        repo_parent = self.root / "jsondb"
+        repo_root = repo_parent / "jsondb"
+        include_dir = repo_root / "include"
+        include_dir.mkdir(parents=True)
+        runner = FileExecutorToolRunner(
+            roots=[str(repo_root)],
+            unsafe_full_access=False,
+            default_root=repo_root,
+        )
+        self.addCleanup(runner.close)
+
+        wrong_path = repo_parent / "include"
+        with self.assertRaises(RuntimeError) as exc_info:
+            runner.execute("file.list", {"path": str(wrong_path)})
+
+        self.assertIn(f"Did you mean: {include_dir}", str(exc_info.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

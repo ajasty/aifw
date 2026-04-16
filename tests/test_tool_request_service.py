@@ -153,6 +153,20 @@ class ToolRequestServiceTests(unittest.TestCase):
 
         self.assertFalse(self.service.executor_supports_tool(registration, "git.exec"))
         self.assertFalse(self.service.executor_supports_tool(registration, "build.exec"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "email.list_messages"))
+
+    def test_email_tools_must_be_explicitly_advertised(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="executor-1",
+            name="mail",
+            allowed_roots=[],
+            target_node_id=31,
+            unsafe_full_access=False,
+            supported_tools=["email.list_messages"],
+        )
+
+        self.assertTrue(self.service.executor_supports_tool(registration, "email.list_messages"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "email.read_message"))
 
     def test_global_executor_matches_conversation_when_not_disabled(self) -> None:
         registration = ExecutorRegistration(

@@ -20,7 +20,10 @@ class SettingsDialog(QDialog):
         *,
         api_key: str,
         admin_api_key: str,
+        login_name: str,
         user_display_name: str,
+        user_role: str,
+        can_manage_global_settings: bool,
         agent_instructions: str,
         model: str,
         default_response_profile: str | None,
@@ -46,8 +49,10 @@ class SettingsDialog(QDialog):
         self._admin_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._admin_api_key_edit.setPlaceholderText("Optional admin key for usage/cost metrics")
 
-        self._user_display_name_edit = QLineEdit(user_display_name)
-        self._user_display_name_edit.setPlaceholderText("How agents should refer to you")
+        account_label = user_display_name.strip() or login_name.strip() or "Guest"
+        role_label = user_role.strip() or "user"
+        self._account_label = QLabel(f"{account_label} ({role_label})")
+        self._account_label.setToolTip(login_name.strip() or account_label)
 
         self._agent_instructions_edit = QPlainTextEdit(agent_instructions)
         self._agent_instructions_edit.setPlaceholderText("Optional global instructions prepended to agent responses in opted-in conversations")
@@ -99,10 +104,16 @@ class SettingsDialog(QDialog):
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
 
+        if not can_manage_global_settings:
+            note.setText(
+                "You are signed in without admin privileges. Account identity is managed by the backend, "
+                "and only admin accounts can change backend-global API keys and defaults here."
+            )
+
         form = QFormLayout()
+        form.addRow("Signed In As", self._account_label)
         form.addRow("OpenAI API Key", self._api_key_edit)
         form.addRow("Usage / Admin API Key", self._admin_api_key_edit)
-        form.addRow("Your Name", self._user_display_name_edit)
         form.addRow("Agent Instructions", self._agent_instructions_edit)
         form.addRow("Default Model", self._model_combo)
         form.addRow("Response Profile", self._response_profile_combo)
@@ -123,14 +134,26 @@ class SettingsDialog(QDialog):
         layout.addWidget(note)
         layout.addWidget(buttons)
 
+        if not can_manage_global_settings:
+            for widget in (
+                self._api_key_edit,
+                self._admin_api_key_edit,
+                self._agent_instructions_edit,
+                self._model_combo,
+                self._response_profile_combo,
+                self._reasoning_effort_combo,
+                self._instruction_edit,
+                self._temperature_edit,
+                self._inherit_checkbox,
+                self._auto_title_checkbox,
+            ):
+                widget.setEnabled(False)
+
     def api_key(self) -> str:
         return self._api_key_edit.text().strip()
 
     def admin_api_key(self) -> str:
         return self._admin_api_key_edit.text().strip()
-
-    def user_display_name(self) -> str:
-        return self._user_display_name_edit.text().strip() or "User"
 
     def agent_instructions(self) -> str:
         return self._agent_instructions_edit.toPlainText().strip()

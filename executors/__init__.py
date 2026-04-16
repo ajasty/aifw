@@ -17,6 +17,23 @@ from .openauth import (
     OpenAuthTimeoutError,
     OpenAuthTokenSet,
 )
+from .tool_support import (
+    OPENAI_HARMONY_TOOL_FORMAT,
+    ProviderFunctionTool,
+    XML_TOOL_FORMAT,
+    decorate_tools_for_transport,
+    extract_harmony_tool_calls,
+    extract_xml_tool_calls,
+    extract_xml_tool_calls_with_leading_text,
+    harmony_name_by_tool_name,
+    is_nemotron_model,
+    preferred_tool_format_for_model,
+    render_tool_format_guidance,
+    render_xml_tool_calling_guidance,
+    tool_to_canonical_payload,
+    tool_to_function_call_payload,
+    tool_to_openai_responses_payload,
+)
 
 
 __all__ = [
@@ -39,5 +56,20 @@ __all__ = [
     "OpenAuthStateMismatchError",
     "OpenAuthTimeoutError",
     "OpenAuthTokenSet",
+    "OPENAI_HARMONY_TOOL_FORMAT",
+    "ProviderFunctionTool",
+    "XML_TOOL_FORMAT",
+    "decorate_tools_for_transport",
+    "extract_harmony_tool_calls",
+    "extract_xml_tool_calls",
+    "extract_xml_tool_calls_with_leading_text",
+    "harmony_name_by_tool_name",
+    "is_nemotron_model",
     "main",
+    "preferred_tool_format_for_model",
+    "render_tool_format_guidance",
+    "render_xml_tool_calling_guidance",
+    "tool_to_canonical_payload",
+    "tool_to_function_call_payload",
+    "tool_to_openai_responses_payload",
 ]

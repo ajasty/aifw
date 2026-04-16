@@ -15,12 +15,10 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
+from executors.tool_support import MEMORY_TOOL_DEFINITIONS
 
 
-MEMORY_TOOL_NAMES = [
-    "memory.lookup",
-    "memory.write",
-]
+MEMORY_TOOL_NAMES = [tool.name for tool in MEMORY_TOOL_DEFINITIONS]
 
 
 @dataclass(slots=True)
@@ -54,7 +52,14 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
         allowed_roots = self.allowed_roots()
         self._memory_root = allowed_roots[0] if allowed_roots else self.default_root()
 
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        request_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        del request_context
         if tool_name == "memory.lookup":
             return self._memory_lookup(arguments)
         if tool_name == "memory.write":

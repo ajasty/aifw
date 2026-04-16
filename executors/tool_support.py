@@ -1,0 +1,1105 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
+import json
+import re
+from typing import Any
+
+
+OPENAI_HARMONY_TOOL_FORMAT = "openai_harmony"
+XML_TOOL_FORMAT = "xml"
+_COMPACT_SCHEMA_DROP_KEYS = frozenset({"description", "default", "examples", "title"})
+_COMPACT_TOOL_DESCRIPTIONS = {
+    "web_search": "Search current web results.",
+    "web_fetch": "Fetch URL content.",
+    "agent.consult": "Ask another participant privately; target_agent must match enum.",
+    "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
+    "agent.address": "Send task to an agent in another conversation.",
+    "file.read": "Read UTF-8 file.",
+    "file.write": "Write full file content.",
+    "file.mkdir": "Create directory.",
+    "file.move": "Move or rename path.",
+    "file.patch": "Apply patch text to file.",
+    "file.list": "List directory.",
+    "file.find": "Find paths by name/glob.",
+    "file.classify": "Classify path type.",
+    "file.stat": "Get path metadata.",
+    "file.search_text": "Search text in files.",
+    "document.read": "Read supported document.",
+    "git.exec": "Run git argv, no shell.",
+    "build.exec": "Run whitelisted build argv.",
+    "email.check_connection": "Check mail connection.",
+    "email.list_mailboxes": "List mailboxes.",
+    "email.list_messages": "List mailbox messages.",
+    "email.read_message": "Read email message.",
+    "email.read_attachment": "Read email attachment.",
+    "email.delete_messages": "Delete message UIDs.",
+    "email.copy_messages": "Copy message UIDs.",
+    "email.move_messages": "Move message UIDs.",
+    "email.write_message": "Send email.",
+    "email.create_mailbox": "Create mailbox.",
+    "email.rename_mailbox": "Rename mailbox.",
+    "email.delete_mailbox": "Delete mailbox.",
+    "memory.lookup": "Search stored memories.",
+    "memory.write": "Write memory note.",
+    "browser.get_url": "Get browser URL.",
+    "browser.set_url": "Set browser URL.",
+    "shell.exec": "Run unsafe shell command.",
+    "repo_map": "Find likely files/symbols for query.",
+    "symbol_lookup": "Find declarations/definitions by symbol name.",
+    "search_code_lexical": "Ripgrep text/code search.",
+    "expand_neighbors": "Expand symbol graph neighbors.",
+    "memory_lookup": "Search repository memory notes.",
+    "read_span": "Read path lines start_line through end_line.",
+    "read_file": "Full file read only. No line args; use read_span for line ranges.",
+    "write_memory_note": "Write repository memory note.",
+    "get_file_hash": "Hash file for staleness.",
+    "reindex_file": "Reindex one file.",
+    "reindex_repo": "Reindex repository root.",
+}
+
+
+@dataclass(slots=True, frozen=True)
+class ProviderFunctionTool:
+    name: str
+    description: str
+    parameters_json_schema: dict[str, Any]
+    openai_responses_type: str | None = None
+    harmony_name: str | None = None
+
+
+def tool_to_canonical_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "parameters_json_schema": deepcopy(tool.parameters_json_schema),
+    }
+
+
+def tool_to_openai_responses_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
+    if tool.openai_responses_type:
+        return {"type": tool.openai_responses_type}
+    return {
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": deepcopy(tool.parameters_json_schema),
+    }
+
+
+def tool_to_function_call_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": deepcopy(tool.parameters_json_schema),
+        },
+    }
+
+
+def tool_to_compact_function_call_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": compact_tool_description(tool.name, tool.description),
+            "parameters": compact_json_schema(tool.parameters_json_schema),
+        },
+    }
+
+
+def tool_to_compact_canonical_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
+    return {
+        "name": tool.name,
+        "description": compact_tool_description(tool.name, tool.description),
+        "parameters_json_schema": compact_json_schema(tool.parameters_json_schema),
+    }
+
+
+def compact_tool_description(tool_name: str, description: str) -> str:
+    normalized_name = str(tool_name or "").strip()
+    override = _COMPACT_TOOL_DESCRIPTIONS.get(normalized_name)
+    if override is not None:
+        return override
+    text = " ".join(str(description or "").strip().split())
+    if not text:
+        return ""
+    first_sentence = text.split(". ", 1)[0].rstrip(".")
+    return first_sentence[:96].rstrip()
+
+
+def compact_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    return _compact_schema_value(schema)
+
+
+def _compact_schema_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        compacted: dict[str, Any] = {}
+        for key, nested in value.items():
+            if key in _COMPACT_SCHEMA_DROP_KEYS:
+                continue
+            compacted[str(key)] = _compact_schema_value(nested)
+        return compacted
+    if isinstance(value, list):
+        return [_compact_schema_value(item) for item in value]
+    return deepcopy(value)
+
+
+def decorate_tools_for_transport(
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+    *,
+    tool_format: str,
+) -> list[dict[str, Any]]:
+    payloads = [_canonical_payload_from_any(tool) for tool in tools]
+    if tool_format == XML_TOOL_FORMAT:
+        decorated: list[dict[str, Any]] = []
+        for payload in payloads:
+            updated = dict(payload)
+            updated["xml_schema"] = _render_xml_tool_definition(payload)
+            decorated.append(updated)
+        return decorated
+    if tool_format != OPENAI_HARMONY_TOOL_FORMAT:
+        return payloads
+    assigned = harmony_name_by_tool_name(tools)
+    decorated: list[dict[str, Any]] = []
+    for payload in payloads:
+        tool_name = str(payload.get("name") or "").strip()
+        harmony_name = assigned.get(tool_name)
+        updated = dict(payload)
+        if harmony_name:
+            updated["harmony_name"] = harmony_name
+            updated["namespace"] = "functions"
+            updated["recipient"] = f"functions.{harmony_name}"
+        decorated.append(updated)
+    return decorated
+
+
+def harmony_name_by_tool_name(
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+) -> dict[str, str]:
+    assigned: dict[str, str] = {}
+    used: set[str] = set()
+    for tool in tools:
+        tool_name = _tool_name(tool)
+        if not tool_name:
+            continue
+        preferred = _tool_harmony_name(tool)
+        candidate = preferred or _make_harmony_tool_name(tool_name)
+        unique = candidate
+        suffix = 2
+        while unique in used:
+            unique = f"{candidate}_{suffix}"
+            suffix += 1
+        used.add(unique)
+        assigned[tool_name] = unique
+    return assigned
+
+
+def extract_harmony_tool_calls(
+    text: str,
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+) -> list[tuple[str, dict[str, Any]]]:
+    normalized = str(text or "").strip()
+    if not normalized:
+        return []
+    tool_name_by_harmony_name = {
+        harmony_name: tool_name
+        for tool_name, harmony_name in harmony_name_by_tool_name(tools).items()
+    }
+    known_tool_names = {_tool_name(tool) for tool in tools}
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for match in _HARMONY_TOOL_CALL_RE.finditer(normalized):
+        recipient = str(match.group("recipient") or "").strip()
+        harmony_name = recipient.removeprefix("functions.").strip()
+        tool_name = tool_name_by_harmony_name.get(harmony_name)
+        if not tool_name and harmony_name in known_tool_names:
+            tool_name = harmony_name
+        if not tool_name:
+            continue
+        raw_arguments = str(match.group("body") or "").strip()
+        try:
+            parsed_arguments = json.loads(raw_arguments) if raw_arguments else {}
+        except json.JSONDecodeError:
+            parsed_arguments = {}
+        arguments = dict(parsed_arguments) if isinstance(parsed_arguments, dict) else {}
+        calls.append((tool_name, arguments))
+    return calls
+
+
+def preferred_tool_format_for_model(model: str) -> str | None:
+    normalized = str(model or "").strip().lower()
+    if not normalized:
+        return None
+    if "gpt-oss" in normalized:
+        return OPENAI_HARMONY_TOOL_FORMAT
+    if is_nemotron_model(normalized):
+        return XML_TOOL_FORMAT
+    return None
+
+
+def is_nemotron_model(model: str) -> bool:
+    normalized = str(model or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized.startswith("nemotron"):
+        return True
+    return any(part.startswith("nemotron") for part in re.split(r"[/:\s]+", normalized) if part)
+
+
+def extract_xml_tool_calls(
+    text: str,
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    _leading_text, calls = extract_xml_tool_calls_with_leading_text(text, tools)
+    return calls
+
+
+def extract_xml_tool_calls_with_leading_text(
+    text: str,
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]] | None = None,
+) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+    normalized = str(text or "")
+    matches = list(_XML_TOOL_CALL_BLOCK_RE.finditer(normalized))
+    if not matches:
+        return normalized, []
+    allowed_tool_names = {_tool_name(tool) for tool in tools} if tools is not None else None
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for match in matches:
+        function_name = str(match.group("name") or "").strip()
+        if not function_name:
+            continue
+        if allowed_tool_names is not None and function_name not in allowed_tool_names:
+            continue
+        body = str(match.group("body") or "")
+        arguments: dict[str, Any] = {}
+        for parameter_match in _XML_TOOL_PARAMETER_RE.finditer(body):
+            parameter_name = str(parameter_match.group("name") or "").strip()
+            if not parameter_name:
+                continue
+            raw_value = str(parameter_match.group("value") or "").strip()
+            arguments[parameter_name] = _coerce_xml_tool_argument(raw_value)
+        calls.append((function_name, arguments))
+    leading_content = normalized[: matches[0].start()].strip()
+    return leading_content, calls
+
+
+def render_tool_format_guidance(
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+    *,
+    tool_format: str | None,
+) -> str:
+    if tool_format == OPENAI_HARMONY_TOOL_FORMAT:
+        return render_harmony_tool_calling_guidance(tools)
+    if tool_format == XML_TOOL_FORMAT:
+        return render_xml_tool_calling_guidance(tools)
+    return ""
+
+
+def render_harmony_tool_calling_guidance(
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+) -> str:
+    payloads = [_canonical_payload_from_any(tool) for tool in tools if _tool_name(tool)]
+    if not payloads:
+        return ""
+    harmony_names = harmony_name_by_tool_name(payloads)
+    lines = [
+        "Harmony tool calling is enabled for this model.",
+        "When you need a tool, emit exactly:",
+        "<|channel|>commentary to=functions.TOOL_NAME <|constrain|>json",
+        "<|message|>{\"arg\":\"value\"}<|call|>",
+        "Use only the function recipients and canonical tool names listed below.",
+        "Whitelisted tools:",
+    ]
+    for payload in payloads:
+        tool_name = str(payload.get("name") or "").strip()
+        if not tool_name:
+            continue
+        harmony_name = harmony_names.get(tool_name, tool_name)
+        detail = _render_xml_tool_summary(payload).removeprefix(f"- {tool_name}:").strip()
+        lines.append(f"- functions.{harmony_name} -> {tool_name}: {detail}".rstrip(": ").strip())
+    return "\n".join(line for line in lines if line.strip())
+
+
+def render_xml_tool_calling_guidance(
+    tools: Sequence[ProviderFunctionTool | Mapping[str, Any]],
+) -> str:
+    payloads = [_canonical_payload_from_any(tool) for tool in tools if _tool_name(tool)]
+    if not payloads:
+        return ""
+    lines = [
+        "XML tool calling is enabled for this model.",
+        "When you need a tool, emit exactly:",
+        "<tool_call>",
+        "<function=TOOL_NAME>",
+        "<parameter=ARG_NAME>JSON_VALUE</parameter>",
+        "</function>",
+        "</tool_call>",
+        (
+            "Use only the whitelisted tool names and parameter names below. "
+            "Omit parameters you are not using. Encode arrays, objects, booleans, numbers, and null as JSON inside the parameter tag."
+        ),
+        "Whitelisted tools:",
+    ]
+    lines.extend(_render_xml_tool_summary(payload) for payload in payloads)
+    return "\n".join(line for line in lines if line.strip())
+
+
+FILE_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="file.read",
+        description="Read a UTF-8 text file from a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "File path to read."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.write",
+        description="Write text or base64-decoded bytes to a file on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path", "content"],
+            "properties": {
+                "path": {"type": "string", "description": "Target file path."},
+                "content": {
+                    "type": "string",
+                    "description": "Full replacement content, as UTF-8 text or base64 data.",
+                },
+                "encoding": {
+                    "type": "string",
+                    "description": "Content encoding. Use 'utf-8' for text or 'base64' for binary uploads.",
+                    "enum": ["utf-8", "base64"],
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.mkdir",
+        description="Create a directory on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Directory path to create."},
+                "parents": {
+                    "type": "boolean",
+                    "description": "Create parent directories as needed. Defaults to true.",
+                },
+                "exist_ok": {
+                    "type": "boolean",
+                    "description": "Do not fail if the directory already exists. Defaults to true.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.move",
+        description="Move or rename a file or directory on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["old_path", "new_path"],
+            "properties": {
+                "old_path": {
+                    "type": "string",
+                    "description": "Existing source path to move or rename.",
+                },
+                "new_path": {
+                    "type": "string",
+                    "description": "Destination path after the move or rename.",
+                },
+                "create_parent": {
+                    "type": "boolean",
+                    "description": "Create destination parent directories as needed. Defaults to true.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace an existing destination file when true.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.patch",
+        description="Apply a textual patch to a file on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path", "patch"],
+            "properties": {
+                "path": {"type": "string", "description": "Target file path."},
+                "patch": {"type": "string", "description": "Patch text to apply."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.list",
+        description="List files or directories under a path on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Directory or file path to inspect."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.find",
+        description="Find files or directories by name under a path on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Directory or file path to search under."},
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring to match in names or relative paths.",
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional glob pattern such as '*.pdf' or 'drivers/*hwmon*'.",
+                },
+                "limit": {"type": "integer", "description": "Maximum number of matches to return."},
+                "include_directories": {
+                    "type": "boolean",
+                    "description": "Whether to include directory matches in addition to files.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.classify",
+        description="Classify a file or directory on a connected executor, similar to the unix file command.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Path to classify."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.stat",
+        description="Return file or directory metadata for a path on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Path to inspect."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="file.search_text",
+        description="Search for plain text within files on a connected executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path", "query"],
+            "properties": {
+                "path": {"type": "string", "description": "Base file or directory path to search."},
+                "query": {"type": "string", "description": "Plain text query to search for."},
+            },
+        },
+    ),
+)
+
+DOCUMENT_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="document.read",
+        description=(
+            "Read a supported document from a connected document executor and return structured data. "
+            "Supports PDF, DOC(X), PPT(X), XLS(X), and common image formats when the executor has a compatible parser."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Document path to read."},
+            },
+        },
+    ),
+)
+
+GIT_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="git.exec",
+        description=(
+            "Run a git command on a connected executor that was started with --enable git. "
+            "This uses direct argv execution, not a shell."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["argv"],
+            "properties": {
+                "argv": {
+                    "type": "array",
+                    "description": "Git arguments, for example ['status', '--short'] or ['diff', '--stat'].",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "cwd": {"type": "string", "description": "Optional working directory for the git command."},
+                "timeout_seconds": {"type": "integer", "description": "Optional timeout for the command."},
+            },
+        },
+    ),
+)
+
+BUILD_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="build.exec",
+        description=(
+            "Run a whitelisted build command on a connected executor that was started with --enable build. "
+            "Allowed commands include make, cmake, ctest, ninja, meson, mvn, gradle, bazel, pants, and approved local wrappers."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["argv"],
+            "properties": {
+                "argv": {
+                    "type": "array",
+                    "description": "Command argv, for example ['make', 'test'] or ['./gradlew', 'build'].",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "cwd": {"type": "string", "description": "Optional working directory for the build command."},
+                "timeout_seconds": {"type": "integer", "description": "Optional timeout for the command."},
+            },
+        },
+    ),
+)
+
+EMAIL_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="email.check_connection",
+        description="Check IMAP/SMTP connectivity and account defaults on a connected email executor.",
+        parameters_json_schema={"type": "object", "properties": {}},
+    ),
+    ProviderFunctionTool(
+        name="email.list_mailboxes",
+        description="List mailboxes or folders from a connected email executor.",
+        parameters_json_schema={"type": "object", "properties": {}},
+    ),
+    ProviderFunctionTool(
+        name="email.list_messages",
+        description="List messages from a mailbox on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "mailbox": {"type": "string", "description": "Mailbox to read from. Defaults to INBOX."},
+                "limit": {"type": "integer", "description": "Maximum number of messages to return."},
+                "search": {
+                    "type": "string",
+                    "description": "Raw IMAP search query, for example ALL or UNSEEN.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.read_message",
+        description="Read message headers, body, and attachment metadata from a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["uid"],
+            "properties": {
+                "mailbox": {
+                    "type": "string",
+                    "description": "Mailbox containing the message. Defaults to INBOX.",
+                },
+                "uid": {"type": "string", "description": "IMAP UID of the message to read."},
+                "body_limit_chars": {
+                    "type": "integer",
+                    "description": "Maximum body characters to return per body variant.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.read_attachment",
+        description="Read one attachment from a message on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["uid"],
+            "properties": {
+                "mailbox": {
+                    "type": "string",
+                    "description": "Mailbox containing the message. Defaults to INBOX.",
+                },
+                "uid": {
+                    "type": "string",
+                    "description": "IMAP UID of the message containing the attachment.",
+                },
+                "attachment_index": {"type": "integer", "description": "Zero-based attachment index."},
+                "attachment_filename": {
+                    "type": "string",
+                    "description": "Attachment filename to select.",
+                },
+                "decode_text": {
+                    "type": "boolean",
+                    "description": "Decode text attachments as text when true.",
+                },
+                "max_bytes": {"type": "integer", "description": "Maximum attachment bytes to return."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.delete_messages",
+        description="Delete one or more messages from a mailbox on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "mailbox": {
+                    "type": "string",
+                    "description": "Mailbox containing the messages. Defaults to INBOX.",
+                },
+                "uid": {"type": "string", "description": "Single IMAP UID to delete."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to delete. May be an array or comma-separated string.",
+                },
+                "expunge": {
+                    "type": "boolean",
+                    "description": "Expunge immediately after marking deleted. Defaults to true.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.copy_messages",
+        description="Copy one or more messages from one mailbox to another on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["destination_mailbox"],
+            "properties": {
+                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
+                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
+                "uid": {"type": "string", "description": "Single IMAP UID to copy."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to copy. May be an array or comma-separated string.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.move_messages",
+        description="Move one or more messages from one mailbox to another on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["destination_mailbox"],
+            "properties": {
+                "source_mailbox": {"type": "string", "description": "Source mailbox. Defaults to INBOX."},
+                "destination_mailbox": {"type": "string", "description": "Destination mailbox."},
+                "uid": {"type": "string", "description": "Single IMAP UID to move."},
+                "uids": {
+                    "type": ["array", "string"],
+                    "description": "One or more IMAP UIDs to move. May be an array or comma-separated string.",
+                },
+            },
+            "anyOf": [{"required": ["uid"]}, {"required": ["uids"]}],
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.write_message",
+        description="Send an email through a connected email executor using SMTP.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["to", "subject"],
+            "properties": {
+                "to": {
+                    "type": ["array", "string"],
+                    "description": "Recipient or recipient list for the To field.",
+                },
+                "cc": {"type": ["array", "string"], "description": "Optional CC recipients."},
+                "bcc": {"type": ["array", "string"], "description": "Optional BCC recipients."},
+                "subject": {"type": "string", "description": "Message subject."},
+                "text_body": {"type": "string", "description": "Plain-text body."},
+                "html_body": {"type": "string", "description": "Optional HTML body."},
+                "from_email": {
+                    "type": "string",
+                    "description": "Optional override for the From email address.",
+                },
+                "from_name": {
+                    "type": "string",
+                    "description": "Optional override for the From display name.",
+                },
+                "save_copy": {
+                    "type": "boolean",
+                    "description": "Whether to append a copy to the configured sent mailbox.",
+                },
+                "attachments": {
+                    "type": "array",
+                    "description": "Optional base64 attachments.",
+                    "items": {
+                        "type": "object",
+                        "required": ["filename", "content_base64"],
+                        "properties": {
+                            "filename": {"type": "string"},
+                            "content_base64": {"type": "string"},
+                            "content_type": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.create_mailbox",
+        description="Create a mailbox or folder on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["mailbox"],
+            "properties": {"mailbox": {"type": "string", "description": "Mailbox name to create."}},
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.rename_mailbox",
+        description="Rename a mailbox or folder on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["old_mailbox", "new_mailbox"],
+            "properties": {
+                "old_mailbox": {"type": "string", "description": "Existing mailbox name."},
+                "new_mailbox": {"type": "string", "description": "New mailbox name."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="email.delete_mailbox",
+        description="Delete a mailbox or folder on a connected email executor.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["mailbox"],
+            "properties": {"mailbox": {"type": "string", "description": "Mailbox name to delete."}},
+        },
+    ),
+)
+EMAIL_TOOL_NAMES = tuple(tool.name for tool in EMAIL_TOOL_DEFINITIONS)
+
+MEMORY_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="memory.lookup",
+        description="Search category-scoped memories from a connected memory executor.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Text to search in available memories. Leave empty for recent memories.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of memories to return.",
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="memory.write",
+        description="Write a structured memory note for the current category or its parent category.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["summary"],
+            "properties": {
+                "summary": {"type": "string", "description": "Short memory summary to save."},
+                "facts": {
+                    "type": "array",
+                    "description": "Optional concrete facts to store with the memory.",
+                    "items": {"type": "string"},
+                },
+                "confidence": {
+                    "type": "number",
+                    "description": "Optional confidence score between 0 and 1.",
+                },
+                "scope": {
+                    "type": "string",
+                    "description": "Where to write the memory relative to the current conversation category.",
+                    "enum": ["current_category", "parent_category"],
+                },
+            },
+        },
+    ),
+)
+
+BROWSER_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="browser.get_url",
+        description="Return the current page URL from a connected browser executor.",
+        parameters_json_schema={"type": "object", "properties": {}},
+    ),
+    ProviderFunctionTool(
+        name="browser.set_url",
+        description="Navigate a connected browser executor to a URL.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": {"type": "string", "description": "Destination URL to open in the browser."},
+            },
+        },
+    ),
+)
+
+SHELL_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="shell.exec",
+        description=(
+            "Run a shell command on a connected unsafe executor. "
+            "Use only when file tools are insufficient and a concrete shell action is required."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute with bash -lc on the executor machine.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory for the command.",
+                },
+            },
+        },
+    ),
+)
+
+WEB_SEARCH_TOOL = ProviderFunctionTool(
+    name="web_search",
+    description="Search the web for current information and return ranked results with titles, URLs, and snippets.",
+    parameters_json_schema={
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+            "query": {"type": "string", "description": "The web search query."},
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum number of search results to return, up to 10.",
+            },
+        },
+    },
+    openai_responses_type="web_search",
+)
+
+WEB_FETCH_TOOL = ProviderFunctionTool(
+    name="web_fetch",
+    description="Fetch a web page by URL and return its main content.",
+    parameters_json_schema={
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+            "url": {"type": "string", "description": "The URL to fetch."},
+        },
+    },
+)
+
+WEB_TOOL_DEFINITIONS = (
+    WEB_SEARCH_TOOL,
+    WEB_FETCH_TOOL,
+)
+
+REMOTE_FILE_TOOL_DEFINITIONS = FILE_TOOL_DEFINITIONS
+REMOTE_FILE_TOOL_NAMES = tuple(tool.name for tool in REMOTE_FILE_TOOL_DEFINITIONS)
+
+BUILTIN_EXECUTOR_TOOL_DEFINITIONS = (
+    *FILE_TOOL_DEFINITIONS,
+    *DOCUMENT_TOOL_DEFINITIONS,
+    *GIT_TOOL_DEFINITIONS,
+    *BUILD_TOOL_DEFINITIONS,
+    *EMAIL_TOOL_DEFINITIONS,
+    *MEMORY_TOOL_DEFINITIONS,
+    *BROWSER_TOOL_DEFINITIONS,
+    *SHELL_TOOL_DEFINITIONS,
+)
+BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME = {
+    tool.name: tool for tool in BUILTIN_EXECUTOR_TOOL_DEFINITIONS
+}
+
+_HARMONY_TOOL_CALL_RE = re.compile(
+    r"to=(?P<recipient>functions\.[A-Za-z0-9_.]+)\b(?:(?!<\|message\|>).)*<\|message\|>(?P<body>.*?)(?:<\|call\|>)",
+    re.DOTALL,
+)
+_XML_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<tool_call>\s*<function=(?P<name>[^>\n]+)>\s*(?P<body>.*?)</function>\s*</tool_call>",
+    re.IGNORECASE | re.DOTALL,
+)
+_XML_TOOL_PARAMETER_RE = re.compile(
+    r"<parameter=(?P<name>[^>\n]+)>\s*(?P<value>.*?)</parameter>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _canonical_payload_from_any(tool: ProviderFunctionTool | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(tool, ProviderFunctionTool):
+        return tool_to_canonical_payload(tool)
+    return dict(tool)
+
+
+def _tool_name(tool: ProviderFunctionTool | Mapping[str, Any]) -> str:
+    if isinstance(tool, ProviderFunctionTool):
+        return str(tool.name or "").strip()
+    return str(tool.get("name") or "").strip()
+
+
+def _tool_harmony_name(tool: ProviderFunctionTool | Mapping[str, Any]) -> str:
+    if isinstance(tool, ProviderFunctionTool):
+        return str(tool.harmony_name or "").strip()
+    return str(tool.get("harmony_name") or "").strip()
+
+
+def _make_harmony_tool_name(tool_name: str) -> str:
+    normalized = re.sub(r"[^A-Za-z0-9_]+", "_", str(tool_name or "").strip()).strip("_")
+    if not normalized:
+        normalized = "tool"
+    if normalized[0].isdigit():
+        normalized = f"tool_{normalized}"
+    return normalized
+
+
+def _coerce_xml_tool_argument(raw_value: str) -> Any:
+    text = raw_value.strip()
+    if not text:
+        return ""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _render_xml_tool_definition(tool: Mapping[str, Any]) -> str:
+    name = str(tool.get("name") or "").strip()
+    description = str(tool.get("description") or "").strip()
+    schema = tool.get("parameters_json_schema")
+    parameter_lines: list[str] = []
+    if isinstance(schema, Mapping):
+        properties = schema.get("properties")
+        required = set(str(item) for item in schema.get("required", []) if str(item).strip())
+        if isinstance(properties, Mapping):
+            for parameter_name, parameter_schema in properties.items():
+                if not isinstance(parameter_schema, Mapping):
+                    continue
+                parameter_lines.append(
+                    f'  <parameter name="{parameter_name}" required="{"true" if parameter_name in required else "false"}"'
+                    f' type="{_json_schema_type_summary(parameter_schema) or "any"}">'
+                    f'{str(parameter_schema.get("description") or "").strip()}'
+                    "</parameter>"
+                )
+    parts = [f'<tool name="{name}">']
+    if description:
+        parts.append(f"  <description>{description}</description>")
+    if parameter_lines:
+        parts.append("  <parameters>")
+        parts.extend(parameter_lines)
+        parts.append("  </parameters>")
+    parts.append("</tool>")
+    return "\n".join(parts)
+
+
+def _render_xml_tool_summary(tool: Mapping[str, Any]) -> str:
+    name = str(tool.get("name") or "").strip()
+    description = str(tool.get("description") or "").strip()
+    schema = tool.get("parameters_json_schema")
+    parameter_summaries: list[str] = []
+    requirement_note = ""
+    if isinstance(schema, Mapping):
+        properties = schema.get("properties")
+        required = set(str(item) for item in schema.get("required", []) if str(item).strip())
+        if isinstance(properties, Mapping):
+            for parameter_name, parameter_schema in properties.items():
+                if not isinstance(parameter_schema, Mapping):
+                    continue
+                parameter_type = _json_schema_type_summary(parameter_schema) or "any"
+                mode = "required" if parameter_name in required else "optional"
+                parameter_summaries.append(f"{parameter_name}:{parameter_type} {mode}")
+        requirement_note = _json_schema_requirement_note(schema)
+    detail_parts: list[str] = []
+    if description:
+        detail_parts.append(description)
+    if parameter_summaries:
+        detail_parts.append("Parameters: " + "; ".join(parameter_summaries))
+    if requirement_note:
+        detail_parts.append("Constraint: " + requirement_note)
+    detail = " ".join(part.strip() for part in detail_parts if part.strip())
+    return f"- {name}: {detail}".rstrip(": ").strip()
+
+
+def _json_schema_type_summary(schema: Mapping[str, Any]) -> str:
+    raw_type = schema.get("type")
+    if isinstance(raw_type, list):
+        names = [str(item).strip() for item in raw_type if str(item).strip()]
+        return "|".join(names)
+    if raw_type is not None:
+        return str(raw_type).strip()
+    if "enum" in schema:
+        return "enum"
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    return ""
+
+
+def _json_schema_requirement_note(schema: Mapping[str, Any]) -> str:
+    raw_any_of = schema.get("anyOf")
+    if not isinstance(raw_any_of, Sequence):
+        return ""
+    groups: list[str] = []
+    for item in raw_any_of:
+        if not isinstance(item, Mapping):
+            continue
+        required = item.get("required")
+        if not isinstance(required, Sequence):
+            continue
+        names = [str(name).strip() for name in required if str(name).strip()]
+        if names:
+            groups.append(" + ".join(names))
+    if not groups:
+        return ""
+    return "one of " + " | ".join(groups) + " must be provided"
+
+
+__all__ = [
+    "BUILD_TOOL_DEFINITIONS",
+    "BROWSER_TOOL_DEFINITIONS",
+    "BUILTIN_EXECUTOR_TOOL_DEFINITIONS",
+    "BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME",
+    "DOCUMENT_TOOL_DEFINITIONS",
+    "EMAIL_TOOL_DEFINITIONS",
+    "EMAIL_TOOL_NAMES",
+    "FILE_TOOL_DEFINITIONS",
+    "GIT_TOOL_DEFINITIONS",
+    "MEMORY_TOOL_DEFINITIONS",
+    "OPENAI_HARMONY_TOOL_FORMAT",
+    "ProviderFunctionTool",
+    "REMOTE_FILE_TOOL_DEFINITIONS",
+    "REMOTE_FILE_TOOL_NAMES",
+    "SHELL_TOOL_DEFINITIONS",
+    "WEB_FETCH_TOOL",
+    "WEB_SEARCH_TOOL",
+    "WEB_TOOL_DEFINITIONS",
+    "compact_json_schema",
+    "compact_tool_description",
+    "decorate_tools_for_transport",
+    "extract_harmony_tool_calls",
+    "extract_xml_tool_calls",
+    "extract_xml_tool_calls_with_leading_text",
+    "harmony_name_by_tool_name",
+    "is_nemotron_model",
+    "preferred_tool_format_for_model",
+    "render_harmony_tool_calling_guidance",
+    "render_tool_format_guidance",
+    "render_xml_tool_calling_guidance",
+    "tool_to_canonical_payload",
+    "tool_to_compact_canonical_payload",
+    "tool_to_compact_function_call_payload",
+    "tool_to_function_call_payload",
+    "tool_to_openai_responses_payload",
+    "XML_TOOL_FORMAT",
+]

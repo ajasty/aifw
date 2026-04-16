@@ -22,8 +22,15 @@ from client.remote_services import (
 from services.api_metrics_service import RemoteAPIMetricsService
 from services.settings_service import SettingsService
 from services.window_state_service import WindowStateService
+from ui.dialogs.login_dialog import LoginDialog
 from ui.main_window import MainWindow
-from workspace_backend_config import default_backend_config_path, ensure_workspace_backend_config, load_workspace_backend_config
+from workspace_backend_config import (
+    WorkspaceBackendConfig,
+    default_backend_config_path,
+    ensure_workspace_backend_config,
+    load_workspace_backend_config,
+    save_workspace_backend_config,
+)
 from workspace_transport.qt import JSONServerConnection
 
 
@@ -64,6 +71,7 @@ def create_main_window(app: QApplication) -> MainWindow:
         process_manager.ensure_running()
         connection = JSONServerConnection(host=backend_config.server.host, port=backend_config.server.port, parent=app)
         connection.connect_to_server()
+        _ensure_authenticated_connection(connection, backend_config=backend_config, config_path=config_path)
         remote_backend_settings = RemoteBackendSettingsService(connection)
     except Exception as exc:  # pragma: no cover - GUI error path
         raise RuntimeError(f"Failed to initialize backend using {config_path}: {exc}") from exc
@@ -102,3 +110,78 @@ def show_bootstrap_error(message: str) -> None:
     dialog.setWindowTitle(APP_NAME)
     dialog.setText(message)
     dialog.exec()
+
+
+def _ensure_authenticated_connection(
+    connection: JSONServerConnection,
+    *,
+    backend_config: WorkspaceBackendConfig,
+    config_path: Path,
+) -> None:
+    status = connection.request("auth.status")
+    if bool(status.get("authenticated")) or bool(status.get("guest")):
+        return
+    remembered_login = backend_config.auth.saved_login_name.strip() or str(status.get("login_name") or "")
+    remembered_password = backend_config.auth.saved_password
+    password_optional = bool(status.get("sqlite_allow_all_logins", False))
+    if remembered_login and (remembered_password or password_optional):
+        try:
+            result = connection.request(
+                "auth.login",
+                {
+                    "login_name": remembered_login,
+                    "password": remembered_password,
+                },
+            )
+        except Exception:
+            result = {}
+        if bool(result.get("authenticated")) or bool(result.get("guest")):
+            return
+    while True:
+        dialog = LoginDialog(
+            login_name=remembered_login,
+            password=remembered_password,
+            save_credentials=bool(remembered_login or remembered_password),
+            password_optional=password_optional,
+        )
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            raise RuntimeError("Login is required to continue.")
+        remembered_login = dialog.login_name()
+        remembered_password = dialog.password()
+        try:
+            result = connection.request(
+                "auth.login",
+                {
+                    "login_name": remembered_login,
+                    "password": remembered_password,
+                },
+            )
+        except Exception as exc:  # pragma: no cover - GUI error path
+            QMessageBox.warning(None, "Login Failed", str(exc))
+            continue
+        if bool(result.get("authenticated")) or bool(result.get("guest")):
+            _persist_saved_login_credentials(
+                backend_config,
+                config_path=config_path,
+                login_name=remembered_login,
+                password=remembered_password,
+                enabled=dialog.save_credentials(),
+            )
+            return
+        QMessageBox.warning(None, "Login Failed", "The backend did not accept those credentials.")
+
+
+def _persist_saved_login_credentials(
+    backend_config: WorkspaceBackendConfig,
+    *,
+    config_path: Path,
+    login_name: str,
+    password: str,
+    enabled: bool,
+) -> None:
+    backend_config.auth.saved_login_name = login_name if enabled else ""
+    backend_config.auth.saved_password = password if enabled else ""
+    try:
+        save_workspace_backend_config(backend_config, config_path=config_path)
+    except Exception as exc:  # pragma: no cover - GUI error path
+        QMessageBox.warning(None, "Unable to Save Credentials", str(exc))

@@ -11,6 +11,7 @@ except Exception:  # pragma: no cover - optional dependency
 from app.config import PROFILE_TO_REASONING_EFFORT, ollama_model_supports_thinking
 from data.repositories.agent_instance_repository import AgentInstanceRepository
 from data.repositories.agent_repository import AgentRepository
+from data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from data.repositories.conversation_repository import ConversationRepository
 from data.repositories.message_repository import MessageRepository
 from data.repositories.project_repository import ProjectRepository
@@ -41,6 +42,7 @@ class ConversationService:
         agent_repository: AgentRepository,
         agent_instance_repository: AgentInstanceRepository,
         conversation_repository: ConversationRepository,
+        conversation_summary_repository: ConversationSummaryRepository,
         message_repository: MessageRepository,
         tree_repository: TreeRepository,
         project_repository: ProjectRepository,
@@ -50,6 +52,7 @@ class ConversationService:
         self._agent_repository = agent_repository
         self._agent_instance_repository = agent_instance_repository
         self._conversation_repository = conversation_repository
+        self._conversation_summary_repository = conversation_summary_repository
         self._message_repository = message_repository
         self._tree_repository = tree_repository
         self._project_repository = project_repository
@@ -69,6 +72,7 @@ class ConversationService:
             raise LookupError(f"Conversation {conversation_id} is missing project or tree node state")
         path = self._build_path(tree_node.id)
         messages = self._message_repository.list_by_conversation(conversation_id)
+        summary = self._conversation_summary_repository.get_latest(conversation_id)
         agent_instances, agents = self._load_agent_state(conversation_id)
         effective_config = self.get_effective_conversation_config(
             conversation_id,
@@ -84,6 +88,7 @@ class ConversationService:
             tree_node=tree_node,
             path=path,
             messages=messages,
+            summary=summary,
             effective_config=effective_config,
             token_usage=self._build_token_usage_summary(
                 conversation=conversation,
@@ -102,6 +107,9 @@ class ConversationService:
     def get_state_token(self, conversation_id: int) -> str:
         conversation_updated_at = self._conversation_repository.get_state_updated_at(conversation_id)
         message_count, message_updated_at, max_message_id = self._message_repository.get_conversation_state_summary(conversation_id)
+        summary_count, summary_updated_at, max_summary_id, max_through_message_id = (
+            self._conversation_summary_repository.get_state_summary(conversation_id)
+        )
         (
             agent_instance_count,
             agent_instance_updated_at,
@@ -112,6 +120,7 @@ class ConversationService:
             [
                 f"conversation:{conversation_updated_at}",
                 f"messages:{message_count}:{max_message_id}:{message_updated_at}",
+                f"summaries:{summary_count}:{max_summary_id}:{max_through_message_id}:{summary_updated_at}",
                 f"agent_instances:{agent_instance_count}:{max_agent_instance_id}:{active_agent_id}:{agent_instance_updated_at}",
             ]
         )
@@ -139,6 +148,31 @@ class ConversationService:
         agents = agents if agents is not None else self._agents_for_instances(agent_instances)
         active_instance, active_agent = self._resolve_active_agent(agent_instances, agents)
         effective_config = self._apply_agent_overlay(base_config, active_instance=active_instance, active_agent=active_agent)
+        return self._apply_global_agent_instructions(effective_config, conversation=conversation)
+
+    def get_effective_config_for_standalone_agent(
+        self,
+        conversation_id: int,
+        *,
+        agent: Agent,
+        conversation: Conversation | None = None,
+        project: Project | None = None,
+        path: list[TreeNode] | None = None,
+    ) -> EffectiveConversationConfig:
+        conversation = conversation or self._conversation_repository.get(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        base_config = self._get_base_conversation_config(
+            conversation_id,
+            conversation=conversation,
+            project=project,
+            path=path,
+        )
+        effective_config = self._apply_agent_overlay(
+            base_config,
+            active_instance=None,
+            active_agent=agent,
+        )
         return self._apply_global_agent_instructions(effective_config, conversation=conversation)
 
     def get_effective_config_for_agent(
@@ -254,6 +288,7 @@ class ConversationService:
             source_label=source_label,
             reasoning_supported=reasoning_supported,
             applied_category_titles=tuple(applied_category_titles),
+            context_window=None,
         )
 
     def get_agent_instances(self, conversation_id: int) -> list[AgentInstance]:
@@ -308,6 +343,26 @@ class ConversationService:
 
     def build_transcript_payload(self, conversation_id: int) -> list[dict[str, object]]:
         return [self.build_message_payload(message) for message in self.list_messages(conversation_id)]
+
+    @staticmethod
+    def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
+        latest_assistant_id: int | None = None
+        for message in reversed(messages):
+            if str(message.role or "").strip() == "assistant":
+                latest_assistant_id = int(message.id)
+                break
+        if latest_assistant_id is None:
+            return set()
+
+        visible_ids: set[int] = set()
+        for message in messages:
+            if str(message.role or "").strip() != "tool":
+                continue
+            structured = dict(message.content_structured_json or {})
+            assistant_message_id = ConversationService._safe_int(structured.get("assistant_message_id"))
+            if assistant_message_id == latest_assistant_id or int(message.id) > latest_assistant_id:
+                visible_ids.add(int(message.id))
+        return visible_ids
 
     def update_conversation_settings(
         self,
@@ -442,6 +497,8 @@ class ConversationService:
             lines.append("Thinking level: not supported by this model")
         if effective.temperature is not None:
             lines.append(f"Temperature: {effective.temperature:g}")
+        if effective.context_window is not None:
+            lines.append(f"Context size override: {effective.context_window}")
         connected_tools = self._connected_executor_tools(snapshot.executors)
         if connected_tools:
             lines.append(f"Connected executor tools: {', '.join(connected_tools)}")
@@ -488,6 +545,7 @@ class ConversationService:
         effective = snapshot.effective_config
         preview = self.get_instruction_preview(effective.instruction_text, limit=260)
         temperature = f"{effective.temperature:g}" if effective.temperature is not None else "Default"
+        context_window = str(effective.context_window) if effective.context_window is not None else "Model default"
         profile = effective.response_profile or "Default"
         thinking = (
             effective.reasoning_effort
@@ -519,6 +577,7 @@ class ConversationService:
             f"<p><strong>Response profile:</strong> {escape(profile)}</p>"
             f"<p><strong>Thinking level:</strong> {escape(thinking)}</p>"
             f"<p><strong>Temperature:</strong> {escape(temperature)}</p>"
+            f"<p><strong>Context size:</strong> {escape(context_window)}</p>"
             f"<p><strong>Instructions:</strong><br>{escape(preview)}</p>"
             "</div>"
         )
@@ -693,7 +752,7 @@ class ConversationService:
         resolved = resolve_provider_for_model(self._llm_provider, model)
         if resolved.provider_name == "ollama":
             return ollama_model_supports_thinking(resolved.model)
-        if resolved.provider_name == "external":
+        if resolved.provider_name != "openai":
             return resolved.capabilities.supports_reasoning_effort
         normalized = resolved.model.strip().lower()
         return normalized.startswith("gpt-5") or normalized.startswith("o")
@@ -778,6 +837,7 @@ class ConversationService:
             source_label="Overrides",
             reasoning_supported=reasoning_supported,
             applied_category_titles=(),
+            context_window=None,
         )
 
     def _load_agent_state(self, conversation_id: int) -> tuple[list[AgentInstance], list[Agent]]:
@@ -839,6 +899,7 @@ class ConversationService:
                 active_agent.instruction_mode,
             )
         temperature = active_agent.temperature if active_agent.temperature is not None else base_config.temperature
+        context_window = active_agent.context_window if active_agent.context_window is not None else base_config.context_window
 
         reasoning_supported = self.model_supports_reasoning_effort(model)
         if not reasoning_supported:
@@ -863,6 +924,7 @@ class ConversationService:
             active_agent_id=active_agent.id,
             active_agent_name=active_agent.name,
             active_agent_instance_id=active_instance.id if active_instance is not None else None,
+            context_window=context_window,
         )
 
     def _apply_global_agent_instructions(
@@ -896,6 +958,7 @@ class ConversationService:
             active_agent_id=config.active_agent_id,
             active_agent_name=config.active_agent_name,
             active_agent_instance_id=config.active_agent_instance_id,
+            context_window=config.context_window,
         )
 
     @staticmethod
@@ -906,6 +969,7 @@ class ConversationService:
             or agent.reasoning_effort
             or agent.instruction_text.strip()
             or agent.temperature is not None
+            or agent.context_window is not None
         )
 
     @staticmethod
@@ -1059,6 +1123,28 @@ class ConversationService:
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    @classmethod
+    def has_other_human_participants(
+        cls,
+        messages: list[Message],
+        *,
+        current_user_id: int | None,
+        current_user_display_name: str = "",
+    ) -> bool:
+        normalized_current_name = current_user_display_name.strip().casefold()
+        for message in messages:
+            participant_kind, participant_name = cls._participant_identity(message)
+            if participant_kind != "human":
+                continue
+            if message.user_id is not None:
+                if current_user_id is not None and message.user_id == current_user_id:
+                    continue
+                return True
+            normalized_participant_name = participant_name.strip().casefold()
+            if normalized_current_name and normalized_participant_name and normalized_participant_name != normalized_current_name:
+                return True
+        return False
 
     @staticmethod
     def _participant_identity(message: Message) -> tuple[str, str]:

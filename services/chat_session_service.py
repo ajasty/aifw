@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from app.config import ollama_reasoning_requests_thinking
 from backend.shared_settings import BackendSettingsService
+from data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from data.repositories.conversation_repository import ConversationRepository
 from data.repositories.message_repository import MessageRepository
 from llm_backends.base import LLMProvider
@@ -11,6 +12,7 @@ from llm_backends.routing_provider import resolve_provider_for_model
 from models.agent import Agent
 from models.agent_instance import AgentInstance
 from models.conversation import Conversation
+from models.conversation_summary import ConversationSummary
 from models.message import Message
 from services.conversation_service import ConversationService, EffectiveConversationConfig
 
@@ -23,6 +25,7 @@ class PreparedChatSession:
     user_message: Message
     assistant_message: Message
     request_messages: list[dict[str, str]]
+    tool_loop_context_messages: list[dict[str, str]]
     latest_user_text: str
     instructions: str
     temperature: float | None
@@ -39,6 +42,7 @@ class PreparedAgentResponseSession:
     target_agent_instance: AgentInstance
     assistant_message: Message
     request_messages: list[dict[str, str]]
+    tool_loop_context_messages: list[dict[str, str]]
     latest_user_text: str
     instructions: str
     temperature: float | None
@@ -48,16 +52,32 @@ class PreparedAgentResponseSession:
     provider_name: str
 
 
+@dataclass(slots=True)
+class PreparedConversationSummarySession:
+    conversation: Conversation
+    summarizer_agent: Agent
+    request_messages: list[dict[str, str]]
+    latest_user_text: str
+    instructions: str
+    temperature: float | None
+    reasoning_effort: str | None
+    effective_config: EffectiveConversationConfig
+    provider_name: str
+    through_message_id: int
+
+
 class ChatSessionService:
     def __init__(
         self,
         conversation_repository: ConversationRepository,
+        conversation_summary_repository: ConversationSummaryRepository,
         message_repository: MessageRepository,
         conversation_service: ConversationService,
         settings_service: BackendSettingsService,
         llm_provider: LLMProvider,
     ) -> None:
         self._conversation_repository = conversation_repository
+        self._conversation_summary_repository = conversation_summary_repository
         self._message_repository = message_repository
         self._conversation_service = conversation_service
         self._settings_service = settings_service
@@ -93,20 +113,18 @@ class ChatSessionService:
             instruction_text=effective_config.instruction_text,
         )
         human_name = self._settings_service.get_user_display_name()
-
-        user_message = self._message_repository.create(
-            conversation_id=conversation_id,
-            role="user",
-            content_markdown=prompt,
-            status="complete",
-            content_structured_json=self._participant_metadata(kind="human", name=human_name),
-        )
-        self._conversation_repository.touch(conversation_id)
+        user_message = self.append_user_message(conversation_id, prompt, human_name=human_name)
 
         history = self._message_repository.list_by_conversation(conversation_id)
         request_messages = self._build_response_input(history)
+        tool_loop_context_messages, summary_in_use = self._build_response_input_for_conversation(conversation_id, history)
+        if not summary_in_use:
+            tool_loop_context_messages = []
         previous_response_id = active_agent_instance.openai_response_id
-        if resolved_provider.provider_name != "openai" or not resolved_provider.capabilities.supports_remote_threads:
+        if (
+            resolved_provider.provider_name != "openai"
+            or not resolved_provider.capabilities.supports_remote_threads
+        ):
             previous_response_id = None
         elif previous_response_id and not self._can_continue_remote_response(
             history,
@@ -135,6 +153,7 @@ class ChatSessionService:
             user_message=user_message,
             assistant_message=assistant_message,
             request_messages=request_messages,
+            tool_loop_context_messages=tool_loop_context_messages,
             latest_user_text=self._format_message_for_model(user_message),
             instructions=self._compose_model_instructions(
                 base_instructions=effective_config.instruction_text,
@@ -148,12 +167,41 @@ class ChatSessionService:
             provider_name=resolved_provider.provider_name,
         )
 
+    def append_user_message(
+        self,
+        conversation_id: int,
+        user_text: str,
+        *,
+        human_name: str | None = None,
+    ) -> Message:
+        prompt = user_text.strip()
+        if not prompt:
+            raise ValueError("Cannot send an empty message")
+        conversation = self._conversation_repository.get(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        resolved_human_name = human_name or self._settings_service.get_user_display_name()
+        user_message = self._message_repository.create(
+            conversation_id=conversation_id,
+            role="user",
+            content_markdown=prompt,
+            status="complete",
+            user_id=self._settings_service.get_current_user_id(),
+            content_structured_json=self._participant_metadata(kind="human", name=resolved_human_name),
+        )
+        self._conversation_repository.touch(conversation_id)
+        return user_message
+
     def prepare_manual_agent_response(
         self,
         conversation_id: int,
         *,
         agent_id: int,
+        response_mode: str = "manual",
     ) -> PreparedAgentResponseSession:
+        normalized_response_mode = str(response_mode or "manual").strip().lower()
+        if normalized_response_mode not in {"manual", "summary"}:
+            raise ValueError(f"Unsupported manual agent response mode: {response_mode}")
         snapshot = self._conversation_service.get_snapshot(conversation_id)
         conversation = snapshot.conversation
         target_agent_instance = next(
@@ -189,9 +237,21 @@ class ChatSessionService:
             )
         human_name = self._settings_service.get_user_display_name()
         request_messages = self._build_response_input(snapshot.messages)
-        manual_prompt = self._manual_response_prompt(agent_name=target_agent.name)
+        tool_loop_context_messages, summary_in_use = self._build_response_input_for_conversation(conversation_id, snapshot.messages)
+        if not summary_in_use:
+            tool_loop_context_messages = []
+        manual_prompt = (
+            self._agent_summary_prompt(agent_name=target_agent.name)
+            if normalized_response_mode == "summary"
+            else self._manual_response_prompt(agent_name=target_agent.name)
+        )
         request_messages.append({"role": "user", "content": manual_prompt})
+        if tool_loop_context_messages:
+            tool_loop_context_messages.append({"role": "user", "content": manual_prompt})
 
+        structured = self._participant_metadata(kind="agent", name=target_agent.name)
+        if normalized_response_mode == "summary":
+            structured["response_mode"] = "agent_work_summary"
         assistant_message = self._message_repository.create(
             conversation_id=conversation_id,
             role="assistant",
@@ -199,7 +259,7 @@ class ChatSessionService:
             status="streaming",
             agent_instance_id=target_agent_instance.id,
             agent_name_snapshot=target_agent.name,
-            content_structured_json=self._participant_metadata(kind="agent", name=target_agent.name),
+            content_structured_json=structured,
         )
         self._conversation_repository.touch(conversation_id)
         refreshed = self._conversation_repository.get(conversation_id)
@@ -211,17 +271,82 @@ class ChatSessionService:
             target_agent_instance=target_agent_instance,
             assistant_message=assistant_message,
             request_messages=request_messages,
+            tool_loop_context_messages=tool_loop_context_messages,
             latest_user_text=manual_prompt,
-            instructions=self._compose_manual_response_instructions(
-                base_instructions=effective_config.instruction_text,
-                human_name=human_name,
-                active_agent_name=target_agent.name,
+            instructions=(
+                self._compose_agent_summary_instructions(
+                    base_instructions=effective_config.instruction_text,
+                    human_name=human_name,
+                    active_agent_name=target_agent.name,
+                )
+                if normalized_response_mode == "summary"
+                else self._compose_manual_response_instructions(
+                    base_instructions=effective_config.instruction_text,
+                    human_name=human_name,
+                    active_agent_name=target_agent.name,
+                )
             ),
             temperature=effective_config.temperature,
             reasoning_effort=effective_config.reasoning_effort,
             previous_response_id=None,
             effective_config=effective_config,
             provider_name=resolved_provider.provider_name,
+        )
+
+    def prepare_conversation_summary(
+        self,
+        conversation_id: int,
+        *,
+        summarizer_agent: Agent,
+    ) -> PreparedConversationSummarySession:
+        if summarizer_agent.archived:
+            raise ValueError(f"Agent '{summarizer_agent.name}' is archived and cannot summarize.")
+
+        snapshot = self._conversation_service.get_snapshot(conversation_id)
+        conversation = snapshot.conversation
+        effective_config = self._conversation_service.get_effective_config_for_standalone_agent(
+            conversation_id,
+            agent=summarizer_agent,
+            conversation=snapshot.conversation,
+            project=snapshot.project,
+            path=snapshot.path,
+        )
+        resolved_provider = resolve_provider_for_model(self._llm_provider, effective_config.model)
+        if (
+            resolved_provider.provider_name == "ollama"
+            and ollama_reasoning_requests_thinking(resolved_provider.model, effective_config.reasoning_effort)
+            and not self._conversation_service.model_supports_reasoning_effort(effective_config.model)
+        ):
+            raise ValueError(
+                f"Model '{effective_config.model}' does not advertise Ollama thinking support. "
+                "Use the instant/fast profile or switch to a thinking-capable model."
+            )
+
+        request_messages, through_message_id = self._build_conversation_summary_input(
+            snapshot.messages,
+            existing_summary=snapshot.summary,
+        )
+        summary_prompt = self._conversation_summary_prompt(
+            agent_name=summarizer_agent.name,
+            has_existing_summary=snapshot.summary is not None,
+        )
+        request_messages.append({"role": "user", "content": summary_prompt})
+        human_name = self._settings_service.get_user_display_name()
+        return PreparedConversationSummarySession(
+            conversation=conversation,
+            summarizer_agent=summarizer_agent,
+            request_messages=request_messages,
+            latest_user_text=summary_prompt,
+            instructions=self._compose_conversation_summary_instructions(
+                base_instructions=effective_config.instruction_text,
+                human_name=human_name,
+                active_agent_name=summarizer_agent.name,
+            ),
+            temperature=effective_config.temperature,
+            reasoning_effort=effective_config.reasoning_effort,
+            effective_config=effective_config,
+            provider_name=resolved_provider.provider_name,
+            through_message_id=through_message_id,
         )
 
     def append_assistant_delta(self, conversation_id: int, message_id: int, delta: str) -> Message:
@@ -315,19 +440,80 @@ class ChatSessionService:
             self._conversation_service.clear_agent_instance_openai_response_id(agent_instance_id)
         return updated
 
+    def _build_response_input_for_conversation(
+        self,
+        conversation_id: int,
+        messages: list[Message],
+    ) -> tuple[list[dict[str, str]], bool]:
+        summary = self._conversation_summary_repository.get_latest(conversation_id)
+        if summary is None or not summary.summary_markdown.strip() or summary.through_message_id <= 0:
+            return self._build_response_input(messages), False
+        newer_messages = [message for message in messages if int(message.id) > summary.through_message_id]
+        return [
+            self._summary_context_message(summary),
+            *self._build_response_input(newer_messages),
+        ], True
+
+    @classmethod
+    def _build_conversation_summary_input(
+        cls,
+        messages: list[Message],
+        *,
+        existing_summary: ConversationSummary | None,
+    ) -> tuple[list[dict[str, str]], int]:
+        through_message_id = cls._latest_summarizable_message_id(messages)
+        if (
+            existing_summary is None
+            or not existing_summary.summary_markdown.strip()
+            or existing_summary.through_message_id <= 0
+        ):
+            return cls._build_response_input(messages), through_message_id
+        newer_messages = [message for message in messages if int(message.id) > existing_summary.through_message_id]
+        return [
+            cls._summary_context_message(existing_summary),
+            *cls._build_response_input(newer_messages),
+        ], through_message_id
+
+    @staticmethod
+    def _summary_context_message(summary: ConversationSummary) -> dict[str, str]:
+        return {
+            "role": "system",
+            "content": "\n".join(
+                [
+                    f"[Conversation summary through message {summary.through_message_id}]",
+                    summary.summary_markdown.strip(),
+                ]
+            ).strip(),
+        }
+
+    @classmethod
+    def _latest_summarizable_message_id(cls, messages: list[Message]) -> int:
+        latest_id = 0
+        for message in messages:
+            if not cls._message_is_model_visible(message):
+                continue
+            latest_id = max(latest_id, int(message.id))
+        return latest_id
+
     @classmethod
     def _build_response_input(cls, messages: list[Message]) -> list[dict[str, str]]:
         request_items: list[dict[str, str]] = []
         for message in messages:
-            if message.role == "system" or message.role == "tool":
-                continue
-            if message.status == "error":
+            if not cls._message_is_model_visible(message):
                 continue
             content = message.content_markdown.strip()
             if not content:
                 continue
             request_items.append({"role": message.role, "content": cls._format_message_for_model(message)})
         return request_items
+
+    @staticmethod
+    def _message_is_model_visible(message: Message) -> bool:
+        if message.role == "system" or message.role == "tool":
+            return False
+        if message.status == "error":
+            return False
+        return bool(message.content_markdown.strip())
 
     @staticmethod
     def _participant_metadata(*, kind: str, name: str) -> dict[str, str]:
@@ -394,6 +580,54 @@ class ChatSessionService:
         ).strip()
         return f"{identity_note}\n\n{manual_note}"
 
+    @classmethod
+    def _compose_agent_summary_instructions(
+        cls,
+        *,
+        base_instructions: str,
+        human_name: str,
+        active_agent_name: str,
+    ) -> str:
+        identity_note = cls._compose_model_instructions(
+            base_instructions=base_instructions,
+            human_name=human_name,
+            active_agent_name=active_agent_name,
+        )
+        summary_note = "\n".join(
+            [
+                "Agent work summary mode:",
+                "- You were explicitly asked to summarize your own work in this conversation.",
+                "- Do not continue the main task or ask for tools; produce only a concise durable summary.",
+                "- Focus on concrete facts, decisions, files or paths, completed actions, current state, open tasks, blockers, and cautions.",
+                "- If you have not contributed meaningful prior work in this conversation, say that briefly.",
+            ]
+        ).strip()
+        return f"{identity_note}\n\n{summary_note}"
+
+    @classmethod
+    def _compose_conversation_summary_instructions(
+        cls,
+        *,
+        base_instructions: str,
+        human_name: str,
+        active_agent_name: str,
+    ) -> str:
+        identity_note = cls._compose_model_instructions(
+            base_instructions=base_instructions,
+            human_name=human_name,
+            active_agent_name=active_agent_name,
+        )
+        summary_note = "\n".join(
+            [
+                "Conversation summary mode:",
+                "- Produce only a concise durable summary for future context.",
+                "- Do not continue the main task, ask follow-up questions, or call tools.",
+                "- Preserve concrete facts, decisions, constraints, files or paths, completed actions, current state, open tasks, blockers, and cautions.",
+                "- If an existing summary is present, replace it with an updated summary that incorporates the newer transcript.",
+            ]
+        ).strip()
+        return f"{identity_note}\n\n{summary_note}"
+
     @staticmethod
     def _participant_identity(message: Message) -> tuple[str, str]:
         structured = dict(message.content_structured_json or {})
@@ -422,6 +656,33 @@ class ChatSessionService:
                 f"Respond now as the agent '{agent_name}' using the current conversation transcript.",
                 "Do not assume there was a new human message unless one already appears in the transcript.",
                 "Write the next assistant turn for this conversation.",
+            ]
+        ).strip()
+
+    @staticmethod
+    def _agent_summary_prompt(*, agent_name: str) -> str:
+        return "\n".join(
+            [
+                "[Agent work summary trigger]",
+                f"Summarize the work, findings, decisions, and open tasks for agent '{agent_name}' in this conversation.",
+                "Use the current transcript only. Keep it concise and useful as future context.",
+                "Do not perform new task work.",
+            ]
+        ).strip()
+
+    @staticmethod
+    def _conversation_summary_prompt(*, agent_name: str, has_existing_summary: bool) -> str:
+        update_line = (
+            "Update the existing conversation summary using the newer messages above."
+            if has_existing_summary
+            else "Summarize the conversation transcript above."
+        )
+        return "\n".join(
+            [
+                "[Conversation summary trigger]",
+                f"Respond as the summarizer agent '{agent_name}'.",
+                update_line,
+                "Return only the summary text that should be saved for this chat.",
             ]
         ).strip()
 

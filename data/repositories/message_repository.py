@@ -19,6 +19,7 @@ class MessageRepository:
         role: str,
         content_markdown: str,
         status: str,
+        user_id: int | None = None,
         agent_instance_id: int | None = None,
         agent_name_snapshot: str | None = None,
         content_structured_json: dict[str, Any] | None = None,
@@ -28,15 +29,16 @@ class MessageRepository:
             cursor = conn.execute(
                 """
                 INSERT INTO messages (
-                    conversation_id, role, content_markdown, agent_instance_id, agent_name_snapshot,
+                    conversation_id, role, content_markdown, user_id, agent_instance_id, agent_name_snapshot,
                     content_structured_json, status, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
                     role,
                     content_markdown,
+                    user_id,
                     agent_instance_id,
                     agent_name_snapshot.strip() if agent_name_snapshot else None,
                     json.dumps(content_structured_json) if content_structured_json is not None else None,
@@ -178,6 +180,7 @@ class MessageRepository:
             conversation_id=int(row["conversation_id"]),
             role=str(row["role"]),
             content_markdown=str(row["content_markdown"] or ""),
+            user_id=int(row["user_id"]) if row["user_id"] is not None else None,
             agent_instance_id=int(row["agent_instance_id"]) if row["agent_instance_id"] is not None else None,
             agent_name_snapshot=str(row["agent_name_snapshot"]) if row["agent_name_snapshot"] else None,
             content_structured_json=structured,

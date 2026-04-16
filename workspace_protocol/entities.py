@@ -8,6 +8,19 @@ ToolRequestStatus = Literal["pending", "claimed", "complete", "error", "timed_ou
 MessageRole = Literal["system", "user", "assistant", "tool"]
 MessageStatus = Literal["complete", "streaming", "error"]
 NodeType = Literal["project", "category", "conversation"]
+UserRole = Literal["admin", "executor", "guest", "user"]
+ConversationSummaryStatus = Literal["complete", "error"]
+
+
+@dataclass(slots=True)
+class User:
+    id: int
+    login_name: str
+    display_name: str
+    role: UserRole
+    disabled: bool
+    created_at: str
+    updated_at: str
 
 
 @dataclass(slots=True)
@@ -17,6 +30,7 @@ class ToolRequest:
     tool_name: str
     arguments_json: dict[str, Any] = field(default_factory=dict)
     status: ToolRequestStatus = "pending"
+    requested_by_user_id: int | None = None
     requested_by_client_id: str | None = None
     request_message_id: int | None = None
     assistant_message_id: int | None = None
@@ -62,6 +76,7 @@ class Agent:
     archived: bool
     created_at: str
     updated_at: str
+    context_window: int | None = None
 
 
 @dataclass(slots=True)
@@ -96,6 +111,21 @@ class Conversation:
     created_at: str
     updated_at: str
     archived: bool = False
+    created_by_user_id: int | None = None
+
+
+@dataclass(slots=True)
+class ConversationSummary:
+    id: int
+    conversation_id: int
+    summary_markdown: str
+    through_message_id: int
+    created_by_agent_id: int | None
+    created_by_agent_name: str
+    status: ConversationSummaryStatus
+    error_text: str | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(slots=True)
@@ -104,6 +134,7 @@ class Message:
     conversation_id: int
     role: MessageRole
     content_markdown: str
+    user_id: int | None = None
     agent_instance_id: int | None = None
     agent_name_snapshot: str | None = None
     content_structured_json: dict[str, Any] | None = field(default=None)
@@ -126,6 +157,7 @@ class Project:
     archived: bool
     created_at: str
     updated_at: str
+    created_by_user_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -265,6 +297,8 @@ __all__ = [
     "CATEGORY_SETTINGS_KEY",
     "CategorySettings",
     "Conversation",
+    "ConversationSummary",
+    "ConversationSummaryStatus",
     "ExecutorRegistration",
     "Message",
     "MessageRole",

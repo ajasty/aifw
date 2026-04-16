@@ -6,6 +6,7 @@ from llm_backends.base import LLMProvider, LLMProviderError, ProviderStreamReque
 from llm_backends.routing_provider import resolve_provider_for_model
 from models.agent import Agent
 from models.agent_instance import AgentInstance
+from models.conversation_summary import ConversationSummary
 from models.message import Message
 from services.agent_service import AgentService
 from services.conversation_service import ConversationService
@@ -82,6 +83,7 @@ class AgentConsultService:
         human_name = self._settings_service.get_user_display_name()
         request_messages = self._build_request_messages(
             history=snapshot.messages,
+            summary=snapshot.summary,
             conversation_title=snapshot.conversation.title,
             path_label=" / ".join(node.title for node in snapshot.path),
             task_text=prompt,
@@ -104,6 +106,7 @@ class AgentConsultService:
                 context_mode=normalized_context_mode,
             ),
             temperature=effective_config.temperature,
+            context_window=effective_config.context_window,
             reasoning_effort=effective_config.reasoning_effort,
             previous_response_id=None,
             allow_remote_file_tools=False,
@@ -161,6 +164,7 @@ class AgentConsultService:
         self,
         *,
         history: list[Message],
+        summary: ConversationSummary | None,
         conversation_title: str,
         path_label: str,
         task_text: str,
@@ -170,6 +174,19 @@ class AgentConsultService:
         context_mode: str,
     ) -> list[dict[str, str]]:
         request_messages: list[dict[str, str]] = []
+        if context_mode != "isolated" and summary is not None and summary.summary_markdown.strip():
+            request_messages.append(
+                {
+                    "role": "system",
+                    "content": "\n".join(
+                        [
+                            f"[Conversation summary through message {summary.through_message_id}]",
+                            summary.summary_markdown.strip(),
+                        ]
+                    ).strip(),
+                }
+            )
+            history = [message for message in history if int(message.id) > summary.through_message_id]
         history_slice = self._history_for_consult(history, context_mode=context_mode)
         for message in history_slice:
             formatted = self._format_message_for_model(message)

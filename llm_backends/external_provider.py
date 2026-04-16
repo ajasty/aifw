@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,36 +10,32 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
 from backend.logging_utils import get_backend_logger, log_web_request
+from executors.tool_support import (
+    OPENAI_HARMONY_TOOL_FORMAT as _OPENAI_HARMONY_TOOL_FORMAT,
+    REMOTE_FILE_TOOL_DEFINITIONS,
+    REMOTE_FILE_TOOL_NAMES as _REMOTE_FILE_TOOL_NAMES,
+    XML_TOOL_FORMAT as _XML_TOOL_FORMAT,
+    decorate_tools_for_transport as _decorate_tools_for_transport_shared,
+    extract_harmony_tool_calls as _extract_harmony_tool_calls_shared,
+    extract_xml_tool_calls as _extract_xml_tool_calls_shared,
+    harmony_name_by_tool_name as _harmony_name_by_tool_name_shared,
+    preferred_tool_format_for_model,
+    tool_to_canonical_payload,
+)
 
 from .base import (
     LLMProviderError,
     ProviderCapabilities,
-    ProviderFunctionTool,
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
+    tool_result_was_explicitly_rejected,
 )
 
 
 DEFAULT_EXTERNAL_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_EXTERNAL_TOOL_FORMAT = "auto"
 LOGGER = get_backend_logger("external")
-_REMOTE_FILE_TOOL_NAMES = (
-    "file.read",
-    "file.write",
-    "file.mkdir",
-    "file.move",
-    "file.patch",
-    "file.list",
-    "file.classify",
-    "file.stat",
-    "file.search_text",
-)
-_OPENAI_HARMONY_TOOL_FORMAT = "openai_harmony"
-_HARMONY_TOOL_CALL_RE = re.compile(
-    r"to=(?P<recipient>functions\.[A-Za-z0-9_.]+)\b(?:(?!<\|message\|>).)*<\|message\|>(?P<body>.*?)(?:<\|call\|>)",
-    re.DOTALL,
-)
 
 
 @dataclass(slots=True, frozen=True)
@@ -148,9 +143,9 @@ class ExternalProvider:
             return self._reported_tool_format
         if self._configured_tool_format != DEFAULT_EXTERNAL_TOOL_FORMAT:
             return self._configured_tool_format
-        normalized_model = str(model or "").strip().lower()
-        if normalized_model.startswith("gpt-oss") or "gpt-oss" in normalized_model:
-            return _OPENAI_HARMONY_TOOL_FORMAT
+        inferred_tool_format = preferred_tool_format_for_model(model)
+        if inferred_tool_format:
+            return inferred_tool_format
         return "native" if self._supports_tools else DEFAULT_EXTERNAL_TOOL_FORMAT
 
     def retrieve_response(self, request: ProviderStreamRequest, response_id: str) -> ProviderResponse:
@@ -175,7 +170,7 @@ class ExternalProvider:
 
         tools = self._build_tools(request)
         tool_format = self._effective_tool_format(request.model)
-        if tools and (self._supports_tools or tool_format == _OPENAI_HARMONY_TOOL_FORMAT):
+        if tools and (self._supports_tools or tool_format in {_OPENAI_HARMONY_TOOL_FORMAT, _XML_TOOL_FORMAT}):
             yield from self._stream_response_with_tool_loops(
                 request,
                 tools=tools,
@@ -324,10 +319,15 @@ class ExternalProvider:
     ) -> Iterable[ProviderStreamEvent]:
         previous_response_id = request.previous_response_id
         tool_outputs: list[dict[str, str]] = []
+        productive_tool_rounds = 0
+        max_tool_rounds = max(1, self._config.max_tool_rounds)
+        round_index = 0
 
-        for round_index in range(max(1, self._config.max_tool_rounds)):
+        while True:
             if stop_requested and stop_requested():
                 return
+            current_round_index = round_index
+            round_index += 1
             payload = self._build_payload(
                 request,
                 tools=tools,
@@ -345,7 +345,7 @@ class ExternalProvider:
                 ):
                     if parsed.type == "response.created":
                         result.response_id = parsed.response_id or result.response_id
-                        if round_index == 0:
+                        if current_round_index == 0:
                             yield ProviderStreamEvent(type="response.created", response_id=result.response_id, phase="thinking")
                         else:
                             yield ProviderStreamEvent(type="progress", response_id=result.response_id, phase="thinking")
@@ -378,7 +378,7 @@ class ExternalProvider:
             else:
                 result = self._post_sync_response(payload, auth_token=self._resolve_auth_token(request))
                 if result.response_id:
-                    if round_index == 0:
+                    if current_round_index == 0:
                         yield ProviderStreamEvent(type="response.created", response_id=result.response_id, phase="thinking")
                     else:
                         yield ProviderStreamEvent(type="progress", response_id=result.response_id, phase="thinking")
@@ -393,9 +393,11 @@ class ExternalProvider:
                 harmony_calls = _extract_harmony_tool_calls(result.text, tools)
                 if harmony_calls:
                     result.tool_calls = harmony_calls
+            if tool_format == _XML_TOOL_FORMAT and not result.tool_calls:
+                xml_calls = _extract_xml_tool_calls(result.text, tools)
+                if xml_calls:
+                    result.tool_calls = xml_calls
             if result.tool_calls:
-                if round_index + 1 >= max(1, self._config.max_tool_rounds):
-                    raise LLMProviderError("External provider exceeded the maximum number of tool rounds.")
                 previous_response_id = result.response_id or previous_response_id
                 yield ProviderStreamEvent(
                     type="progress",
@@ -409,6 +411,13 @@ class ExternalProvider:
                     tool_format=tool_format,
                     stop_requested=stop_requested,
                 )
+                if tool_outputs and not all(
+                    tool_result_was_explicitly_rejected(str(output.get("output") or ""))
+                    for output in tool_outputs
+                ):
+                    productive_tool_rounds += 1
+                    if productive_tool_rounds > max_tool_rounds:
+                        raise LLMProviderError("External provider exceeded the maximum number of tool rounds.")
                 continue
             if not result.completed:
                 raise LLMProviderError("Response stream ended before a completed event was received.")
@@ -428,8 +437,6 @@ class ExternalProvider:
             )
             return
 
-        raise LLMProviderError("External provider exceeded the maximum number of tool rounds.")
-
     def _build_payload(
         self,
         request: ProviderStreamRequest,
@@ -439,9 +446,14 @@ class ExternalProvider:
         previous_response_id: str | None,
         tool_outputs: list[dict[str, str]],
     ) -> dict[str, Any]:
+        request_messages = (
+            request.tool_loop_context_messages
+            if tool_outputs and request.tool_loop_context_messages
+            else request.messages
+        )
         payload: dict[str, Any] = {
             "model": request.model,
-            "messages": list(request.messages),
+            "messages": list(request_messages),
             "latest_user_text": request.latest_user_text,
             "instructions": request.instructions,
             "metadata": {
@@ -471,14 +483,7 @@ class ExternalProvider:
     def _build_tools(self, request: ProviderStreamRequest) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
         if request.backend_tools and request.backend_tool_callback is not None:
-            tools.extend(
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters_json_schema": dict(tool.parameters_json_schema),
-                }
-                for tool in request.backend_tools
-            )
+            tools.extend(tool_to_canonical_payload(tool) for tool in request.backend_tools)
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
             tools.extend(_remote_file_tools())
         return tools
@@ -514,8 +519,9 @@ class ExternalProvider:
                 result = f"Tool {call.name} failed: {exc}"
             LOGGER.info("tool_result_returned name=%s chars=%s", call.name, len(result))
             output_payload = {"tool_call_id": call.call_id, "output": result}
-            if tool_format == _OPENAI_HARMONY_TOOL_FORMAT:
+            if tool_format in {_OPENAI_HARMONY_TOOL_FORMAT, _XML_TOOL_FORMAT}:
                 output_payload["tool_name"] = call.name
+            if tool_format == _OPENAI_HARMONY_TOOL_FORMAT:
                 harmony_name = harmony_name_by_tool_name.get(call.name)
                 if harmony_name:
                     output_payload["harmony_name"] = harmony_name
@@ -812,159 +818,29 @@ def _tool_calls_from_payload(value: object) -> list[_ExternalToolCall]:
 
 
 def _remote_file_tools() -> list[dict[str, Any]]:
-    return [
-        {
-            "name": "file.read",
-            "description": "Read a UTF-8 text file from the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string", "description": "File path to read."},
-                },
-            },
-        },
-        {
-            "name": "file.write",
-            "description": "Write text or base64-decoded bytes to a file on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path", "content"],
-                "properties": {
-                    "path": {"type": "string", "description": "Target file path."},
-                    "content": {"type": "string", "description": "Full replacement content as UTF-8 text or base64 data."},
-                    "encoding": {
-                        "type": "string",
-                        "description": "Content encoding. Use 'utf-8' for text or 'base64' for binary data.",
-                        "enum": ["utf-8", "base64"],
-                    },
-                },
-            },
-        },
-        {
-            "name": "file.mkdir",
-            "description": "Create a directory on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path to create."},
-                    "parents": {"type": "boolean", "description": "Create parent directories as needed."},
-                    "exist_ok": {"type": "boolean", "description": "Do not fail if the directory already exists."},
-                },
-            },
-        },
-        {
-            "name": "file.move",
-            "description": "Move or rename a file or directory on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["old_path", "new_path"],
-                "properties": {
-                    "old_path": {"type": "string", "description": "Existing source path."},
-                    "new_path": {"type": "string", "description": "Destination path."},
-                    "create_parent": {"type": "boolean", "description": "Create destination parent directories as needed."},
-                    "overwrite": {"type": "boolean", "description": "Replace an existing destination file if true."},
-                },
-            },
-        },
-        {
-            "name": "file.patch",
-            "description": "Apply a textual patch to a file on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path", "patch"],
-                "properties": {
-                    "path": {"type": "string", "description": "Target file path."},
-                    "patch": {"type": "string", "description": "Patch text to apply."},
-                },
-            },
-        },
-        {
-            "name": "file.list",
-            "description": "List files or directories under a path on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path to list."},
-                },
-            },
-        },
-        {
-            "name": "file.classify",
-            "description": "Classify a file or directory on the executor machine, similar to the unix file command.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string", "description": "Path to classify."},
-                },
-            },
-        },
-        {
-            "name": "file.stat",
-            "description": "Return file or directory metadata for a path on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": {"type": "string", "description": "Path to inspect."},
-                },
-            },
-        },
-        {
-            "name": "file.search_text",
-            "description": "Search for text within files on the executor machine.",
-            "parameters_json_schema": {
-                "type": "object",
-                "required": ["path", "query"],
-                "properties": {
-                    "path": {"type": "string", "description": "Directory or file path to search."},
-                    "query": {"type": "string", "description": "Text or pattern to search for."},
-                },
-            },
-        },
-    ]
+    return [tool_to_canonical_payload(tool) for tool in REMOTE_FILE_TOOL_DEFINITIONS]
 
 
 def _decorate_tools_for_transport(tools: list[dict[str, Any]], *, tool_format: str) -> list[dict[str, Any]]:
-    if tool_format != _OPENAI_HARMONY_TOOL_FORMAT:
-        return [dict(tool) for tool in tools]
-    harmony_name_by_tool_name = _harmony_name_by_tool_name(tools)
-    decorated: list[dict[str, Any]] = []
-    for tool in tools:
-        payload = dict(tool)
-        tool_name = str(tool.get("name") or "").strip()
-        harmony_name = harmony_name_by_tool_name.get(tool_name)
-        if harmony_name:
-            payload["harmony_name"] = harmony_name
-            payload["namespace"] = "functions"
-            payload["recipient"] = f"functions.{harmony_name}"
-        decorated.append(payload)
-    return decorated
+    return _decorate_tools_for_transport_shared(tools, tool_format=tool_format)
 
 
 def _extract_harmony_tool_calls(text: str, tools: list[dict[str, Any]]) -> list[_ExternalToolCall]:
-    normalized = str(text or "").strip()
-    if not normalized:
-        return []
-    tool_name_by_harmony_name = _tool_name_by_harmony_name(tools)
     calls: list[_ExternalToolCall] = []
-    for match in _HARMONY_TOOL_CALL_RE.finditer(normalized):
-        recipient = str(match.group("recipient") or "").strip()
-        harmony_name = recipient.removeprefix("functions.").strip()
-        tool_name = tool_name_by_harmony_name.get(harmony_name)
-        if not tool_name:
-            tool_name = harmony_name if harmony_name in {str(tool.get("name") or "").strip() for tool in tools} else ""
-        if not tool_name:
-            continue
-        raw_arguments = str(match.group("body") or "").strip()
-        try:
-            parsed_arguments = json.loads(raw_arguments) if raw_arguments else {}
-        except json.JSONDecodeError:
-            parsed_arguments = {}
-        arguments = dict(parsed_arguments) if isinstance(parsed_arguments, dict) else {}
+    for tool_name, arguments in _extract_harmony_tool_calls_shared(text, tools):
+        calls.append(
+            _ExternalToolCall(
+                call_id=uuid.uuid4().hex,
+                name=tool_name,
+                arguments=arguments,
+            )
+        )
+    return calls
+
+
+def _extract_xml_tool_calls(text: str, tools: list[dict[str, Any]]) -> list[_ExternalToolCall]:
+    calls: list[_ExternalToolCall] = []
+    for tool_name, arguments in _extract_xml_tool_calls_shared(text, tools):
         calls.append(
             _ExternalToolCall(
                 call_id=uuid.uuid4().hex,
@@ -983,31 +859,7 @@ def _tool_name_by_harmony_name(tools: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def _harmony_name_by_tool_name(tools: list[dict[str, Any]]) -> dict[str, str]:
-    assigned: dict[str, str] = {}
-    used: set[str] = set()
-    for tool in tools:
-        tool_name = str(tool.get("name") or "").strip()
-        if not tool_name:
-            continue
-        preferred = str(tool.get("harmony_name") or "").strip()
-        candidate = preferred or _make_harmony_tool_name(tool_name)
-        unique = candidate
-        suffix = 2
-        while unique in used:
-            unique = f"{candidate}_{suffix}"
-            suffix += 1
-        used.add(unique)
-        assigned[tool_name] = unique
-    return assigned
-
-
-def _make_harmony_tool_name(tool_name: str) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9_]+", "_", str(tool_name or "").strip()).strip("_")
-    if not normalized:
-        normalized = "tool"
-    if normalized[0].isdigit():
-        normalized = f"tool_{normalized}"
-    return normalized
+    return _harmony_name_by_tool_name_shared(tools)
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1050,7 +902,7 @@ def _normalize_tool_format(value: object) -> str:
         return DEFAULT_EXTERNAL_TOOL_FORMAT
     if normalized == "harmony":
         return _OPENAI_HARMONY_TOOL_FORMAT
-    if normalized in {"native", _OPENAI_HARMONY_TOOL_FORMAT, DEFAULT_EXTERNAL_TOOL_FORMAT}:
+    if normalized in {"native", _OPENAI_HARMONY_TOOL_FORMAT, _XML_TOOL_FORMAT, DEFAULT_EXTERNAL_TOOL_FORMAT}:
         return normalized
     return DEFAULT_EXTERNAL_TOOL_FORMAT
 

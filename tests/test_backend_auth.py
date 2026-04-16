@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from backend.auth import hash_password, verify_password
+from backend.json_server import WorkspaceJSONServer
+from backend.container import build_backend_services
+
+
+class BackendAuthTests(unittest.TestCase):
+    def test_password_hash_roundtrip(self) -> None:
+        encoded = hash_password("correct horse battery staple")
+        self.assertTrue(verify_password("correct horse battery staple", encoded))
+        self.assertFalse(verify_password("wrong password", encoded))
+
+    def test_login_required_session_uses_db_identity_and_blocks_non_admin_settings_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            user = backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_id = server.open_client_session()
+
+            with self.assertRaises(PermissionError):
+                server.dispatch(client_id, {"method": "settings.get", "params": {}})
+
+            status = server.dispatch(client_id, {"method": "auth.status", "params": {}})
+            self.assertFalse(status["authenticated"])
+            self.assertFalse(status["guest"])
+
+            login = server.dispatch(
+                client_id,
+                {"method": "auth.login", "params": {"login_name": "alice", "password": "pw123"}},
+            )
+            self.assertTrue(login["authenticated"])
+            self.assertEqual(login["user_id"], user.id)
+            self.assertEqual(login["user_role"], "user")
+
+            settings = server.dispatch(client_id, {"method": "settings.get", "params": {}})
+            self.assertEqual(settings["authenticated_user_id"], user.id)
+            self.assertEqual(settings["login_name"], "alice")
+            self.assertEqual(settings["user_display_name"], "Alice")
+            self.assertEqual(settings["user_role"], "user")
+            self.assertFalse(settings["can_manage_global_settings"])
+
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    client_id,
+                    {"method": "settings.update", "params": {"default_model": "gpt-5-mini"}},
+                )
+
+    def test_admin_login_tracks_created_by_user_and_tool_request_user_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            admin = backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_id = server.open_client_session()
+            server.dispatch(
+                client_id,
+                {"method": "auth.login", "params": {"login_name": "root", "password": "adminpw"}},
+            )
+
+            created = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.create_project",
+                    "params": {"name": "Linux", "description": ""},
+                },
+            )
+            project = created["project"]
+            root_node = created["root_node"]
+            self.assertEqual(project["created_by_user_id"], admin.id)
+
+            conversation_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.create_conversation",
+                    "params": {"selected_node_id": root_node["id"], "title": "firewall"},
+                },
+            )
+            conversation = conversation_payload["conversation"]
+            self.assertEqual(conversation["created_by_user_id"], admin.id)
+
+            request_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "tool.create_request",
+                    "params": {
+                        "conversation_id": conversation["id"],
+                        "tool_name": "file.read",
+                        "arguments": {"path": "/tmp/example.txt"},
+                    },
+                },
+            )
+            self.assertEqual(request_payload["tool_request"]["requested_by_user_id"], admin.id)
+
+    def test_executor_login_is_authenticated_but_not_admin(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            executor = backend.user_repository.create(
+                login_name="builder",
+                display_name="Builder",
+                password_hash=hash_password("execpw"),
+                role="executor",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_id = server.open_client_session()
+
+            login = server.dispatch(
+                client_id,
+                {"method": "auth.login", "params": {"login_name": "builder", "password": "execpw"}},
+            )
+            self.assertTrue(login["authenticated"])
+            self.assertFalse(login["guest"])
+            self.assertEqual(login["user_role"], "executor")
+            self.assertEqual(login["user_id"], executor.id)
+
+            settings = server.dispatch(client_id, {"method": "settings.get", "params": {}})
+            self.assertEqual(settings["user_role"], "executor")
+            self.assertFalse(settings["can_manage_global_settings"])
+
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    client_id,
+                    {"method": "settings.update", "params": {"default_model": "gpt-5-mini"}},
+                )
+
+    def test_executor_register_requires_executor_or_admin_role(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            user = backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            executor_user = backend.user_repository.create(
+                login_name="builder",
+                display_name="Builder",
+                password_hash=hash_password("execpw"),
+                role="executor",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            user_client = server.open_client_session()
+            server.dispatch(
+                user_client,
+                {"method": "auth.login", "params": {"login_name": "alice", "password": "pw123"}},
+            )
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    user_client,
+                    {
+                        "method": "executor.register",
+                        "params": {
+                            "name": "user-executor",
+                            "scope": "global",
+                            "unsafe_full_access": True,
+                            "supported_tools": ["file.read"],
+                        },
+                    },
+                )
+
+            executor_client = server.open_client_session()
+            registration = server.dispatch(
+                executor_client,
+                {"method": "auth.login", "params": {"login_name": "builder", "password": "execpw"}},
+            )
+            self.assertEqual(registration["user_id"], executor_user.id)
+            payload = server.dispatch(
+                executor_client,
+                {
+                    "method": "executor.register",
+                    "params": {
+                        "name": "builder-executor",
+                        "scope": "global",
+                        "unsafe_full_access": True,
+                        "supported_tools": ["file.read"],
+                    },
+                },
+            )
+            self.assertEqual(payload["executor"]["name"], "builder-executor")
+
+    def test_noauth_assigns_unique_guest_sessions_and_allows_guest_workspace_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_a = server.open_client_session()
+            client_b = server.open_client_session()
+
+            status_a = server.dispatch(client_a, {"method": "auth.status", "params": {}})
+            status_b = server.dispatch(client_b, {"method": "auth.status", "params": {}})
+
+            self.assertFalse(status_a["authenticated"])
+            self.assertTrue(status_a["guest"])
+            self.assertEqual(status_a["user_role"], "guest")
+            self.assertTrue(str(status_a["login_name"]).startswith("guest"))
+            self.assertTrue(str(status_b["login_name"]).startswith("guest"))
+            self.assertNotEqual(status_a["login_name"], status_b["login_name"])
+
+            project_payload = server.dispatch(
+                client_a,
+                {
+                    "method": "workspace.create_project",
+                    "params": {"name": "Guest Project", "description": ""},
+                },
+            )
+            self.assertEqual(project_payload["project"]["created_by_user_id"], status_a["user_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
