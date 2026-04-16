@@ -736,7 +736,7 @@ class ConversationService:
                 tool_name = str(item or "").strip()
                 if not tool_name or tool_name in seen:
                     continue
-                if tool_name == "shell.exec":
+                if tool_name in {"shell.exec", "exec_command"}:
                     continue
                 seen.add(tool_name)
                 ordered.append(tool_name)

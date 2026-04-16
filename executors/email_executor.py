@@ -21,7 +21,12 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
-from executors.tool_support import EMAIL_TOOL_DEFINITIONS, EMAIL_TOOL_NAMES
+from executors.tool_support import (
+    EMAIL_TOOL_DEFINITIONS,
+    EMAIL_TOOL_NAMES,
+    GPT_EXECUTOR_TOOL_ALIASES,
+    canonical_executor_tool_name,
+)
 from workspace_backend_config import _as_bool, _as_int, _as_mapping, _as_text, _load_yaml_mapping
 
 
@@ -77,7 +82,7 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
         self._email_config = email_config
 
     def supported_tools(self) -> list[str]:
-        return list(EMAIL_TOOL_NAMES)
+        return [GPT_EXECUTOR_TOOL_ALIASES[name] for name in EMAIL_TOOL_NAMES]
 
     def execute(
         self,
@@ -87,6 +92,7 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
         request_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         del request_context
+        tool_name = canonical_executor_tool_name(tool_name)
         if tool_name == "email.check_connection":
             return self._check_connection()
         if tool_name == "email.list_mailboxes":
@@ -257,7 +263,7 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
         source_mailbox = _mailbox_name(arguments.get("source_mailbox"), default=self._email_config.defaults.mailbox)
         destination_mailbox = _required_text(arguments.get("destination_mailbox"), name="destination_mailbox")
         if source_mailbox == destination_mailbox:
-            raise RuntimeError("email.move_messages requires destination_mailbox to differ from source_mailbox.")
+            raise RuntimeError("move_email_messages requires destination_mailbox to differ from source_mailbox.")
         uids = _message_uid_list(arguments)
         with _imap_connection(self._email_config) as client:
             _select_mailbox(client, source_mailbox, readonly=False)
@@ -278,12 +284,12 @@ class EmailExecutorToolRunner(BaseExecutorToolRunner):
         bcc_addrs = _address_list(arguments.get("bcc"))
         recipients = to_addrs + cc_addrs + bcc_addrs
         if not recipients:
-            raise RuntimeError("email.write_message requires at least one recipient in to, cc, or bcc.")
+            raise RuntimeError("send_email requires at least one recipient in to, cc, or bcc.")
         subject = _required_text(arguments.get("subject"), name="subject")
         text_body = _optional_text(arguments.get("text_body")) or ""
         html_body = _optional_text(arguments.get("html_body")) or ""
         if not text_body and not html_body:
-            raise RuntimeError("email.write_message requires text_body or html_body.")
+            raise RuntimeError("send_email requires text_body or html_body.")
         message = EmailMessage()
         from_email = _required_text(
             _optional_text(arguments.get("from_email")) or self._email_config.identity.from_email,

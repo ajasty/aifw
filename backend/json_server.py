@@ -30,16 +30,32 @@ from executors.repo_memory.tools import REPO_MEMORY_TOOL_DEFINITIONS, REPO_MEMOR
 from executors.tool_support import (
     BUILTIN_EXECUTOR_TOOL_DEFINITIONS,
     EMAIL_TOOL_NAMES,
+    FILE_READ_RANGE_ARGUMENT_KEYS,
+    FILE_READ_RANGE_REJECTION,
+    canonical_executor_tool_name,
+    executor_tool_equivalent_names,
     preferred_tool_format_for_model,
     render_tool_format_guidance,
 )
-from llm_backends.base import LLMProviderError, ProviderFunctionTool, ProviderResponse, ProviderStreamRequest
+from llm_backends.base import (
+    LLMProviderError,
+    ProviderFunctionTool,
+    ProviderResponse,
+    ProviderStreamRequest,
+    format_tool_error_result,
+)
 from models.category_settings import CategorySettings
 from models.tool_request import ExecutorRegistration, ToolRequest
 from models.user import User
 from llm_backends.factory import ProviderConfig
 from llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from services.agent_consult_service import CONSULT_CONTEXT_MODES
+from workspace_protocol.version import (
+    PROTOCOL_VERSION_FIELD,
+    PROTOCOL_VERSION_HEADER,
+    WORKSPACE_PROTOCOL_VERSION,
+    protocol_version_payload,
+)
 from workspace_backend_config import load_workspace_backend_config
 
 from .serializers import (
@@ -320,6 +336,7 @@ class WorkspaceJSONServer:
     def health_payload(self) -> dict[str, object]:
         return {
             "ok": True,
+            **protocol_version_payload(),
             "server": "openai_workspace_backend",
             "transport": "http_poll",
             "transports": ["http_poll", "websocket"],
@@ -340,9 +357,16 @@ class WorkspaceJSONServer:
         return self._json_response(self.health_payload())
 
     async def _handle_session_open(self, request: web.Request) -> web.Response:
-        del request
+        try:
+            payload = await self._decode_request_payload(request)
+        except Exception as exc:
+            return self._error_response(str(exc), status=400)
+        try:
+            self._require_matching_protocol_version(payload.get(PROTOCOL_VERSION_FIELD))
+        except ValueError as exc:
+            return self._error_response(str(exc), status=426)
         client_id = self.open_client_session()
-        return self._json_response({"ok": True, "result": {"client_id": client_id}})
+        return self._json_response({"ok": True, "result": {"client_id": client_id, **protocol_version_payload()}})
 
     async def _handle_session_close(self, request: web.Request) -> web.Response:
         client_id = self._extract_client_id_from_request(request)
@@ -385,7 +409,13 @@ class WorkspaceJSONServer:
                 status=400,
             )
 
-    async def _handle_websocket(self, request: web.Request) -> web.WebSocketResponse:
+    async def _handle_websocket(self, request: web.Request) -> web.StreamResponse:
+        try:
+            self._require_matching_protocol_version(
+                request.query.get(PROTOCOL_VERSION_FIELD) or request.headers.get(PROTOCOL_VERSION_HEADER)
+            )
+        except ValueError as exc:
+            return self._error_response(str(exc), status=426)
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
         client_id = self.open_client_session()
@@ -467,6 +497,21 @@ class WorkspaceJSONServer:
     def _extract_client_id_from_request(self, request: web.Request) -> str:
         return str(request.headers.get("X-Workspace-Client-ID") or "").strip()
 
+    @staticmethod
+    def _require_matching_protocol_version(value: object) -> None:
+        try:
+            version = _parse_protocol_version(value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Protocol version mismatch: client={_format_protocol_version(value)} "
+                f"backend={WORKSPACE_PROTOCOL_VERSION}."
+            ) from exc
+        if version != WORKSPACE_PROTOCOL_VERSION:
+            raise ValueError(
+                f"Protocol version mismatch: client={_format_protocol_version(value)} "
+                f"backend={WORKSPACE_PROTOCOL_VERSION}."
+            )
+
     def _error_response(self, message: str, *, status: int) -> web.Response:
         return self._json_response({"ok": False, "error": {"message": message}}, status=status)
 
@@ -475,7 +520,9 @@ class WorkspaceJSONServer:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Workspace-Client-ID"
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, X-Workspace-Client-ID, X-Workspace-Protocol-Version"
+        )
         return response
 
     def broadcast_event(self, event: str, data: dict[str, object], *, persist: bool = True) -> None:
@@ -575,7 +622,7 @@ class WorkspaceJSONServer:
             if method == "ping":
                 return self.health_payload()
             if method == "auth.status":
-                return self._auth_status(client_id)
+                return self._auth_status(client_id, params)
             if method == "auth.login":
                 return self._auth_login(client_id, params)
             if method == "auth.logout":
@@ -794,6 +841,7 @@ class WorkspaceJSONServer:
         is_guest = user is not None and user.role == "guest" and not user.disabled
         is_authenticated = user is not None and user.role != "guest" and not user.disabled
         return {
+            **protocol_version_payload(),
             "authenticated": is_authenticated,
             "guest": is_guest,
             "auth_required": not self.backend.auth_service.no_auth,
@@ -813,11 +861,13 @@ class WorkspaceJSONServer:
         finally:
             reset_current_user(token)
 
-    def _auth_status(self, client_id: str) -> dict[str, object]:
+    def _auth_status(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_matching_protocol_version(params.get(PROTOCOL_VERSION_FIELD))
         session = self._require_client_session(client_id)
         return self._auth_status_payload(session)
 
     def _auth_login(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_matching_protocol_version(params.get(PROTOCOL_VERSION_FIELD))
         session = self._require_client_session(client_id)
         result = self.backend.auth_service.authenticate(
             login_name=_require_str(params, "login_name"),
@@ -1756,17 +1806,19 @@ class WorkspaceJSONServer:
             self._persist_tool_message(conversation_id=conversation_id, tool_request=refreshed, content=result_text)
             return result_text
         if refreshed.status == "error":
-            error_text = refreshed.error_text or f"Tool {tool_name} failed."
+            error_text = refreshed.error_text or "Remote executor reported an error without details."
+            result_text = format_tool_error_result(tool_name, error_text)
             self._persist_tool_message(
                 conversation_id=conversation_id,
                 tool_request=refreshed,
-                content=f"Tool {tool_name} failed: {error_text}",
+                content=result_text,
             )
-            return f"Tool {tool_name} failed: {error_text}"
+            return result_text
         if refreshed.status == "cancelled":
             message = refreshed.error_text or f"Tool {tool_name} was cancelled."
-            self._persist_tool_message(conversation_id=conversation_id, tool_request=refreshed, content=message)
-            return message
+            result_text = format_tool_error_result(tool_name, message, status="tool_cancelled")
+            self._persist_tool_message(conversation_id=conversation_id, tool_request=refreshed, content=result_text)
+            return result_text
         raise LLMProviderError(f"Remote tool request {refreshed.id} ended in unexpected status '{refreshed.status}'.")
 
     def _run_remote_tool_request(
@@ -1851,7 +1903,7 @@ class WorkspaceJSONServer:
     ) -> dict[str, object]:
         del matching_executors
         payload = dict(arguments)
-        if tool_name in MEMORY_TOOL_NAMES:
+        if canonical_executor_tool_name(tool_name) in MEMORY_TOOL_NAMES:
             payload.setdefault("chat_context", self._build_chat_context(conversation_id))
         return payload
 
@@ -1896,7 +1948,7 @@ class WorkspaceJSONServer:
             requested_by_client_id=client_id,
             conversation_id=conversation_id,
             assistant_message_id=None,
-            tool_name="file.write",
+            tool_name="write_file",
             arguments={
                 "path": path,
                 "content": content,
@@ -2077,7 +2129,9 @@ class WorkspaceJSONServer:
             )
             if isinstance(target_labels, list) and target_labels:
                 lines.append("Available instruction targets: " + ", ".join(str(item) for item in target_labels))
-        file_tools = [tool.name for tool in backend_tools if tool.name.startswith("file.")]
+        file_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("file.")
+        ]
         if file_tools:
             lines.extend(
                 [
@@ -2086,61 +2140,75 @@ class WorkspaceJSONServer:
                     "Available file tools: " + ", ".join(file_tools),
                 ]
             )
-        document_tools = [tool.name for tool in backend_tools if tool.name.startswith("document.")]
+        document_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("document.")
+        ]
         if document_tools:
             lines.extend(
                 [
                     "Connected document tools are available for structured reads of local PDFs and Office documents.",
-                    "Prefer `document.read` over raw file reads for PDF, DOC(X), PPT(X), and XLS(X) files when you need model-friendly structure.",
+                    "Prefer the document read tool over raw file reads for PDF, DOC(X), PPT(X), and XLS(X) files when you need model-friendly structure.",
                 ]
             )
-        email_tools = [tool.name for tool in backend_tools if tool.name.startswith("email.")]
+        email_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("email.")
+        ]
         if email_tools:
             lines.extend(
                 [
                     "Connected email tools are available for mailbox browsing, message reads, attachment reads, and sending mail.",
-                    "Use `email.list_messages` before `email.read_message` or message copy/move/delete operations when you need to narrow down which message UIDs to act on.",
+                    "Use the message-listing tool before message reads or copy/move/delete operations when you need to narrow down which message UIDs to act on.",
                 ]
             )
-        memory_tools = [tool.name for tool in backend_tools if tool.name in MEMORY_TOOL_NAMES]
+        memory_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name) in MEMORY_TOOL_NAMES
+        ]
         if memory_tools:
             lines.extend(
                 [
                     "A connected memory executor is available for category-scoped saved memories.",
-                    "Use `memory.lookup` before `memory.write` when you want to reuse or confirm an existing memory.",
-                    "Use `memory.write` only for durable facts or preferences that should be remembered beyond this reply.",
+                    "Use the memory lookup tool before writing when you want to reuse or confirm an existing memory.",
+                    "Use the memory write tool only for durable facts or preferences that should be remembered beyond this reply.",
                 ]
             )
-        git_tools = [tool.name for tool in backend_tools if tool.name.startswith("git.")]
+        git_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("git.")
+        ]
         if git_tools:
             lines.extend(
                 [
                     "Connected git tools are available on an executor that explicitly enabled git access.",
-                    "Use `git.exec` with explicit argv when git state or history is needed.",
+                    "Use the git command tool with explicit argv when git state or history is needed.",
                 ]
             )
-        build_tools = [tool.name for tool in backend_tools if tool.name.startswith("build.")]
+        build_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("build.")
+        ]
         if build_tools:
             lines.extend(
                 [
                     "Connected build tools are available on an executor that explicitly enabled build commands.",
-                    "Use `build.exec` only for concrete build/test tasks, because build systems may execute repository code.",
+                    "Use the build command tool only for concrete build/test tasks, because build systems may execute repository code.",
                 ]
             )
-        browser_tools = [tool.name for tool in backend_tools if tool.name.startswith("browser.")]
+        browser_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name).startswith("browser.")
+        ]
         if browser_tools:
             lines.extend(
                 [
                     "Connected browser tools are available for reading or changing the current browser URL.",
-                    "Use `browser.get_url` to inspect the current page and `browser.set_url` to navigate when that would help complete the task.",
+                    "Use the browser URL tools to inspect the current page or navigate when that would help complete the task.",
                 ]
             )
-        shell_tools = [tool.name for tool in backend_tools if tool.name == "shell.exec"]
+        shell_tools = [
+            tool.name for tool in backend_tools if canonical_executor_tool_name(tool.name) == "shell.exec"
+        ]
         if shell_tools:
             lines.extend(
                 [
                     "A connected unsafe executor can run shell commands.",
-                    "Use `shell.exec` only when file tools are insufficient and you can name the exact command and why it is needed.",
+                    "Use the shell command tool only when file tools are insufficient and you can name the exact command and why it is needed.",
                 ]
             )
         repo_memory_tools = [tool.name for tool in backend_tools if tool.name in REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME]
@@ -2161,12 +2229,19 @@ class WorkspaceJSONServer:
         tools: list[ProviderFunctionTool] = []
         seen: set[str] = set()
         for registration in self._list_executors_for_conversation(conversation_id):
+            has_repo_memory_read_file = self.backend.tool_request_service.executor_supports_tool(
+                registration,
+                "read_file",
+            )
             for tool_name, tool in _EXECUTOR_FUNCTION_TOOL_BY_NAME.items():
-                if tool_name in seen:
+                canonical_tool_name = canonical_executor_tool_name(tool_name)
+                if canonical_tool_name == "file.read" and has_repo_memory_read_file:
+                    continue
+                if canonical_tool_name in seen:
                     continue
                 if not self._executor_registration_exposes_tool(registration, tool_name):
                     continue
-                seen.add(tool_name)
+                seen.add(canonical_tool_name)
                 tools.append(tool)
         return tools
 
@@ -2174,10 +2249,15 @@ class WorkspaceJSONServer:
         normalized = str(tool_name or "").strip()
         if not normalized:
             return False
-        if normalized in _EMAIL_TOOL_NAMES:
+        equivalent_names = executor_tool_equivalent_names(normalized)
+        canonical_tool_name = canonical_executor_tool_name(normalized)
+        if canonical_tool_name in _EMAIL_TOOL_NAMES:
             advertised = {str(item or "").strip() for item in registration.supported_tools}
-            return normalized in advertised
-        return self.backend.tool_request_service.executor_supports_tool(registration, normalized)
+            return any(name in advertised for name in equivalent_names)
+        return any(
+            self.backend.tool_request_service.executor_supports_tool(registration, name)
+            for name in equivalent_names
+        )
 
     def _execute_backend_function_tool(
         self,
@@ -2217,16 +2297,28 @@ class WorkspaceJSONServer:
                 arguments=arguments,
                 stop_requested=stop_requested,
             )
-        if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME:
+        remote_tool_name = canonical_executor_tool_name(tool_name)
+        if remote_tool_name == "file.read" and any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name=tool_name,
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=FILE_READ_RANGE_REJECTION,
+                structured_json={"rejected": True, "arguments": dict(arguments)},
+            )
+            return FILE_READ_RANGE_REJECTION
+        if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME or remote_tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME:
+            request_tool_name = tool_name if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME else remote_tool_name
             return self._execute_remote_tool_request(
                 requested_by_client_id=requested_by_client_id,
                 conversation_id=conversation_id,
                 assistant_message_id=assistant_message_id,
-                tool_name=tool_name,
+                tool_name=request_tool_name,
                 arguments=arguments,
                 stop_requested=stop_requested,
             )
-        return f"Unknown backend tool: {tool_name}"
+        return format_tool_error_result(tool_name, f"Unknown backend tool: {tool_name}", status="unknown_tool")
 
     def _execute_agent_consult_tool(
         self,
@@ -2239,18 +2331,35 @@ class WorkspaceJSONServer:
         stop_requested: Callable[[], bool] | None,
     ) -> str:
         if stop_requested and stop_requested():
-            return "Tool agent.consult cancelled because the response was stopped."
+            return format_tool_error_result(
+                "agent.consult",
+                "Tool agent.consult cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
 
         target_label = _optional_str(arguments.get("target_agent")) or ""
         task_text = _optional_str(arguments.get("task")) or ""
         context_mode = _optional_str(arguments.get("context_mode")) or "isolated"
         if not target_label:
-            return "Tool agent.consult requires a non-empty target_agent."
+            return format_tool_error_result(
+                "agent.consult",
+                "Tool agent.consult requires a non-empty target_agent.",
+                status="invalid_tool_arguments",
+            )
         if not task_text.strip():
-            return "Tool agent.consult requires a non-empty task."
+            return format_tool_error_result(
+                "agent.consult",
+                "Tool agent.consult requires a non-empty task.",
+                status="invalid_tool_arguments",
+            )
         if context_mode not in CONSULT_CONTEXT_MODES:
             allowed = ", ".join(sorted(CONSULT_CONTEXT_MODES))
-            return f"Tool agent.consult requires context_mode to be one of: {allowed}."
+            return format_tool_error_result(
+                "agent.consult",
+                f"Tool agent.consult requires context_mode to be one of: {allowed}.",
+                status="invalid_tool_arguments",
+                extra={"allowed_context_modes": sorted(CONSULT_CONTEXT_MODES)},
+            )
 
         try:
             target_agent_id, target_agent_name, resolved_label = self._resolve_agent_consult_target(
@@ -2292,7 +2401,7 @@ class WorkspaceJSONServer:
             )
             return result_text
         except Exception as exc:
-            error_text = f"Tool agent.consult failed: {exc}"
+            error_text = format_tool_error_result("agent.consult", exc)
             self._persist_inline_tool_message(
                 conversation_id=conversation_id,
                 tool_name="agent.consult",
@@ -2321,11 +2430,19 @@ class WorkspaceJSONServer:
         stop_requested: Callable[[], bool] | None,
     ) -> str:
         if stop_requested and stop_requested():
-            return "Tool agent.instruct cancelled because the response was stopped."
+            return format_tool_error_result(
+                "agent.instruct",
+                "Tool agent.instruct cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
 
         target_label = _optional_str(arguments.get("target_agent")) or ""
         if not target_label:
-            return "Tool agent.instruct requires a non-empty target_agent."
+            return format_tool_error_result(
+                "agent.instruct",
+                "Tool agent.instruct requires a non-empty target_agent.",
+                status="invalid_tool_arguments",
+            )
 
         try:
             target_agent_id, target_agent_name, resolved_label = self._resolve_agent_consult_target(
@@ -2363,7 +2480,7 @@ class WorkspaceJSONServer:
             )
             return result_text
         except Exception as exc:
-            error_text = f"Tool agent.instruct failed: {exc}"
+            error_text = format_tool_error_result("agent.instruct", exc)
             self._persist_inline_tool_message(
                 conversation_id=conversation_id,
                 tool_name="agent.instruct",
@@ -2390,17 +2507,33 @@ class WorkspaceJSONServer:
         stop_requested: Callable[[], bool] | None,
     ) -> str:
         if stop_requested and stop_requested():
-            return "Tool agent.address cancelled because the response was stopped."
+            return format_tool_error_result(
+                "agent.address",
+                "Tool agent.address cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
 
         target_conversation = _optional_str(arguments.get("target_conversation")) or ""
         target_agent = _optional_str(arguments.get("target_agent")) or ""
         task_text = _optional_str(arguments.get("task")) or ""
         if not target_conversation.strip():
-            return "Tool agent.address requires a non-empty target_conversation."
+            return format_tool_error_result(
+                "agent.address",
+                "Tool agent.address requires a non-empty target_conversation.",
+                status="invalid_tool_arguments",
+            )
         if not target_agent.strip():
-            return "Tool agent.address requires a non-empty target_agent."
+            return format_tool_error_result(
+                "agent.address",
+                "Tool agent.address requires a non-empty target_agent.",
+                status="invalid_tool_arguments",
+            )
         if not task_text.strip():
-            return "Tool agent.address requires a non-empty task."
+            return format_tool_error_result(
+                "agent.address",
+                "Tool agent.address requires a non-empty task.",
+                status="invalid_tool_arguments",
+            )
 
         try:
             delivery = self.backend.agent_address_service.address(
@@ -2444,7 +2577,7 @@ class WorkspaceJSONServer:
             )
             return result_text
         except Exception as exc:
-            error_text = f"Tool agent.address failed: {exc}"
+            error_text = format_tool_error_result("agent.address", exc)
             self._persist_inline_tool_message(
                 conversation_id=conversation_id,
                 tool_name="agent.address",
@@ -2607,7 +2740,11 @@ class WorkspaceJSONServer:
     @staticmethod
     def _format_remote_tool_result(tool_request: ToolRequest) -> str:
         if tool_request.result_json is None:
-            return f"Tool {tool_request.tool_name} returned no result."
+            return format_tool_error_result(
+                tool_request.tool_name,
+                f"Tool {tool_request.tool_name} returned no result.",
+                status="tool_returned_no_result",
+            )
         return json.dumps(tool_request.result_json, ensure_ascii=False, indent=2, sort_keys=True)
 
     def _broadcast_tool_state(
@@ -3194,6 +3331,7 @@ def serve_json_server(
                 {
                     "type": "server",
                     "status": "listening",
+                    **protocol_version_payload(),
                     "host": address[0],
                     "port": address[1],
                     "transport": "http_poll",
@@ -3248,6 +3386,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ollama-base-url", default=loaded_config.provider.ollama.base_url, help=f"Ollama base URL, default {loaded_config.provider.ollama.base_url}")
     parser.add_argument("--ollama-api-key", default=loaded_config.provider.ollama.api_key, help="Optional Ollama API key for hosted web search/fetch tools")
     parser.add_argument("--ollama-request-timeout", type=float, default=loaded_config.provider.ollama.request_timeout_seconds, help=f"Ollama request timeout in seconds, default {loaded_config.provider.ollama.request_timeout_seconds}")
+    parser.add_argument("--ollama-stream-idle-timeout", type=float, default=loaded_config.provider.ollama.stream_idle_timeout_seconds, help=f"Ollama stream idle timeout in seconds, default {loaded_config.provider.ollama.stream_idle_timeout_seconds}")
     parser.add_argument("--ollama-max-tool-rounds", type=int, default=loaded_config.provider.ollama.max_tool_rounds, help=f"Maximum Ollama tool rounds before failing, default {loaded_config.provider.ollama.max_tool_rounds}")
     parser.add_argument("--external-base-url", default=loaded_config.provider.external.base_url, help=f"External provider base URL, default {loaded_config.provider.external.base_url}")
     parser.add_argument("--external-api-key", default=loaded_config.provider.external.api_key, help="Optional external provider API key")
@@ -3306,6 +3445,7 @@ def main(argv: list[str] | None = None) -> int:
         ollama_base_url=str(args.ollama_base_url or "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434",
         ollama_api_key=str(args.ollama_api_key or "").strip() or None,
         ollama_request_timeout_seconds=max(1.0, float(args.ollama_request_timeout)),
+        ollama_stream_idle_timeout_seconds=max(1.0, float(args.ollama_stream_idle_timeout)),
         ollama_max_tool_rounds=max(1, int(args.ollama_max_tool_rounds)),
         external_base_url=str(args.external_base_url or "http://127.0.0.1:8080").strip() or "http://127.0.0.1:8080",
         external_api_key=str(args.external_api_key or "").strip() or None,
@@ -3467,6 +3607,18 @@ def _optional_int(value: object) -> int | None:
     if value is None or value == "":
         return None
     return int(value)
+
+
+def _parse_protocol_version(value: object) -> int:
+    if value is None or value == "" or isinstance(value, bool):
+        raise ValueError("Missing protocol version.")
+    return int(str(value).strip())
+
+
+def _format_protocol_version(value: object) -> str:
+    if value is None or value == "":
+        return "missing"
+    return str(value)
 
 
 def _optional_positive_int(value: object, *, name: str) -> int | None:

@@ -19,6 +19,7 @@ class ProviderConfig:
     ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL
     ollama_api_key: str | None = None
     ollama_request_timeout_seconds: float = 600.0
+    ollama_stream_idle_timeout_seconds: float = 120.0
     ollama_max_tool_rounds: int = 6
     external_base_url: str = DEFAULT_EXTERNAL_BASE_URL
     external_api_key: str | None = None
@@ -54,6 +55,7 @@ def _build_single_provider(provider_name: ProviderKind, resolved: ProviderConfig
                 base_url=resolved.ollama_base_url,
                 api_key=(resolved.ollama_api_key or os.environ.get("OLLAMA_API_KEY", "")).strip() or None,
                 request_timeout_seconds=max(1.0, float(resolved.ollama_request_timeout_seconds)),
+                stream_idle_timeout_seconds=max(1.0, float(resolved.ollama_stream_idle_timeout_seconds)),
                 max_tool_rounds=max(1, int(resolved.ollama_max_tool_rounds)),
             )
         )

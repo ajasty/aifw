@@ -28,7 +28,7 @@ class DocumentExecutorTests(unittest.TestCase):
         payload = base64.b64encode(b"%PDF-sample").decode("ascii")
 
         result = self.runner.execute(
-            "file.write",
+            "write_file",
             {"path": str(path), "content": payload, "encoding": "base64"},
         )
 
@@ -39,7 +39,7 @@ class DocumentExecutorTests(unittest.TestCase):
         payload = base64.b64encode(b"%PDF-root").decode("ascii")
 
         result = self.runner.execute(
-            "file.write",
+            "write_file",
             {"path": "sample.pdf", "content": payload, "encoding": "base64"},
         )
 
@@ -50,9 +50,9 @@ class DocumentExecutorTests(unittest.TestCase):
         source_path = self.root / "incoming.pdf"
         source_path.write_bytes(b"%PDF-move")
 
-        mkdir_result = self.runner.execute("file.mkdir", {"path": "docs/uploads"})
+        mkdir_result = self.runner.execute("create_directory", {"path": "docs/uploads"})
         move_result = self.runner.execute(
-            "file.move",
+            "move_file",
             {
                 "old_path": "incoming.pdf",
                 "new_path": "docs/uploads/final.pdf",
@@ -71,11 +71,11 @@ class DocumentExecutorTests(unittest.TestCase):
         (reports_dir / "summary.txt").write_text("hello", encoding="utf-8")
 
         by_query = self.runner.execute(
-            "file.find",
+            "find_files",
             {"path": str(self.root), "query": "status"},
         )
         by_glob = self.runner.execute(
-            "file.find",
+            "find_files",
             {"path": str(self.root), "glob": "*.txt"},
         )
 
@@ -88,7 +88,7 @@ class DocumentExecutorTests(unittest.TestCase):
         path = self.root / "note.txt"
         path.write_text("hello", encoding="utf-8")
 
-        result = self.runner.execute("file.classify", {"path": "note.txt"})
+        result = self.runner.execute("classify_file", {"path": "note.txt"})
 
         self.assertEqual(result["path"], str(path))
         self.assertIn("text", result["mime_type"])
@@ -101,7 +101,7 @@ class DocumentExecutorTests(unittest.TestCase):
         )
         path.write_bytes(png_bytes)
 
-        result = self.runner.execute("document.read", {"path": "pixel.png"})
+        result = self.runner.execute("read_document", {"path": "pixel.png"})
 
         self.assertEqual(result["document_type"], "image")
         self.assertEqual(result["image_format"], "png")
@@ -127,7 +127,7 @@ class DocumentExecutorTests(unittest.TestCase):
                 ),
             )
 
-        result = self.runner.execute("document.read", {"path": str(path)})
+        result = self.runner.execute("read_document", {"path": str(path)})
 
         self.assertEqual(result["document_type"], "docx")
         self.assertEqual(result["paragraphs"], ["Hello DOCX"])
@@ -149,7 +149,7 @@ class DocumentExecutorTests(unittest.TestCase):
                 ),
             )
 
-        result = self.runner.execute("document.read", {"path": str(path)})
+        result = self.runner.execute("read_document", {"path": str(path)})
 
         self.assertEqual(result["document_type"], "pptx")
         self.assertEqual(result["slide_count"], 1)
@@ -189,7 +189,7 @@ class DocumentExecutorTests(unittest.TestCase):
                 ),
             )
 
-        result = self.runner.execute("document.read", {"path": str(path)})
+        result = self.runner.execute("read_document", {"path": str(path)})
 
         self.assertEqual(result["document_type"], "xlsx")
         self.assertEqual(result["sheet_count"], 1)

@@ -9,7 +9,12 @@ from data.db import utc_now
 from data.repositories.conversation_repository import ConversationRepository
 from data.repositories.tree_repository import TreeRepository
 from data.repositories.tool_request_repository import ToolRequestRepository
-from executors.tool_support import EMAIL_TOOL_NAMES
+from executors.tool_support import (
+    EMAIL_TOOL_NAMES,
+    GPT_EXECUTOR_TOOL_ALIASES,
+    canonical_executor_tool_name,
+    executor_tool_equivalent_names,
+)
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_NAMES
 from models.conversation import Conversation
@@ -308,14 +313,18 @@ class ToolRequestService:
         normalized_roots = self._normalize_roots(allowed_roots)
         deduped_tools = sorted({str(value).strip() for value in supported_tools if str(value).strip()})
         if not deduped_tools:
-            deduped_tools = sorted(
+            canonical_defaults = (
                 FILE_TOOL_NAMES
                 | DOCUMENT_SAFE_TOOL_NAMES
                 | REPO_MEMORY_SAFE_TOOL_NAMES
                 | ({"shell.exec"} if unsafe_full_access else set())
             )
+            deduped_tools = sorted(GPT_EXECUTOR_TOOL_ALIASES.get(name, name) for name in canonical_defaults)
+        canonical_deduped_tools = {canonical_executor_tool_name(tool_name) for tool_name in deduped_tools}
         if not unsafe_full_access and not normalized_roots:
-            if not deduped_tools or any(tool_name not in ROOTLESS_SAFE_TOOL_NAMES for tool_name in deduped_tools):
+            if not deduped_tools or any(
+                tool_name not in ROOTLESS_SAFE_TOOL_NAMES for tool_name in canonical_deduped_tools
+            ):
                 raise ValueError(
                     "Safe executors must declare at least one allowed root unless they only advertise "
                     "rootless safe tools."
@@ -347,13 +356,15 @@ class ToolRequestService:
         normalized = str(tool_name or "").strip()
         if not normalized:
             return False
+        equivalent_names = executor_tool_equivalent_names(normalized)
         if registration.supported_tools:
-            return normalized in registration.supported_tools
+            advertised = {str(item or "").strip() for item in registration.supported_tools}
+            return any(name in advertised for name in equivalent_names)
         fallback_tools = set(FILE_TOOL_NAMES)
         fallback_tools.update(DOCUMENT_SAFE_TOOL_NAMES)
         if registration.unsafe_full_access:
             fallback_tools.add("shell.exec")
-        return normalized in fallback_tools
+        return any(name in fallback_tools for name in equivalent_names)
 
     def executor_request_mismatch_reason(
         self,
@@ -377,22 +388,23 @@ class ToolRequestService:
             raise PermissionError(
                 f"Executor '{registration.name}' does not advertise support for tool '{tool_name}'."
             )
+        canonical_tool_name = canonical_executor_tool_name(tool_name)
         if registration.unsafe_full_access:
             return
-        if tool_name not in SAFE_TOOL_NAMES:
+        if canonical_tool_name not in SAFE_TOOL_NAMES:
             raise PermissionError(
                 f"Safe executor '{registration.name}' cannot claim unsupported tool '{tool_name}'. "
                 "Start the executor in unsafe mode to allow unrestricted tools."
             )
-        if tool_name in ROOTLESS_SAFE_TOOL_NAMES:
+        if canonical_tool_name in ROOTLESS_SAFE_TOOL_NAMES:
             return
         paths = list(_extract_candidate_paths(arguments_json))
-        if tool_name == "file.patch":
+        if canonical_tool_name == "file.patch":
             patch_text = str(arguments_json.get("patch") or "")
             paths.extend(extract_patch_paths(patch_text))
             paths = list(dict.fromkeys(path for path in paths if path))
         if not paths:
-            if tool_name in ROOT_DEFAULT_TOOL_NAMES and registration.allowed_roots:
+            if canonical_tool_name in ROOT_DEFAULT_TOOL_NAMES and registration.allowed_roots:
                 return
             raise PermissionError(
                 f"Safe executor '{registration.name}' cannot validate paths for tool '{tool_name}'."

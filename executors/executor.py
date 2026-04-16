@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import suppress
+import difflib
 import getpass
+import hashlib
 import json
 import mimetypes
 import os
@@ -16,7 +19,7 @@ import tempfile
 import threading
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Callable
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
@@ -32,6 +35,7 @@ from conversation_locator import ResolvedWorkspaceTarget, resolve_workspace_targ
 from patch_tools import apply_apply_patch, extract_patch_paths, is_apply_patch_format
 from workspace_backend_config import load_workspace_backend_config
 from workspace_transport.headless import ExecutorJSONConnection
+from executors.tool_support import FILE_READ_RANGE_ARGUMENT_KEYS, FILE_READ_RANGE_REJECTION
 
 
 VERBOSE = False
@@ -140,12 +144,15 @@ class BaseExecutorToolRunner:
         return [path for path, _score in ranked[:3]]
 
     def _read_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
+            raise RuntimeError(FILE_READ_RANGE_REJECTION)
         path = self._resolve_existing_path(arguments.get("path"))
         content = path.read_text(encoding="utf-8", errors="replace")
         return {"path": str(path), "content": content, "size": len(content)}
 
     def _write_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve_path(arguments.get("path"))
+        before_snapshot = _read_text_snapshot(path)
         encoding = str(arguments.get("encoding") or "utf-8").strip().lower() or "utf-8"
         content = str(arguments.get("content") or "")
         if encoding in {"utf-8", "utf8", "text"}:
@@ -155,13 +162,16 @@ class BaseExecutorToolRunner:
             try:
                 data = base64.b64decode(content.encode("ascii"), validate=True)
             except Exception as exc:
-                raise RuntimeError("file.write received invalid base64 content.") from exc
+                raise RuntimeError("write_file received invalid base64 content.") from exc
             resolved_encoding = "base64"
         else:
-            raise RuntimeError("file.write encoding must be 'utf-8' or 'base64'.")
+            raise RuntimeError("write_file encoding must be 'utf-8' or 'base64'.")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-        return {"path": str(path), "bytes_written": len(data), "encoding": resolved_encoding}
+        result: dict[str, Any] = {"path": str(path), "bytes_written": len(data), "encoding": resolved_encoding}
+        if resolved_encoding == "utf-8":
+            result["changed_files"] = _patch_success_result([path], {path: before_snapshot})["changed_files"]
+        return result
 
     def _mkdir_path(self, arguments: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve_path(arguments.get("path"))
@@ -209,16 +219,19 @@ class BaseExecutorToolRunner:
     def _patch_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
         patch_text = str(arguments.get("patch") or "")
         if not patch_text.strip():
-            raise RuntimeError("file.patch requires a non-empty patch.")
+            raise RuntimeError("apply_patch requires a non-empty patch.")
         if is_apply_patch_format(patch_text):
-            changed_paths = apply_apply_patch(patch_text, resolve_path=self._resolve_path)
-            primary_path = str(changed_paths[0]) if changed_paths else ""
-            return {
-                "path": primary_path,
-                "paths": [str(path) for path in changed_paths],
-                "patched": True,
-            }
+            patch_paths = [self._resolve_path(path) for path in extract_patch_paths(patch_text)]
+            before_snapshots = _snapshot_text_files(patch_paths)
+            try:
+                changed_paths = apply_apply_patch(patch_text, resolve_path=self._resolve_path)
+            except Exception as exc:
+                raise RuntimeError(
+                    self._format_patch_failure(str(exc), arguments, patch_text, candidate_paths=patch_paths)
+                ) from exc
+            return _patch_success_result(changed_paths, before_snapshots)
         path = self._resolve_patch_target(arguments, patch_text)
+        before_snapshots = _snapshot_text_files([path])
         patch_binary = shutil.which("patch")
         if patch_binary is None:
             raise RuntimeError("The system 'patch' command is not available on this executor.")
@@ -239,8 +252,15 @@ class BaseExecutorToolRunner:
                 pass
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip()
-            raise RuntimeError(detail or f"patch exited with status {completed.returncode}")
-        return {"path": str(path), "patched": True}
+            raise RuntimeError(
+                self._format_patch_failure(
+                    detail or f"patch exited with status {completed.returncode}",
+                    arguments,
+                    patch_text,
+                    candidate_paths=[path],
+                )
+            )
+        return _patch_success_result([path], before_snapshots)
 
     def _resolve_patch_target(self, arguments: dict[str, Any], patch_text: str) -> Path:
         explicit_path = str(arguments.get("path") or "").strip()
@@ -250,9 +270,35 @@ class BaseExecutorToolRunner:
         if len(patch_paths) == 1:
             return self._resolve_path(patch_paths[0])
         if not patch_paths:
-            raise RuntimeError("file.patch requires a path or a patch body with a target file.")
+            raise RuntimeError("apply_patch requires a path or a patch body with a target file.")
         raise RuntimeError(
-            "file.patch patch body references multiple files; provide an explicit path or use apply_patch format."
+            "apply_patch patch body references multiple files; provide an explicit path or use apply_patch format."
+        )
+
+    def _format_patch_failure(
+        self,
+        detail: str,
+        arguments: dict[str, Any],
+        patch_text: str,
+        *,
+        candidate_paths: list[Path],
+    ) -> str:
+        resolved_paths = list(candidate_paths)
+        explicit_path = str(arguments.get("path") or "").strip()
+        if explicit_path:
+            with suppress(Exception):
+                explicit_resolved = self._resolve_path(explicit_path)
+                if explicit_resolved not in resolved_paths:
+                    resolved_paths.append(explicit_resolved)
+        if not resolved_paths:
+            for raw_path in extract_patch_paths(patch_text)[:3]:
+                with suppress(Exception):
+                    resolved_paths.append(self._resolve_path(raw_path))
+        return _format_patch_failure_with_recovery(
+            detail,
+            patch_text=patch_text,
+            candidate_paths=_dedupe_resolved_paths(resolved_paths),
+            suggest_missing_paths=self._suggest_missing_paths,
         )
 
     def _list_path(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -272,7 +318,7 @@ class BaseExecutorToolRunner:
         limit = _clamp_int(arguments.get("limit"), default=100, minimum=1, maximum=1000)
         include_directories = bool(arguments.get("include_directories", False))
         if not query and not glob:
-            raise RuntimeError("file.find requires a non-empty query or glob.")
+            raise RuntimeError("find_files requires a non-empty query or glob.")
         normalized_query = query.lower()
         matches: list[dict[str, Any]] = []
         candidates = [base_path] if base_path.is_file() else sorted(base_path.rglob("*"))
@@ -385,7 +431,7 @@ class BaseExecutorToolRunner:
         query = str(arguments.get("query") or "").strip()
         limit = _clamp_int(arguments.get("limit"), default=200, minimum=1, maximum=2000)
         if not query:
-            raise RuntimeError("file.search_text requires a non-empty query.")
+            raise RuntimeError("search_text requires a non-empty query.")
         regex = re.compile(re.escape(query))
         matches: list[dict[str, Any]] = []
         paths = [base_path] if base_path.is_file() else sorted(base_path.rglob("*"))
@@ -406,11 +452,11 @@ class BaseExecutorToolRunner:
 
     def _shell_exec(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if not self._unsafe_full_access:
-            raise RuntimeError("shell.exec is only available in unsafe mode.")
-        command = str(arguments.get("command") or "").strip()
+            raise RuntimeError("exec_command is only available in unsafe mode.")
+        command = str(arguments.get("cmd") or arguments.get("command") or "").strip()
         if not command:
-            raise RuntimeError("shell.exec requires a non-empty command.")
-        cwd_path = self._resolve_optional_path(arguments.get("cwd"))
+            raise RuntimeError("exec_command requires a non-empty cmd.")
+        cwd_path = self._resolve_optional_path(arguments.get("workdir") or arguments.get("cwd"))
         cwd = str(cwd_path) if cwd_path is not None else None
         completed = subprocess.run(
             ["bash", "-lc", command],
@@ -615,7 +661,7 @@ class BaseExecutorApp:
         parser.add_argument("--name", default=socket.gethostname(), help="Executor name shown to the backend")
         parser.add_argument("--root", action="append", default=[], help="Allowed root directory in safe mode; repeatable")
         parser.add_argument("--secure", action="store_true", help="Explicit alias for safe mode (the default)")
-        parser.add_argument("--unsafe-full-access", action="store_true", help="Allow unrestricted paths and shell.exec")
+        parser.add_argument("--unsafe-full-access", action="store_true", help="Allow unrestricted paths and exec_command")
         parser.add_argument("--prompt", action="store_true", help="Prompt for y/n approval before executing each tool request")
         parser.add_argument("--verbose", action="store_true", help="Print tool request/result payloads")
         self.add_arguments(parser)
@@ -1012,6 +1058,298 @@ def _clamp_int(value: object, *, default: int, minimum: int, maximum: int) -> in
     except (TypeError, ValueError):
         return default
     return max(minimum, min(resolved, maximum))
+
+
+def _patch_success_result(changed_paths: list[Path], before_snapshots: dict[Path, str | None]) -> dict[str, Any]:
+    paths = _dedupe_resolved_paths(changed_paths)
+    changed_files: list[dict[str, Any]] = []
+    for path in paths:
+        before_text = before_snapshots.get(path)
+        after_text = _read_text_snapshot(path)
+        changed_files.append(
+            {
+                "path": str(path),
+                "before_sha256": _sha256_text(before_text),
+                "after_sha256": _sha256_text(after_text),
+                "before_line_count": _line_count(before_text),
+                "after_line_count": _line_count(after_text),
+                "changed_ranges": _summarize_changed_ranges(before_text, after_text),
+            }
+        )
+    return {
+        "path": str(paths[0]) if paths else "",
+        "paths": [str(path) for path in paths],
+        "patched": True,
+        "changed_files": changed_files,
+    }
+
+
+def _snapshot_text_files(paths: list[Path]) -> dict[Path, str | None]:
+    return {path: _read_text_snapshot(path) for path in _dedupe_resolved_paths(paths)}
+
+
+def _read_text_snapshot(path: Path) -> str | None:
+    if not path.exists() or not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _summarize_changed_ranges(before_text: str | None, after_text: str | None) -> list[dict[str, Any]]:
+    if before_text == after_text:
+        return []
+    if before_text is None:
+        after_lines = _split_snapshot_lines(after_text)
+        return [
+            {
+                "change_type": "added_file",
+                "old_start": None,
+                "old_end": None,
+                "new_start": 1 if after_lines else None,
+                "new_end": len(after_lines) if after_lines else None,
+                "removed_lines": 0,
+                "added_lines": len(after_lines),
+                "preview_source": "after",
+                "preview": _line_preview(after_lines, 0, len(after_lines)),
+            }
+        ]
+    if after_text is None:
+        before_lines = _split_snapshot_lines(before_text)
+        return [
+            {
+                "change_type": "deleted_file",
+                "old_start": 1 if before_lines else None,
+                "old_end": len(before_lines) if before_lines else None,
+                "new_start": None,
+                "new_end": None,
+                "removed_lines": len(before_lines),
+                "added_lines": 0,
+                "preview_source": "before",
+                "preview": _line_preview(before_lines, 0, len(before_lines)),
+            }
+        ]
+
+    before_lines = _split_snapshot_lines(before_text)
+    after_lines = _split_snapshot_lines(after_text)
+    ranges: list[dict[str, Any]] = []
+    matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines, autojunk=False)
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        preview_source = "after" if new_end > new_start else "before"
+        preview_lines = after_lines if preview_source == "after" else before_lines
+        preview_start = new_start if preview_source == "after" else old_start
+        preview_end = new_end if preview_source == "after" else old_end
+        ranges.append(
+            {
+                "change_type": tag,
+                "old_start": old_start + 1 if old_end > old_start else None,
+                "old_end": old_end if old_end > old_start else None,
+                "new_start": new_start + 1 if new_end > new_start else None,
+                "new_end": new_end if new_end > new_start else None,
+                "removed_lines": old_end - old_start,
+                "added_lines": new_end - new_start,
+                "preview_source": preview_source,
+                "preview": _line_preview(preview_lines, preview_start, preview_end),
+            }
+        )
+        if len(ranges) >= 6:
+            break
+    return ranges
+
+
+def _format_patch_failure_with_recovery(
+    detail: str,
+    *,
+    patch_text: str,
+    candidate_paths: list[Path],
+    suggest_missing_paths: Callable[..., list[Path]],
+) -> str:
+    paths = _dedupe_resolved_paths(candidate_paths)
+    anchors = _extract_patch_anchor_lines(patch_text)
+    payload: dict[str, Any] = {
+        "status": "patch_failed",
+        "error": {
+            "message": _truncate_text(str(detail or "").strip() or "patch failed", 700),
+        },
+        "recovery": {
+            "format": "patch_failure_recovery_v1",
+            "failed_patch_anchors": [_truncate_text(anchor, 240) for anchor in anchors[:8]],
+            "targets": [],
+            "recommended_next_step": (
+                "Use the target diagnostics below to construct a corrected patch. "
+                "If the needed edit location is still unclear, request one narrow read_span around the relevant lines."
+            ),
+        },
+    }
+    if not paths:
+        payload["recovery"]["target_resolution"] = "no_target_file_resolved"
+    for path in paths[:3]:
+        text = _read_text_snapshot(path)
+        if text is None:
+            target: dict[str, Any] = {
+                "path": str(path),
+                "exists": False,
+            }
+            suggestions = suggest_missing_paths(str(path), resolved=path)
+            if suggestions:
+                target["suggested_existing_paths"] = [str(item) for item in suggestions[:3]]
+            payload["recovery"]["targets"].append(target)
+            continue
+        file_lines = _split_snapshot_lines(text)
+        target = {
+            "path": str(path),
+            "exists": True,
+            "sha256": _sha256_text(text),
+            "line_count": len(file_lines),
+        }
+        matches = _find_anchor_matches(file_lines, anchors)
+        if matches:
+            target["matching_anchors"] = [
+                {
+                    "line": line_number,
+                    "text": _truncate_text(anchor, 240),
+                }
+                for line_number, anchor in matches[:5]
+            ]
+            excerpt_line = matches[0][0]
+            target["excerpt_around_first_anchor"] = _line_excerpt_records(file_lines, excerpt_line, context=4)
+        elif file_lines:
+            target["matching_anchors"] = []
+            target["current_file_start"] = _line_excerpt_records(file_lines, 1, context=0, max_lines=10)
+        payload["recovery"]["targets"].append(target)
+    return _json_diagnostic(payload, max_chars=4000)
+
+
+def _extract_patch_anchor_lines(patch_text: str) -> list[str]:
+    anchors: list[str] = []
+    for raw_line in patch_text.splitlines():
+        if not raw_line:
+            continue
+        if raw_line.startswith(("--- ", "+++ ", "*** ", "@@")):
+            continue
+        if raw_line[0] not in {" ", "-"}:
+            continue
+        anchor = raw_line[1:].strip()
+        if len(anchor) < 6 or not re.search(r"[A-Za-z0-9_]", anchor):
+            continue
+        if anchor not in anchors:
+            anchors.append(anchor)
+        if len(anchors) >= 12:
+            break
+    return anchors
+
+
+def _find_anchor_matches(lines: list[str], anchors: list[str]) -> list[tuple[int, str]]:
+    matches: list[tuple[int, str]] = []
+    for anchor in anchors:
+        normalized_anchor = anchor.strip()
+        for index, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if stripped == normalized_anchor or normalized_anchor in stripped:
+                matches.append((index, stripped))
+                break
+        if len(matches) >= 6:
+            break
+    return matches
+
+
+def _line_preview(lines: list[str], start: int, end: int, *, context: int = 2, max_lines: int = 14) -> list[dict[str, Any]]:
+    if not lines:
+        return []
+    start_index = max(0, start - context)
+    end_index = min(len(lines), max(end + context, start_index + 1))
+    if end_index - start_index > max_lines:
+        end_index = start_index + max_lines
+    return [{"line": index + 1, "text": lines[index]} for index in range(start_index, end_index)]
+
+
+def _line_excerpt(lines: list[str], line_number: int, *, context: int = 3, max_lines: int = 14) -> list[str]:
+    if not lines:
+        return []
+    start_index = max(0, int(line_number) - 1 - context)
+    end_index = min(len(lines), start_index + max_lines)
+    return [f"{index + 1}: {lines[index]}" for index in range(start_index, end_index)]
+
+
+def _line_excerpt_records(
+    lines: list[str],
+    line_number: int,
+    *,
+    context: int = 3,
+    max_lines: int = 14,
+) -> list[dict[str, Any]]:
+    if not lines:
+        return []
+    start_index = max(0, int(line_number) - 1 - context)
+    end_index = min(len(lines), start_index + max_lines)
+    return [
+        {
+            "line": index + 1,
+            "text": _truncate_text(lines[index], 260),
+        }
+        for index in range(start_index, end_index)
+    ]
+
+
+def _split_snapshot_lines(text: str | None) -> list[str]:
+    if text is None:
+        return []
+    return text.splitlines()
+
+
+def _line_count(text: str | None) -> int | None:
+    if text is None:
+        return None
+    return len(text.splitlines())
+
+
+def _sha256_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _limit_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 80)].rstrip() + "\n[patch recovery context truncated by executor]"
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 24)].rstrip() + " [truncated]"
+
+
+def _json_diagnostic(payload: dict[str, Any], *, max_chars: int) -> str:
+    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+    if len(text) <= max_chars:
+        return text
+    recovery = payload.get("recovery")
+    if isinstance(recovery, dict):
+        recovery["truncated"] = True
+        for target in recovery.get("targets") or []:
+            if not isinstance(target, dict):
+                continue
+            if "excerpt_around_first_anchor" in target:
+                target["excerpt_around_first_anchor"] = target["excerpt_around_first_anchor"][:4]
+            if "current_file_start" in target:
+                target["current_file_start"] = target["current_file_start"][:4]
+            if "matching_anchors" in target:
+                target["matching_anchors"] = target["matching_anchors"][:3]
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def _dedupe_resolved_paths(paths: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    deduped: list[Path] = []
+    for path in paths:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(path)
+    return deduped
 
 
 def main(argv: list[str] | None = None) -> int:

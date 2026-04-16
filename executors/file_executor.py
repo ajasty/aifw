@@ -14,6 +14,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
 from executors.repo_memory.controller_policy import RepoMemoryControllerPolicy
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_NAMES, RepositoryMemoryToolbox
+from executors.tool_support import canonical_executor_tool_name
 
 
 _ENABLEABLE_CAPABILITIES = frozenset({"git", "build"})
@@ -77,6 +78,7 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
         *,
         request_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        tool_name = canonical_executor_tool_name(tool_name)
         if tool_name in self._repo_memory_tools:
             return self._execute_repo_memory_tool(tool_name, arguments, request_context=request_context)
         if tool_name == "file.read":
@@ -109,24 +111,23 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
 
     def supported_tools(self) -> list[str]:
         tools = [
-            "file.read",
-            "file.write",
-            "file.mkdir",
-            "file.move",
-            "file.patch",
-            "file.list",
-            "file.find",
-            "file.stat",
-            "file.classify",
-            "file.search_text",
+            "write_file",
+            "create_directory",
+            "move_file",
+            "apply_patch",
+            "list_files",
+            "find_files",
+            "stat_file",
+            "classify_file",
+            "search_text",
         ]
         if "git" in self._enabled_capabilities:
-            tools.append("git.exec")
+            tools.append("run_git")
         if "build" in self._enabled_capabilities:
-            tools.append("build.exec")
+            tools.append("run_build")
         tools.extend(REPO_MEMORY_TOOL_NAMES)
         if self._unsafe_full_access:
-            tools.append("shell.exec")
+            tools.append("exec_command")
         return tools
 
     def enabled_capabilities(self) -> list[str]:
@@ -216,35 +217,35 @@ class FileExecutorToolRunner(BaseExecutorToolRunner):
         return normalized
 
     def _git_exec(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        self._require_enabled_capability("git", tool_name="git.exec")
+        self._require_enabled_capability("git", tool_name="run_git")
         argv = _coerce_argv(arguments.get("argv"))
         if not argv:
-            raise RuntimeError("git.exec requires a non-empty argv list such as ['status', '--short'].")
+            raise RuntimeError("run_git requires a non-empty argv list such as ['status', '--short'].")
         cwd = self._resolve_optional_path(arguments.get("cwd")) or self.default_root()
         timeout_seconds = _coerce_timeout(arguments.get("timeout_seconds"), default=120)
         result = self._run_argv_command(["git", *argv], cwd=cwd, timeout_seconds=timeout_seconds)
-        result["tool"] = "git.exec"
+        result["tool"] = "run_git"
         result["command"] = "git"
         return result
 
     def _build_exec(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        self._require_enabled_capability("build", tool_name="build.exec")
+        self._require_enabled_capability("build", tool_name="run_build")
         argv = _coerce_argv(arguments.get("argv"))
         if not argv:
             raise RuntimeError(
-                "build.exec requires a non-empty argv list such as ['make', 'test'] or ['./gradlew', 'build']."
+                "run_build requires a non-empty argv list such as ['make', 'test'] or ['./gradlew', 'build']."
             )
         command = argv[0]
         if not _is_allowed_build_command(command):
             allowed = ", ".join(sorted(_ALLOWED_BUILD_COMMAND_NAMES))
             raise RuntimeError(
-                f"build.exec only allows whitelisted build tools. Unsupported command '{command}'. "
+                f"run_build only allows whitelisted build tools. Unsupported command '{command}'. "
                 f"Allowed commands include: {allowed}, plus approved local wrappers like ./gradlew and ./mvnw."
             )
         cwd = self._resolve_optional_path(arguments.get("cwd")) or self.default_root()
         timeout_seconds = _coerce_timeout(arguments.get("timeout_seconds"), default=900)
         result = self._run_argv_command(argv, cwd=cwd, timeout_seconds=timeout_seconds)
-        result["tool"] = "build.exec"
+        result["tool"] = "run_build"
         result["command"] = command
         return result
 

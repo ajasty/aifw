@@ -17,7 +17,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "agent.consult": "Ask another participant privately; target_agent must match enum.",
     "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
     "agent.address": "Send task to an agent in another conversation.",
-    "file.read": "Read UTF-8 file.",
+    "file.read": "Full file read only. No line args; use read_span for line ranges.",
     "file.write": "Write full file content.",
     "file.mkdir": "Create directory.",
     "file.move": "Move or rename path.",
@@ -27,9 +27,22 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "file.classify": "Classify path type.",
     "file.stat": "Get path metadata.",
     "file.search_text": "Search text in files.",
+    "read_text_file": "Full text file read only. No line args; use read_span for ranges.",
+    "write_file": "Write full file content.",
+    "create_directory": "Create directory.",
+    "move_file": "Move or rename path.",
+    "apply_patch": "Apply patch text to file.",
+    "list_files": "List directory.",
+    "find_files": "Find paths by name/glob.",
+    "classify_file": "Classify path type.",
+    "stat_file": "Get path metadata.",
+    "search_text": "Search text in files.",
     "document.read": "Read supported document.",
+    "read_document": "Read supported document.",
     "git.exec": "Run git argv, no shell.",
+    "run_git": "Run git argv, no shell.",
     "build.exec": "Run whitelisted build argv.",
+    "run_build": "Run whitelisted build argv.",
     "email.check_connection": "Check mail connection.",
     "email.list_mailboxes": "List mailboxes.",
     "email.list_messages": "List mailbox messages.",
@@ -42,11 +55,28 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "email.create_mailbox": "Create mailbox.",
     "email.rename_mailbox": "Rename mailbox.",
     "email.delete_mailbox": "Delete mailbox.",
+    "check_email_connection": "Check mail connection.",
+    "list_mailboxes": "List mailboxes.",
+    "list_email_messages": "List mailbox messages.",
+    "read_email_message": "Read email message.",
+    "read_email_attachment": "Read email attachment.",
+    "delete_email_messages": "Delete message UIDs.",
+    "copy_email_messages": "Copy message UIDs.",
+    "move_email_messages": "Move message UIDs.",
+    "send_email": "Send email.",
+    "create_mailbox": "Create mailbox.",
+    "rename_mailbox": "Rename mailbox.",
+    "delete_mailbox": "Delete mailbox.",
     "memory.lookup": "Search stored memories.",
     "memory.write": "Write memory note.",
+    "lookup_memory": "Search stored memories.",
+    "write_memory": "Write memory note.",
     "browser.get_url": "Get browser URL.",
     "browser.set_url": "Set browser URL.",
+    "get_browser_url": "Get browser URL.",
+    "set_browser_url": "Set browser URL.",
     "shell.exec": "Run unsafe shell command.",
+    "exec_command": "Run unsafe shell command.",
     "repo_map": "Find likely files/symbols for query.",
     "symbol_lookup": "Find declarations/definitions by symbol name.",
     "search_code_lexical": "Ripgrep text/code search.",
@@ -59,6 +89,217 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "reindex_file": "Reindex one file.",
     "reindex_repo": "Reindex repository root.",
 }
+FILE_READ_RANGE_ARGUMENT_KEYS = frozenset({"start_line", "end_line", "line_start", "line_end"})
+FILE_READ_RANGE_REJECTION = (
+    "Rejected file.read call: file.read does not support line-range arguments. "
+    "Use read_span with start_line and end_line for bounded reads."
+)
+GPT_EXECUTOR_TOOL_ALIASES = {
+    "file.read": "read_text_file",
+    "file.write": "write_file",
+    "file.mkdir": "create_directory",
+    "file.move": "move_file",
+    "file.patch": "apply_patch",
+    "file.list": "list_files",
+    "file.find": "find_files",
+    "file.classify": "classify_file",
+    "file.stat": "stat_file",
+    "file.search_text": "search_text",
+    "document.read": "read_document",
+    "git.exec": "run_git",
+    "build.exec": "run_build",
+    "email.check_connection": "check_email_connection",
+    "email.list_mailboxes": "list_mailboxes",
+    "email.list_messages": "list_email_messages",
+    "email.read_message": "read_email_message",
+    "email.read_attachment": "read_email_attachment",
+    "email.delete_messages": "delete_email_messages",
+    "email.copy_messages": "copy_email_messages",
+    "email.move_messages": "move_email_messages",
+    "email.write_message": "send_email",
+    "email.create_mailbox": "create_mailbox",
+    "email.rename_mailbox": "rename_mailbox",
+    "email.delete_mailbox": "delete_mailbox",
+    "memory.lookup": "lookup_memory",
+    "memory.write": "write_memory",
+    "browser.get_url": "get_browser_url",
+    "browser.set_url": "set_browser_url",
+    "shell.exec": "exec_command",
+}
+EXECUTOR_TOOL_ALIAS_TO_CANONICAL = {
+    alias: canonical for canonical, alias in GPT_EXECUTOR_TOOL_ALIASES.items()
+}
+_GPT_EXECUTOR_TOOL_DESCRIPTION_OVERRIDES = {
+    "read_text_file": (
+        "Read a UTF-8 text file in full. Do not pass line ranges; use read_span with start_line and end_line "
+        "when you only need part of a source file."
+    ),
+    "write_file": (
+        "Write a complete file. Use for new files or full-file replacement; use apply_patch for focused edits "
+        "to existing text files."
+    ),
+    "create_directory": "Create a directory. Parent directories are created by default.",
+    "move_file": "Move or rename a file or directory.",
+    "apply_patch": (
+        "Apply a patch to one or more text files. Prefer the standard apply_patch format with "
+        "*** Begin Patch and explicit Update/Add/Delete File sections."
+    ),
+    "list_files": "List the immediate entries in a directory.",
+    "find_files": "Find files by name substring or glob from a base directory.",
+    "classify_file": "Identify a file or directory type, MIME type, size, and basic metadata.",
+    "stat_file": "Return basic file or directory metadata.",
+    "search_text": "Search for a literal text string under a file or directory.",
+    "read_document": "Read a PDF, Office document, or image into structured model-friendly data.",
+    "run_git": "Run a git command using argv, without a shell.",
+    "run_build": "Run a whitelisted build or test command using argv, without a shell.",
+    "exec_command": "Run a shell command with bash -lc on an unsafe executor.",
+}
+_GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
+    "read_text_file": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "File path to read in full."},
+        },
+    },
+    "write_file": {
+        "type": "object",
+        "required": ["path", "content"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Target file path."},
+            "content": {"type": "string", "description": "Complete file contents."},
+            "encoding": {
+                "type": "string",
+                "description": "Use utf-8 for text or base64 for binary content. Defaults to utf-8.",
+                "enum": ["utf-8", "base64"],
+            },
+        },
+    },
+    "create_directory": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Directory path to create."},
+            "parents": {"type": "boolean", "description": "Create parent directories as needed. Defaults to true."},
+            "exist_ok": {"type": "boolean", "description": "Do not fail if the directory exists. Defaults to true."},
+        },
+    },
+    "move_file": {
+        "type": "object",
+        "required": ["old_path", "new_path"],
+        "additionalProperties": False,
+        "properties": {
+            "old_path": {"type": "string", "description": "Existing source path."},
+            "new_path": {"type": "string", "description": "Destination path."},
+            "create_parent": {"type": "boolean", "description": "Create destination parents. Defaults to true."},
+            "overwrite": {"type": "boolean", "description": "Replace an existing destination file when true."},
+        },
+    },
+    "apply_patch": {
+        "type": "object",
+        "required": ["patch"],
+        "additionalProperties": False,
+        "properties": {
+            "patch": {
+                "type": "string",
+                "description": (
+                    "Patch body. Prefer the apply_patch format beginning with *** Begin Patch and ending "
+                    "with *** End Patch."
+                ),
+            },
+            "path": {
+                "type": "string",
+                "description": "Optional target file path for plain unified patches; omit for apply_patch format.",
+            },
+        },
+    },
+    "list_files": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Directory or file path to list."},
+        },
+    },
+    "find_files": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Base directory or file path."},
+            "query": {"type": "string", "description": "Case-insensitive substring to match in names or paths."},
+            "glob": {"type": "string", "description": "Optional glob pattern such as '*.py' or 'src/*test*'."},
+            "limit": {"type": "integer", "description": "Maximum matches to return."},
+            "include_directories": {"type": "boolean", "description": "Include matching directories when true."},
+        },
+    },
+    "classify_file": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Path to classify."},
+        },
+    },
+    "stat_file": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Path to inspect."},
+        },
+    },
+    "search_text": {
+        "type": "object",
+        "required": ["path", "query"],
+        "additionalProperties": False,
+        "properties": {
+            "path": {"type": "string", "description": "Base file or directory path."},
+            "query": {"type": "string", "description": "Literal text to search for."},
+            "limit": {"type": "integer", "description": "Maximum matches to return."},
+        },
+    },
+    "run_git": {
+        "type": "object",
+        "required": ["argv"],
+        "additionalProperties": False,
+        "properties": {
+            "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "cwd": {"type": "string", "description": "Optional working directory."},
+            "timeout_seconds": {"type": "integer", "description": "Optional command timeout."},
+        },
+    },
+    "run_build": {
+        "type": "object",
+        "required": ["argv"],
+        "additionalProperties": False,
+        "properties": {
+            "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "cwd": {"type": "string", "description": "Optional working directory."},
+            "timeout_seconds": {"type": "integer", "description": "Optional command timeout."},
+        },
+    },
+    "exec_command": {
+        "type": "object",
+        "required": ["cmd"],
+        "additionalProperties": False,
+        "properties": {
+            "cmd": {"type": "string", "description": "Shell command to execute with bash -lc."},
+            "workdir": {"type": "string", "description": "Optional working directory."},
+            "yield_time_ms": {
+                "type": "integer",
+                "description": "Accepted for GPT tool compatibility; currently ignored by the executor.",
+            },
+            "max_output_tokens": {
+                "type": "integer",
+                "description": "Accepted for GPT tool compatibility; currently ignored by the executor.",
+            },
+        },
+    },
+}
 
 
 @dataclass(slots=True, frozen=True)
@@ -68,6 +309,25 @@ class ProviderFunctionTool:
     parameters_json_schema: dict[str, Any]
     openai_responses_type: str | None = None
     harmony_name: str | None = None
+
+
+def canonical_executor_tool_name(tool_name: str) -> str:
+    normalized = str(tool_name or "").strip()
+    return EXECUTOR_TOOL_ALIAS_TO_CANONICAL.get(normalized, normalized)
+
+
+def executor_tool_equivalent_names(tool_name: str) -> tuple[str, ...]:
+    normalized = str(tool_name or "").strip()
+    if not normalized:
+        return ()
+    canonical = canonical_executor_tool_name(normalized)
+    names = [canonical]
+    alias = GPT_EXECUTOR_TOOL_ALIASES.get(canonical)
+    if alias:
+        names.append(alias)
+    if normalized not in names:
+        names.append(normalized)
+    return tuple(dict.fromkeys(name for name in names if name))
 
 
 def tool_to_canonical_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
@@ -350,10 +610,14 @@ def render_xml_tool_calling_guidance(
 FILE_TOOL_DEFINITIONS = (
     ProviderFunctionTool(
         name="file.read",
-        description="Read a UTF-8 text file from a connected executor.",
+        description=(
+            "Read a UTF-8 text file from a connected executor as a full-file fallback. "
+            "Do not pass line-range arguments. Use read_span with start_line and end_line for bounded reads."
+        ),
         parameters_json_schema={
             "type": "object",
             "required": ["path"],
+            "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "File path to read."},
             },
@@ -871,6 +1135,41 @@ SHELL_TOOL_DEFINITIONS = (
     ),
 )
 
+
+_CANONICAL_EXECUTOR_TOOL_DEFINITIONS = (
+    *FILE_TOOL_DEFINITIONS,
+    *DOCUMENT_TOOL_DEFINITIONS,
+    *GIT_TOOL_DEFINITIONS,
+    *BUILD_TOOL_DEFINITIONS,
+    *EMAIL_TOOL_DEFINITIONS,
+    *MEMORY_TOOL_DEFINITIONS,
+    *BROWSER_TOOL_DEFINITIONS,
+    *SHELL_TOOL_DEFINITIONS,
+)
+_CANONICAL_EXECUTOR_TOOL_DEFINITIONS_BY_NAME = {
+    tool.name: tool for tool in _CANONICAL_EXECUTOR_TOOL_DEFINITIONS
+}
+
+
+def _alias_executor_tool(canonical_name: str, alias_name: str) -> ProviderFunctionTool:
+    canonical_tool = _CANONICAL_EXECUTOR_TOOL_DEFINITIONS_BY_NAME[canonical_name]
+    description = _GPT_EXECUTOR_TOOL_DESCRIPTION_OVERRIDES.get(alias_name)
+    schema = _GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES.get(alias_name)
+    return ProviderFunctionTool(
+        name=alias_name,
+        description=description
+        or compact_tool_description(alias_name, canonical_tool.description)
+        or canonical_tool.description,
+        parameters_json_schema=deepcopy(schema or canonical_tool.parameters_json_schema),
+        harmony_name=alias_name,
+    )
+
+
+GPT_EXECUTOR_TOOL_DEFINITIONS = tuple(
+    _alias_executor_tool(canonical_name, alias_name)
+    for canonical_name, alias_name in GPT_EXECUTOR_TOOL_ALIASES.items()
+)
+
 WEB_SEARCH_TOOL = ProviderFunctionTool(
     name="web_search",
     description="Search the web for current information and return ranked results with titles, URLs, and snippets.",
@@ -905,18 +1204,14 @@ WEB_TOOL_DEFINITIONS = (
     WEB_FETCH_TOOL,
 )
 
-REMOTE_FILE_TOOL_DEFINITIONS = FILE_TOOL_DEFINITIONS
+REMOTE_FILE_TOOL_DEFINITIONS = tuple(
+    tool for tool in GPT_EXECUTOR_TOOL_DEFINITIONS if canonical_executor_tool_name(tool.name).startswith("file.")
+)
 REMOTE_FILE_TOOL_NAMES = tuple(tool.name for tool in REMOTE_FILE_TOOL_DEFINITIONS)
 
 BUILTIN_EXECUTOR_TOOL_DEFINITIONS = (
-    *FILE_TOOL_DEFINITIONS,
-    *DOCUMENT_TOOL_DEFINITIONS,
-    *GIT_TOOL_DEFINITIONS,
-    *BUILD_TOOL_DEFINITIONS,
-    *EMAIL_TOOL_DEFINITIONS,
-    *MEMORY_TOOL_DEFINITIONS,
-    *BROWSER_TOOL_DEFINITIONS,
-    *SHELL_TOOL_DEFINITIONS,
+    *GPT_EXECUTOR_TOOL_DEFINITIONS,
+    *_CANONICAL_EXECUTOR_TOOL_DEFINITIONS,
 )
 BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME = {
     tool.name: tool for tool in BUILTIN_EXECUTOR_TOOL_DEFINITIONS
@@ -1075,6 +1370,9 @@ __all__ = [
     "EMAIL_TOOL_NAMES",
     "FILE_TOOL_DEFINITIONS",
     "GIT_TOOL_DEFINITIONS",
+    "GPT_EXECUTOR_TOOL_ALIASES",
+    "GPT_EXECUTOR_TOOL_DEFINITIONS",
+    "EXECUTOR_TOOL_ALIAS_TO_CANONICAL",
     "MEMORY_TOOL_DEFINITIONS",
     "OPENAI_HARMONY_TOOL_FORMAT",
     "ProviderFunctionTool",
@@ -1084,9 +1382,11 @@ __all__ = [
     "WEB_FETCH_TOOL",
     "WEB_SEARCH_TOOL",
     "WEB_TOOL_DEFINITIONS",
+    "canonical_executor_tool_name",
     "compact_json_schema",
     "compact_tool_description",
     "decorate_tools_for_transport",
+    "executor_tool_equivalent_names",
     "extract_harmony_tool_calls",
     "extract_xml_tool_calls",
     "extract_xml_tool_calls_with_leading_text",

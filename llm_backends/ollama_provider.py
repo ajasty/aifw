@@ -12,13 +12,16 @@ from typing import Any, Callable, Iterable
 from app.config import ollama_model_supports_thinking, ollama_reasoning_requests_thinking, ollama_think_argument_for_reasoning_effort
 from backend.logging_utils import get_backend_logger, log_web_request
 from executors.tool_support import (
+    OPENAI_HARMONY_TOOL_FORMAT,
     REMOTE_FILE_TOOL_DEFINITIONS,
     REMOTE_FILE_TOOL_NAMES,
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
     extract_xml_tool_calls_with_leading_text,
+    harmony_name_by_tool_name,
     is_nemotron_model as _is_nemotron_model,
-    tool_to_compact_function_call_payload,
+    preferred_tool_format_for_model,
+    tool_to_function_call_payload,
 )
 from .base import (
     LLMProviderError,
@@ -27,9 +30,8 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
-    tool_result_was_explicitly_rejected,
+    format_tool_error_result,
 )
-from .tool_loop_compaction import compact_tool_loop_messages
 from .ollama_web_tools import (
     FallbackWebToolClient,
     FallbackWebToolConfig,
@@ -64,6 +66,7 @@ class OllamaProviderConfig:
     base_url: str = DEFAULT_OLLAMA_BASE_URL
     api_key: str | None = None
     request_timeout_seconds: float = 600.0
+    stream_idle_timeout_seconds: float = 120.0
     web_tool_timeout_seconds: float = 30.0
     max_tool_rounds: int = 6
 
@@ -123,9 +126,9 @@ class OllamaProvider:
         stop_requested: Callable[[], bool] | None = None,
     ) -> Iterable[ProviderStreamEvent]:
         response_id = f"ollama-{uuid.uuid4().hex}"
+        tool_name_map = _ollama_tool_name_map(request)
         messages = self._build_messages(request)
         base_message_count = len(messages)
-        tool_loop_context_applied = False
         productive_tool_rounds = 0
         max_tool_rounds = max(1, self._config.max_tool_rounds)
         yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
@@ -140,6 +143,7 @@ class OllamaProvider:
                     request,
                     response_id=response_id,
                     base_message_count=base_message_count,
+                    tool_name_map=tool_name_map,
                     stop_requested=stop_requested,
                 )
             except _OllamaStoppedError:
@@ -148,10 +152,6 @@ class OllamaProvider:
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
 
             if round_result.tool_calls:
-                if request.tool_loop_context_messages and not tool_loop_context_applied:
-                    messages = self._build_messages(request, source_messages=request.tool_loop_context_messages)
-                    base_message_count = len(messages)
-                    tool_loop_context_applied = True
                 assistant_message: dict[str, Any] = {
                     "role": "assistant",
                     "content": round_result.content,
@@ -164,16 +164,17 @@ class OllamaProvider:
                 yield ProviderStreamEvent(
                     type="progress",
                     response_id=response_id,
-                    phase=_classify_tool_phase(round_result.tool_calls),
+                    phase=_classify_tool_phase(round_result.tool_calls, tool_name_map=tool_name_map),
                 )
-                tool_messages = self._execute_tool_calls(round_result.tool_calls, request=request, stop_requested=stop_requested)
+                tool_messages = self._execute_tool_calls(
+                    round_result.tool_calls,
+                    request=request,
+                    tool_name_map=tool_name_map,
+                    stop_requested=stop_requested,
+                )
                 messages.extend(tool_messages)
-                messages = compact_tool_loop_messages(messages, base_message_count=base_message_count, max_raw_rounds=1)
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
-                if tool_messages and not all(
-                    tool_result_was_explicitly_rejected(str(message.get("content") or ""))
-                    for message in tool_messages
-                ):
+                if tool_messages:
                     productive_tool_rounds += 1
                     if productive_tool_rounds > max_tool_rounds:
                         raise LLMProviderError("Ollama exceeded the maximum number of tool rounds.")
@@ -202,6 +203,7 @@ class OllamaProvider:
         *,
         response_id: str,
         base_message_count: int,
+        tool_name_map: "_OllamaToolNameMap",
         stop_requested: Callable[[], bool] | None,
     ) -> "_OllamaRoundResult":
         if ollama_reasoning_requests_thinking(request.model, request.reasoning_effort) and not ollama_model_supports_thinking(request.model):
@@ -227,11 +229,11 @@ class OllamaProvider:
 
         tools: list[dict[str, Any]] = []
         if request.allow_web_tools:
-            tools.extend([_web_search_tool_spec(), _web_fetch_tool_spec()])
+            tools.extend([_web_search_tool_spec(tool_name_map), _web_fetch_tool_spec(tool_name_map)])
         if request.backend_tools and request.backend_tool_callback is not None:
-            tools.extend(_backend_function_tool_spec(tool) for tool in request.backend_tools)
+            tools.extend(_backend_function_tool_spec(tool, tool_name_map) for tool in request.backend_tools)
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
-            tools.extend(_file_tool_specs())
+            tools.extend(_file_tool_specs(tool_name_map))
         if tools:
             body["tools"] = tools
         if tools and _is_nemotron_model(request.model):
@@ -280,16 +282,19 @@ class OllamaProvider:
         usage_payload: dict[str, int] | None = None
 
         timeout_seconds = max(1.0, float(self._config.request_timeout_seconds))
+        idle_timeout_seconds = max(1.0, min(timeout_seconds, float(self._config.stream_idle_timeout_seconds)))
         deadline = time.monotonic() + timeout_seconds
         try:
-            with urllib.request.urlopen(http_request, timeout=self._config.request_timeout_seconds) as response:
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-http") as reader_executor:
+            with urllib.request.urlopen(http_request, timeout=idle_timeout_seconds) as response:
+                reader_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-http")
+                try:
                     while True:
                         raw_line = _read_ollama_stream_line(
                             response,
                             reader_executor=reader_executor,
                             model=request.model,
                             timeout_seconds=timeout_seconds,
+                            idle_timeout_seconds=idle_timeout_seconds,
                             deadline=deadline,
                             stop_requested=stop_requested,
                         )
@@ -313,7 +318,11 @@ class OllamaProvider:
                                 content_chunks.append(content)
                             raw_tool_calls = message.get("tool_calls")
                             if isinstance(raw_tool_calls, list):
-                                tool_calls.extend(item for item in raw_tool_calls if isinstance(item, dict))
+                                tool_calls.extend(
+                                    _tool_call_for_replay(item, tool_name_map=tool_name_map)
+                                    for item in raw_tool_calls
+                                    if isinstance(item, dict)
+                                )
                             if _is_nemotron_model(request.model) and not tool_calls and content:
                                 parsed_content, parsed_tool_calls = _extract_nemotron_tool_calls("".join(content_chunks))
                                 if parsed_tool_calls:
@@ -324,12 +333,17 @@ class OllamaProvider:
                                     )
                                     content = parsed_content
                                     content_chunks = [content] if content else []
-                                    tool_calls.extend(parsed_tool_calls)
+                                    tool_calls.extend(
+                                        _tool_call_for_replay(item, tool_name_map=tool_name_map)
+                                        for item in parsed_tool_calls
+                                    )
 
                         if payload_json.get("done"):
                             usage_payload = _extract_usage_payload(payload_json)
                             _log_ollama_response_stats(request.model, payload_json)
                             break
+                finally:
+                    reader_executor.shutdown(wait=False, cancel_futures=True)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace").strip()
             raise LLMProviderError(detail or f"Ollama HTTP error {exc.code}") from exc
@@ -351,55 +365,63 @@ class OllamaProvider:
         tool_calls: list[dict[str, Any]],
         *,
         request: ProviderStreamRequest,
+        tool_name_map: "_OllamaToolNameMap",
         stop_requested: Callable[[], bool] | None,
     ) -> list[dict[str, str]]:
-        prepared_calls: list[tuple[str, dict[str, Any]]] = []
+        prepared_calls: list[tuple[str, str, dict[str, Any]]] = []
         for call in tool_calls:
             function = call.get("function")
             if not isinstance(function, dict):
                 continue
-            name = str(function.get("name") or "").strip()
+            wire_name = str(function.get("name") or "").strip()
+            canonical_name = tool_name_map.canonical_name(wire_name)
             arguments = function.get("arguments")
             if not isinstance(arguments, dict):
                 arguments = {}
-            prepared_calls.append((name, arguments))
+            prepared_calls.append((wire_name, canonical_name, arguments))
 
         tool_messages: list[dict[str, str]] = []
-        if len(prepared_calls) > 1 and all(name in _PARALLEL_READ_ONLY_TOOL_NAMES for name, _arguments in prepared_calls):
+        if len(prepared_calls) > 1 and all(
+            canonical_name in _PARALLEL_READ_ONLY_TOOL_NAMES for _wire_name, canonical_name, _arguments in prepared_calls
+        ):
             # Multi-file read/search rounds are common and safe to overlap.
             with ThreadPoolExecutor(max_workers=min(4, len(prepared_calls)), thread_name_prefix="ollama-tool") as executor:
                 futures = []
-                for name, arguments in prepared_calls:
-                    LOGGER.info("tool_call_requested name=%s arguments=%s", name, json.dumps(arguments, ensure_ascii=False))
+                for _wire_name, canonical_name, arguments in prepared_calls:
+                    LOGGER.info(
+                        "tool_call_requested name=%s arguments=%s",
+                        canonical_name,
+                        json.dumps(arguments, ensure_ascii=False),
+                    )
                     futures.append(
                         executor.submit(
                             self._execute_tool,
-                            name,
+                            canonical_name,
                             arguments,
                             request=request,
                             stop_requested=stop_requested,
                         )
                     )
-                for (name, _arguments), future in zip(prepared_calls, futures):
+                for (wire_name, canonical_name, _arguments), future in zip(prepared_calls, futures):
                     result = future.result()
-                    LOGGER.info("tool_result_returned name=%s chars=%s", name, len(result))
+                    LOGGER.info("tool_result_returned name=%s chars=%s", canonical_name, len(result))
                     tool_messages.append(
                         {
                             "role": "tool",
-                            "tool_name": name,
+                            "tool_name": wire_name,
                             "content": result,
                         }
                     )
             return tool_messages
 
-        for name, arguments in prepared_calls:
-            LOGGER.info("tool_call_requested name=%s arguments=%s", name, json.dumps(arguments, ensure_ascii=False))
-            result = self._execute_tool(name, arguments, request=request, stop_requested=stop_requested)
-            LOGGER.info("tool_result_returned name=%s chars=%s", name, len(result))
+        for wire_name, canonical_name, arguments in prepared_calls:
+            LOGGER.info("tool_call_requested name=%s arguments=%s", canonical_name, json.dumps(arguments, ensure_ascii=False))
+            result = self._execute_tool(canonical_name, arguments, request=request, stop_requested=stop_requested)
+            LOGGER.info("tool_result_returned name=%s chars=%s", canonical_name, len(result))
             tool_messages.append(
                 {
                     "role": "tool",
-                    "tool_name": name,
+                    "tool_name": wire_name,
                     "content": result,
                 }
             )
@@ -416,31 +438,31 @@ class OllamaProvider:
         try:
             if name == "web_search":
                 if not request.allow_web_tools:
-                    return "web_search is not enabled for this request."
+                    return format_tool_error_result(name, "web_search is not enabled for this request.", status="tool_unavailable")
                 query = str(arguments.get("query") or "").strip()
                 max_results = arguments.get("max_results")
                 if not query:
-                    return "web_search requires a non-empty query."
+                    return format_tool_error_result(name, "web_search requires a non-empty query.", status="invalid_tool_arguments")
                 result = self._web_tool_client.web_search(query, _safe_int(max_results))
                 return _truncate_tool_text(format_web_search_result(result))
             if name == "web_fetch":
                 if not request.allow_web_tools:
-                    return "web_fetch is not enabled for this request."
+                    return format_tool_error_result(name, "web_fetch is not enabled for this request.", status="tool_unavailable")
                 url = str(arguments.get("url") or "").strip()
                 if not url:
-                    return "web_fetch requires a non-empty URL."
+                    return format_tool_error_result(name, "web_fetch requires a non-empty URL.", status="invalid_tool_arguments")
                 result = self._web_tool_client.web_fetch(url)
                 return _truncate_tool_text(format_web_fetch_result(result))
             if request.backend_tool_callback is not None and any(tool.name == name for tool in request.backend_tools):
                 return _truncate_tool_text(request.backend_tool_callback(name, arguments, stop_requested))
             if name in REMOTE_FILE_TOOL_NAMES:
                 if not request.allow_remote_file_tools or request.remote_tool_callback is None:
-                    return f"{name} is not enabled for this conversation."
+                    return format_tool_error_result(name, f"{name} is not enabled for this conversation.", status="tool_unavailable")
                 return _truncate_tool_text(request.remote_tool_callback(name, arguments, stop_requested))
-            return f"Unknown tool: {name}"
+            return format_tool_error_result(name, f"Unknown tool: {name}", status="unknown_tool")
         except Exception as exc:
             LOGGER.warning("tool_call_failed name=%s error=%s", name, exc)
-            return f"Tool {name} failed: {exc}"
+            return format_tool_error_result(name, exc)
 
     @staticmethod
     def _normalize_base_url(base_url: str) -> str:
@@ -509,39 +531,108 @@ class _OllamaRoundResult:
     usage: dict[str, int] | None
 
 
+@dataclass(slots=True, frozen=True)
+class _OllamaToolNameMap:
+    canonical_to_wire: dict[str, str]
+    wire_to_canonical: dict[str, str]
+
+    def wire_name(self, canonical_name: str) -> str:
+        normalized = str(canonical_name or "").strip()
+        return self.canonical_to_wire.get(normalized, normalized)
+
+    def canonical_name(self, wire_name: str) -> str:
+        normalized = str(wire_name or "").strip()
+        return self.wire_to_canonical.get(normalized, normalized)
+
+
 class _OllamaStoppedError(RuntimeError):
     pass
 
 
-def _web_search_tool_spec() -> dict[str, Any]:
-    return tool_to_compact_function_call_payload(WEB_SEARCH_TOOL)
+def _ollama_tool_name_map(request: ProviderStreamRequest) -> _OllamaToolNameMap:
+    tools = _available_ollama_tools(request)
+    if preferred_tool_format_for_model(request.model) == OPENAI_HARMONY_TOOL_FORMAT:
+        canonical_to_wire = harmony_name_by_tool_name(tools)
+    else:
+        canonical_to_wire = {tool.name: tool.name for tool in tools}
+    wire_to_canonical = {wire_name: canonical_name for canonical_name, wire_name in canonical_to_wire.items()}
+    for canonical_name in canonical_to_wire:
+        wire_to_canonical.setdefault(canonical_name, canonical_name)
+    return _OllamaToolNameMap(canonical_to_wire=canonical_to_wire, wire_to_canonical=wire_to_canonical)
 
 
-def _web_fetch_tool_spec() -> dict[str, Any]:
-    return tool_to_compact_function_call_payload(WEB_FETCH_TOOL)
+def _available_ollama_tools(request: ProviderStreamRequest) -> list[ProviderFunctionTool]:
+    tools: list[ProviderFunctionTool] = []
+    if request.allow_web_tools:
+        tools.extend([WEB_SEARCH_TOOL, WEB_FETCH_TOOL])
+    if request.backend_tools and request.backend_tool_callback is not None:
+        tools.extend(request.backend_tools)
+    if request.allow_remote_file_tools and request.remote_tool_callback is not None:
+        tools.extend(REMOTE_FILE_TOOL_DEFINITIONS)
+    return tools
 
 
-def _backend_function_tool_spec(tool: ProviderFunctionTool) -> dict[str, Any]:
-    return tool_to_compact_function_call_payload(tool)
+def _web_search_tool_spec(tool_name_map: _OllamaToolNameMap) -> dict[str, Any]:
+    return _tool_spec_with_wire_name(WEB_SEARCH_TOOL, tool_name_map)
+
+
+def _web_fetch_tool_spec(tool_name_map: _OllamaToolNameMap) -> dict[str, Any]:
+    return _tool_spec_with_wire_name(WEB_FETCH_TOOL, tool_name_map)
+
+
+def _backend_function_tool_spec(tool: ProviderFunctionTool, tool_name_map: _OllamaToolNameMap) -> dict[str, Any]:
+    return _tool_spec_with_wire_name(tool, tool_name_map)
+
+
+def _tool_spec_with_wire_name(tool: ProviderFunctionTool, tool_name_map: _OllamaToolNameMap) -> dict[str, Any]:
+    payload = tool_to_function_call_payload(tool)
+    function = payload.get("function")
+    if isinstance(function, dict):
+        function["name"] = tool_name_map.wire_name(tool.name)
+    return payload
 
 
 def _remote_file_tool_names() -> list[str]:
     return list(REMOTE_FILE_TOOL_NAMES)
 
 
-def _classify_tool_phase(tool_calls: list[dict[str, Any]]) -> str:
+def _classify_tool_phase(tool_calls: list[dict[str, Any]], *, tool_name_map: _OllamaToolNameMap) -> str:
     for call in tool_calls:
         function = call.get("function")
         if not isinstance(function, dict):
             continue
-        name = str(function.get("name") or "").strip()
+        name = tool_name_map.canonical_name(str(function.get("name") or "").strip())
         if name in {"agent.consult", "agent.address"}:
             return "consulting_agent"
     return "running_tools"
 
 
-def _file_tool_specs() -> list[dict[str, Any]]:
-    return [tool_to_compact_function_call_payload(tool) for tool in REMOTE_FILE_TOOL_DEFINITIONS]
+def _file_tool_specs(tool_name_map: _OllamaToolNameMap) -> list[dict[str, Any]]:
+    return [_tool_spec_with_wire_name(tool, tool_name_map) for tool in REMOTE_FILE_TOOL_DEFINITIONS]
+
+
+def _tool_call_for_replay(call: dict[str, Any], *, tool_name_map: _OllamaToolNameMap) -> dict[str, Any]:
+    updated = dict(call)
+    function = call.get("function")
+    if isinstance(function, dict):
+        updated_function = dict(function)
+        canonical_name = tool_name_map.canonical_name(str(updated_function.get("name") or "").strip())
+        updated_function["name"] = tool_name_map.wire_name(canonical_name)
+        updated["function"] = updated_function
+    return updated
+
+
+def _canonical_tool_calls(tool_calls: list[dict[str, Any]], *, tool_name_map: _OllamaToolNameMap) -> list[dict[str, Any]]:
+    canonicalized: list[dict[str, Any]] = []
+    for call in tool_calls:
+        updated = dict(call)
+        function = call.get("function")
+        if isinstance(function, dict):
+            updated_function = dict(function)
+            updated_function["name"] = tool_name_map.canonical_name(str(updated_function.get("name") or "").strip())
+            updated["function"] = updated_function
+        canonicalized.append(updated)
+    return canonicalized
 
 
 def _read_ollama_stream_line(
@@ -550,10 +641,12 @@ def _read_ollama_stream_line(
     reader_executor: ThreadPoolExecutor,
     model: str,
     timeout_seconds: float,
+    idle_timeout_seconds: float,
     deadline: float,
     stop_requested: Callable[[], bool] | None,
 ) -> bytes:
     future = reader_executor.submit(response.readline)
+    idle_deadline = time.monotonic() + idle_timeout_seconds
     while True:
         if stop_requested and stop_requested():
             _close_response(response)
@@ -567,8 +660,21 @@ def _read_ollama_stream_line(
             raise LLMProviderError(
                 f"Ollama request for model '{model}' timed out after {timeout_seconds:.0f}s without completing."
             )
+        idle_remaining = idle_deadline - time.monotonic()
+        if idle_remaining <= 0:
+            _close_response(response)
+            future.cancel()
+            LOGGER.warning(
+                "ollama_stream_idle_timed_out model=%s idle_timeout_seconds=%s total_timeout_seconds=%s",
+                model,
+                idle_timeout_seconds,
+                timeout_seconds,
+            )
+            raise LLMProviderError(
+                f"Ollama stream for model '{model}' was idle for {idle_timeout_seconds:.0f}s without output."
+            )
         try:
-            return future.result(timeout=min(1.0, remaining))
+            return future.result(timeout=min(1.0, remaining, idle_remaining))
         except FutureTimeoutError:
             continue
 

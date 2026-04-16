@@ -224,20 +224,16 @@ class RepoMemoryCacheTests(unittest.TestCase):
 
             self.assertIn(f"Did you mean: {target_path}", str(exc_info.exception))
 
-    def test_repeated_read_cap_names_path_and_guides_recovery(self) -> None:
+    def test_repeated_read_cap_is_disabled_for_now(self) -> None:
         policy = RepoMemoryControllerPolicy(repeat_window_seconds=0.0, max_unchanged_rereads=1)
         path = Path("/tmp/demo.py").resolve(strict=False)
         arguments = {"path": str(path)}
         policy.record_result("read_file", arguments, {"path": str(path), "sha256": "abc123"})
 
-        with self.assertRaises(RuntimeError) as exc_info:
+        for _ in range(3):
             policy.before_call("read_file", arguments, current_file_hash="abc123")
 
-        message = str(exc_info.exception)
-        self.assertIn(str(path), message)
-        self.assertIn("read_span", message)
-
-    def test_same_response_exact_reread_is_rejected_even_without_short_cooldown(self) -> None:
+    def test_same_response_exact_reread_is_allowed_while_guard_is_disabled(self) -> None:
         policy = RepoMemoryControllerPolicy(repeat_window_seconds=0.0, max_unchanged_rereads=5)
         path = Path("/tmp/demo.py").resolve(strict=False)
         arguments = {"path": str(path)}
@@ -248,17 +244,12 @@ class RepoMemoryCacheTests(unittest.TestCase):
             scope_id="assistant:42",
         )
 
-        with self.assertRaises(RuntimeError) as exc_info:
-            policy.before_call(
-                "read_file",
-                arguments,
-                current_file_hash="abc123",
-                scope_id="assistant:42",
-            )
-
-        message = str(exc_info.exception)
-        self.assertIn("earlier in this response", message)
-        self.assertIn(str(path), message)
+        policy.before_call(
+            "read_file",
+            arguments,
+            current_file_hash="abc123",
+            scope_id="assistant:42",
+        )
 
     def test_same_response_reread_block_does_not_leak_to_new_scope(self) -> None:
         policy = RepoMemoryControllerPolicy(repeat_window_seconds=0.0, max_unchanged_rereads=5)

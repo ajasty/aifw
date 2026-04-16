@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, Protocol
 
@@ -13,17 +14,70 @@ class LLMProviderError(RuntimeError):
     pass
 
 
+def format_tool_error_result(
+    tool_name: str,
+    error: BaseException | str,
+    *,
+    status: str = "tool_failed",
+    code: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    message = str(error or "").strip() or "Tool failed."
+    parsed = _parse_json_object(message)
+    if parsed is not None and isinstance(parsed.get("status"), str):
+        payload = dict(parsed)
+        payload.setdefault("tool", tool_name)
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    error_payload: dict[str, Any] = {"message": message}
+    if code:
+        error_payload["code"] = code
+    if status == "tool_failed" and _message_looks_rejected(message):
+        status = "tool_rejected"
+    payload = {
+        "status": status,
+        "tool": tool_name,
+        "error": error_payload,
+    }
+    if extra:
+        payload.update(extra)
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    value = str(text or "").strip()
+    if not value.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def tool_result_was_explicitly_rejected(result_text: str) -> bool:
     normalized = str(result_text or "").strip()
     if not normalized:
         return False
+    parsed = _parse_json_object(normalized)
+    if parsed is not None:
+        if str(parsed.get("status") or "").strip().lower() == "tool_rejected":
+            return True
+        error = parsed.get("error")
+        if isinstance(error, dict) and _message_looks_rejected(str(error.get("message") or "")):
+            return True
+        return False
+    if normalized.startswith("Rejected "):
+        return True
+    return _message_looks_rejected(normalized)
+
+
+def _message_looks_rejected(message: str) -> bool:
+    normalized = str(message or "").strip()
     if normalized.startswith("Rejected "):
         return True
     lowered = normalized.lower()
-    return (
-        "failed: rejected " in lowered
-        or "tool request rejected by executor operator." in lowered
-    )
+    return "failed: rejected " in lowered or "tool request rejected by executor operator." in lowered
 
 
 @dataclass(slots=True, frozen=True)

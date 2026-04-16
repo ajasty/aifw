@@ -174,7 +174,7 @@ class ChatSessionServiceTests(unittest.TestCase):
                 "agent_work_summary",
             )
 
-    def test_stored_conversation_summary_is_reserved_for_tool_loop_context(self) -> None:
+    def test_stored_conversation_summary_is_not_used_for_tool_loop_context(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
 
@@ -219,20 +219,12 @@ class ChatSessionServiceTests(unittest.TestCase):
             )
 
             serialized = "\n".join(item["content"] for item in prepared.request_messages)
-            tool_loop_serialized = "\n".join(item["content"] for item in prepared.tool_loop_context_messages)
+            self.assertEqual(prepared.tool_loop_context_messages, [])
             self.assertNotIn("[Conversation summary through message", prepared.request_messages[0]["content"])
             self.assertIn("Old detail that should be summarized away.", serialized)
             self.assertIn("Old assistant detail that should not replay.", serialized)
-            self.assertIn("[Conversation summary through message", prepared.tool_loop_context_messages[0]["content"])
-            self.assertIn("Compact durable state from the old turns.", tool_loop_serialized)
-            self.assertIn("New detail after the summary.", tool_loop_serialized)
             self.assertIn("New detail after the summary.", serialized)
-            self.assertNotIn("Old detail that should be summarized away.", tool_loop_serialized)
-            self.assertNotIn("Old assistant detail that should not replay.", tool_loop_serialized)
-            self.assertEqual(
-                prepared.tool_loop_context_messages[1]["content"],
-                f"[Human participant: User]\n{new_user.content_markdown}",
-            )
+            self.assertNotIn("Compact durable state from the old turns.", serialized)
 
     def test_prepare_conversation_summary_uses_summarizer_agent_without_visible_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

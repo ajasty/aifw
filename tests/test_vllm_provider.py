@@ -10,7 +10,7 @@ from unittest.mock import patch
 from executors.tool_support import OPENAI_HARMONY_TOOL_FORMAT, ProviderFunctionTool, XML_TOOL_FORMAT
 from llm_backends.factory import ProviderConfig, build_provider
 from llm_backends.vllm_provider import VLLMProvider, VLLMProviderConfig
-from llm_backends.base import ProviderStreamRequest
+from llm_backends.base import LLMProviderError, ProviderStreamRequest
 from workspace_backend_config import (
     EnabledProviderSettings,
     WorkspaceBackendConfig,
@@ -110,7 +110,7 @@ class VLLMProviderTests(unittest.TestCase):
         self.assertEqual(request_bodies[1]["messages"][-1]["role"], "tool")
         self.assertEqual(request_bodies[1]["messages"][-1]["content"], "contents:README.md")
 
-    def test_tool_loop_context_is_applied_only_after_first_tool_call(self) -> None:
+    def test_tool_loop_context_is_ignored_after_first_tool_call(self) -> None:
         provider = VLLMProvider(VLLMProviderConfig(tool_format="native"))
         tool = ProviderFunctionTool(
             name="file.read",
@@ -171,10 +171,10 @@ class VLLMProviderTests(unittest.TestCase):
         second_payload = json.dumps(request_bodies[1]["messages"])
         self.assertIn("Old full transcript detail.", first_payload)
         self.assertNotIn("Stored compact summary.", first_payload)
-        self.assertIn("Stored compact summary.", second_payload)
-        self.assertNotIn("Old full transcript detail.", second_payload)
+        self.assertIn("Old full transcript detail.", second_payload)
+        self.assertNotIn("Stored compact summary.", second_payload)
 
-    def test_stream_response_dedupes_identical_tool_rounds_and_elides_large_results(self) -> None:
+    def test_stream_response_replays_tool_rounds_without_compaction(self) -> None:
         provider = VLLMProvider(VLLMProviderConfig(tool_format="native"))
         tool = ProviderFunctionTool(
             name="file.read",
@@ -237,13 +237,13 @@ class VLLMProviderTests(unittest.TestCase):
         self.assertEqual(events[-1].text, "Finished")
         third_messages = request_bodies[2]["messages"]
         tool_messages = [message for message in third_messages if message.get("role") == "tool"]
-        self.assertEqual(len(tool_messages), 1)
+        self.assertEqual(len(tool_messages), 2)
         self.assertNotIn("tool output elided by orchestrator", str(tool_messages[0].get("content") or ""))
         self.assertGreater(len(str(tool_messages[0].get("content") or "")), 1005)
         serialized = json.dumps(third_messages)
         self.assertNotIn("Tool loop summary from orchestrator", serialized)
 
-    def test_rejected_tool_round_does_not_consume_tool_round_budget(self) -> None:
+    def test_rejected_tool_round_counts_against_tool_round_budget(self) -> None:
         provider = VLLMProvider(VLLMProviderConfig(tool_format="native", max_tool_rounds=1))
         tool = ProviderFunctionTool(
             name="read_file",
@@ -276,9 +276,9 @@ class VLLMProviderTests(unittest.TestCase):
             ),
             _FakeHTTPResponse(
                 lines=[
-                    'data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"content":"Recovered cleanly"},"finish_reason":null}]}\n',
+                    'data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"A.py\\"}"}}]},"finish_reason":null}]}\n',
                     "\n",
-                    'data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n',
+                    'data: {"id":"chatcmpl-2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n',
                     "\n",
                     "data: [DONE]\n",
                     "\n",
@@ -287,10 +287,8 @@ class VLLMProviderTests(unittest.TestCase):
         ]
 
         with patch("urllib.request.urlopen", side_effect=lambda request_object, timeout=None: responses.pop(0)):
-            events = list(provider.stream_response(request))
-
-        self.assertEqual(events[-1].type, "response.completed")
-        self.assertEqual(events[-1].text, "Recovered cleanly")
+            with self.assertRaisesRegex(LLMProviderError, "maximum number of tool rounds"):
+                list(provider.stream_response(request))
 
     def test_stream_response_auto_selects_xml_for_nemotron(self) -> None:
         provider = VLLMProvider(VLLMProviderConfig(tool_format="auto"))

@@ -117,9 +117,7 @@ class ChatSessionService:
 
         history = self._message_repository.list_by_conversation(conversation_id)
         request_messages = self._build_response_input(history)
-        tool_loop_context_messages, summary_in_use = self._build_response_input_for_conversation(conversation_id, history)
-        if not summary_in_use:
-            tool_loop_context_messages = []
+        tool_loop_context_messages: list[dict[str, str]] = []
         previous_response_id = active_agent_instance.openai_response_id
         if (
             resolved_provider.provider_name != "openai"
@@ -237,17 +235,13 @@ class ChatSessionService:
             )
         human_name = self._settings_service.get_user_display_name()
         request_messages = self._build_response_input(snapshot.messages)
-        tool_loop_context_messages, summary_in_use = self._build_response_input_for_conversation(conversation_id, snapshot.messages)
-        if not summary_in_use:
-            tool_loop_context_messages = []
+        tool_loop_context_messages: list[dict[str, str]] = []
         manual_prompt = (
             self._agent_summary_prompt(agent_name=target_agent.name)
             if normalized_response_mode == "summary"
             else self._manual_response_prompt(agent_name=target_agent.name)
         )
         request_messages.append({"role": "user", "content": manual_prompt})
-        if tool_loop_context_messages:
-            tool_loop_context_messages.append({"role": "user", "content": manual_prompt})
 
         structured = self._participant_metadata(kind="agent", name=target_agent.name)
         if normalized_response_mode == "summary":

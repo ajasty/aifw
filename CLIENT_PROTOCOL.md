@@ -39,35 +39,37 @@ tools are exposed whenever at least one matching executor is currently
 registered for that conversation and advertises support for them via
 `supported_tools`.
 
-Currently auto-exposed executor tools are:
+Currently auto-exposed executor tools use GPT-style snake_case names:
 
-- `file.read`
-- `file.write`
-- `file.mkdir`
-- `file.move`
-- `file.patch`
-- `file.list`
-- `file.find`
-- `file.classify`
-- `file.stat`
-- `file.search_text`
-- `git.exec`
-- `build.exec`
-- `document.read`
-- `email.check_connection`
-- `email.list_mailboxes`
-- `email.list_messages`
-- `email.read_message`
-- `email.read_attachment`
-- `email.delete_messages`
-- `email.copy_messages`
-- `email.move_messages`
-- `email.write_message`
-- `email.create_mailbox`
-- `email.rename_mailbox`
-- `email.delete_mailbox`
-- `browser.get_url`
-- `browser.set_url`
+- `read_text_file`
+- `write_file`
+- `create_directory`
+- `move_file`
+- `apply_patch`
+- `list_files`
+- `find_files`
+- `classify_file`
+- `stat_file`
+- `search_text`
+- `run_git`
+- `run_build`
+- `read_document`
+- `check_email_connection`
+- `list_mailboxes`
+- `list_email_messages`
+- `read_email_message`
+- `read_email_attachment`
+- `delete_email_messages`
+- `copy_email_messages`
+- `move_email_messages`
+- `send_email`
+- `create_mailbox`
+- `rename_mailbox`
+- `delete_mailbox`
+- `get_browser_url`
+- `set_browser_url`
+- `lookup_memory`
+- `write_memory`
 - `repo_map`
 - `symbol_lookup`
 - `search_code_lexical`
@@ -79,9 +81,9 @@ Currently auto-exposed executor tools are:
 - `get_file_hash`
 - `reindex_file`
 - `reindex_repo`
-- `shell.exec` when an unsafe executor advertises it
+- `exec_command` when an unsafe executor advertises it
 
-`git.exec` and `build.exec` are only exposed when a connected file executor was
+`run_git` and `run_build` are only exposed when a connected file executor was
 started with the matching `--enable` capability.
 
 ## Transport
@@ -94,10 +96,14 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
+- Current protocol version: `2`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
   transports
+- Clients must send `protocol_version` during session/login handshakes. The
+  backend rejects missing or mismatched versions instead of accepting a stale
+  client.
 
 HTTP endpoints:
 
@@ -109,7 +115,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws`
+- `ws://127.0.0.1:8765/ws?protocol_version=2`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -134,10 +140,16 @@ HTTP mode opens a client session first:
 
 `POST /session/open`
 
+Request:
+
+```json
+{"protocol_version":2}
+```
+
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>"}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":2}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -148,6 +160,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
+    "protocol_version": 2,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -168,11 +181,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws` implicitly creates a client session, and the first text frame sent by the
-server is still:
+`/ws?protocol_version=2` implicitly creates a client session, and the first text
+frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>"}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":2}}
 ```
 
 Important behavior:
@@ -186,6 +199,25 @@ Important behavior:
 
 That last point is deliberate. Reconnecting clients should fetch fresh snapshots
 instead of assuming they missed the only copy of the result.
+
+## Protocol Versioning
+
+The canonical version lives in
+[`workspace_protocol/version.py`](/home/bill/src/aifw/workspace_protocol/version.py)
+as `WORKSPACE_PROTOCOL_VERSION`.
+
+Version rules:
+
+- increment `WORKSPACE_PROTOCOL_VERSION` by exactly one whenever a client-visible
+  request, response, event, login, or session contract changes
+- update this document in the same change
+- update all in-repo clients and executors in the same change
+- stale clients fail at `POST /session/open`, WebSocket connect, `auth.status`,
+  or `auth.login` with a protocol mismatch error
+
+The backend returns `protocol_version` in `GET /healthz`, `POST /session/open`,
+`server.ready`, `auth.status`, and `auth.login` so clients can display useful
+diagnostics.
 
 ## Message Envelopes
 
@@ -623,7 +655,7 @@ Returned by `tool.get_request`, `tool.list_requests`, `tool.create_request`,
 {
   "id": 12,
   "conversation_id": 100,
-  "tool_name": "file.read",
+  "tool_name": "read_file",
   "arguments_json": {
     "path": "/workspace/app/main.py"
   },
@@ -664,7 +696,7 @@ Returned by `executor.register` and `executor.heartbeat`:
   "target_path_label": "Project A / Backend",
   "allowed_roots": ["/workspace/project-a"],
   "unsafe_full_access": false,
-  "supported_tools": ["file.read", "file.patch"],
+  "supported_tools": ["read_file", "apply_patch"],
   "registered_at": "2026-03-31T18:19:00.000+00:00",
   "last_heartbeat_at": "2026-03-31T18:19:45.000+00:00"
 }
@@ -675,7 +707,7 @@ Safe executors vs unsafe executors:
 - safe executors with file tools must declare `allowed_roots`
 - safe executors can claim:
   - the standard file tools
-  - `browser.get_url` / `browser.set_url`
+  - `get_browser_url` / `set_browser_url`
   - the repository-memory tools
 - safe executors can only claim requests whose path-like arguments stay within
   those roots when the tool operates on paths
@@ -754,10 +786,17 @@ Notes:
 
 Returns the current authentication state for the client session.
 
+Params:
+
+```json
+{"protocol_version":2}
+```
+
 Result:
 
 ```json
 {
+  "protocol_version": 2,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -796,6 +835,7 @@ Params:
 
 ```json
 {
+  "protocol_version": 2,
   "login_name": "builder",
   "password": "secret"
 }
@@ -805,6 +845,7 @@ Result:
 
 ```json
 {
+  "protocol_version": 2,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -873,7 +914,7 @@ Params:
   "target_node_id": 25,
   "allowed_roots": ["/workspace/project-a"],
   "unsafe_full_access": false,
-  "supported_tools": ["file.read", "symbol_lookup", "search_code_lexical", "browser.get_url"]
+  "supported_tools": ["read_file", "symbol_lookup", "search_code_lexical", "get_browser_url"]
 }
 ```
 
@@ -891,7 +932,7 @@ Rules:
 - category and project executors are available in all descendant conversations
 - `supported_tools` now controls which tool requests are routed to the executor
   and which known executor tools are exposed to models for that conversation
-- routing is argument-aware: a safe executor may advertise `file.read`, but a
+- routing is argument-aware: a safe executor may advertise `read_file`, but a
   request for a path outside its allowed roots will not be sent to it
 
 Result:
@@ -1755,7 +1796,7 @@ Result:
 ### `conversation.upload_file`
 
 Upload text or base64-encoded file content to a connected executor by routing a
-durable `file.write` request through the normal executor claim/result flow.
+durable `write_file` request through the normal executor claim/result flow.
 
 Params:
 
@@ -1770,7 +1811,7 @@ Params:
 
 If `path` is omitted, the backend falls back to `filename` and the upload lands
 in the executor's current directory/root first. The model can then use
-`file.mkdir` and `file.move` to reorganize it.
+`create_directory` and `move_file` to reorganize it.
 
 Result:
 
@@ -1779,7 +1820,7 @@ Result:
   "tool_request": {
     "id": 438,
     "conversation_id": 100,
-    "tool_name": "file.write",
+    "tool_name": "write_file",
     "status": "complete"
   },
   "result": {
@@ -2001,7 +2042,7 @@ Params:
 ```json
 {
   "conversation_id": 100,
-  "tool_name": "file.read",
+  "tool_name": "read_file",
   "arguments": {
     "path": "/workspace/project-a/README.md"
   },
@@ -2159,12 +2200,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws`.
+server after connecting to `/ws?protocol_version=2`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id"}
+{"client_id":"server-generated-id","protocol_version":2}
 ```
 
 ### `settings.changed`
@@ -2637,7 +2678,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open`
+1. `POST /session/open` with `{"protocol_version":2}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -2646,7 +2687,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=2`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

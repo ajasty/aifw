@@ -3,11 +3,14 @@ from __future__ import annotations
 import unittest
 
 from executors.tool_support import (
+    BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME,
+    FILE_TOOL_DEFINITIONS,
     OPENAI_HARMONY_TOOL_FORMAT,
     REMOTE_FILE_TOOL_NAMES,
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
     ProviderFunctionTool,
+    canonical_executor_tool_name,
     compact_json_schema,
     decorate_tools_for_transport,
     extract_harmony_tool_calls,
@@ -135,7 +138,33 @@ class ToolSupportTests(unittest.TestCase):
         self.assertEqual(calls[1], ("search_code_lexical", {"query": "harmony"}))
 
     def test_remote_file_tools_include_find(self) -> None:
-        self.assertIn("file.find", REMOTE_FILE_TOOL_NAMES)
+        self.assertIn("find_files", REMOTE_FILE_TOOL_NAMES)
+        self.assertNotIn("file.find", REMOTE_FILE_TOOL_NAMES)
+
+    def test_gpt_executor_aliases_are_available_for_dotted_tools(self) -> None:
+        self.assertIn("write_file", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("run_git", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("exec_command", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertEqual(canonical_executor_tool_name("write_file"), "file.write")
+        self.assertEqual(canonical_executor_tool_name("run_git"), "git.exec")
+        self.assertEqual(canonical_executor_tool_name("exec_command"), "shell.exec")
+
+        patch_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["apply_patch"].parameters_json_schema
+        command_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["exec_command"].parameters_json_schema
+        self.assertEqual(patch_schema["required"], ["patch"])
+        self.assertEqual(command_schema["required"], ["cmd"])
+        self.assertIn("workdir", command_schema["properties"])
+
+    def test_remote_file_read_schema_discourages_line_ranges(self) -> None:
+        read_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.read")
+
+        self.assertTrue(read_tool.parameters_json_schema.get("additionalProperties") is False)
+        self.assertIn("Do not pass line-range arguments", read_tool.description)
+        payload = tool_to_compact_function_call_payload(read_tool)
+        self.assertEqual(
+            payload["function"]["description"],
+            "Full file read only. No line args; use read_span for line ranges.",
+        )
 
     def test_prefers_xml_tool_format_for_nemotron_models(self) -> None:
         self.assertEqual(preferred_tool_format_for_model("nemotron-3-super"), XML_TOOL_FORMAT)

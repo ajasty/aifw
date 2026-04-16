@@ -17,6 +17,7 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
         config.auth.saved_login_name = "alice"
         config.auth.saved_password = "s3cr3t"
         config.provider.ollama.request_timeout_seconds = 123.0
+        config.provider.ollama.stream_idle_timeout_seconds = 45.0
 
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "backend-config.yaml"
@@ -26,6 +27,7 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
         self.assertEqual(loaded.auth.saved_login_name, "alice")
         self.assertEqual(loaded.auth.saved_password, "s3cr3t")
         self.assertEqual(loaded.provider.ollama.request_timeout_seconds, 123.0)
+        self.assertEqual(loaded.provider.ollama.stream_idle_timeout_seconds, 45.0)
 
 
 if __name__ == "__main__":

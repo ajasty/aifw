@@ -66,12 +66,13 @@ class EmailExecutorTests(unittest.TestCase):
 
             tools = runner.supported_tools()
 
-            self.assertIn("email.check_connection", tools)
-            self.assertIn("email.list_messages", tools)
-            self.assertIn("email.delete_messages", tools)
-            self.assertIn("email.copy_messages", tools)
-            self.assertIn("email.move_messages", tools)
-            self.assertIn("email.write_message", tools)
+            self.assertIn("check_email_connection", tools)
+            self.assertIn("list_email_messages", tools)
+            self.assertIn("delete_email_messages", tools)
+            self.assertIn("copy_email_messages", tools)
+            self.assertIn("move_email_messages", tools)
+            self.assertIn("send_email", tools)
+            self.assertNotIn("email.list_messages", tools)
 
     def test_delete_messages_marks_deleted_and_expunge(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -88,7 +89,7 @@ class EmailExecutorTests(unittest.TestCase):
 
             with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
                 result = runner.execute(
-                    "email.delete_messages",
+                    "delete_email_messages",
                     {"mailbox": "INBOX", "uids": ["101", "102"]},
                 )
 
@@ -113,7 +114,7 @@ class EmailExecutorTests(unittest.TestCase):
 
             with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
                 result = runner.execute(
-                    "email.copy_messages",
+                    "copy_email_messages",
                     {
                         "source_mailbox": "INBOX",
                         "destination_mailbox": "Archive",
@@ -141,7 +142,7 @@ class EmailExecutorTests(unittest.TestCase):
 
             with patch("executors.email_executor._imap_connection", return_value=_FakeImapConnection(client)):
                 result = runner.execute(
-                    "email.move_messages",
+                    "move_email_messages",
                     {
                         "source_mailbox": "INBOX",
                         "destination_mailbox": "Archive",

@@ -40,6 +40,7 @@ class OllamaProviderSettings:
     base_url: str = DEFAULT_OLLAMA_BASE_URL
     api_key: str = ""
     request_timeout_seconds: float = 600.0
+    stream_idle_timeout_seconds: float = 120.0
     max_tool_rounds: int = 6
 
 
@@ -201,6 +202,7 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"    base_url: {json.dumps(config.provider.ollama.base_url)}",
         f"    api_key: {json.dumps(config.provider.ollama.api_key)}",
         f"    request_timeout_seconds: {float(config.provider.ollama.request_timeout_seconds)}",
+        f"    stream_idle_timeout_seconds: {float(config.provider.ollama.stream_idle_timeout_seconds)}",
         f"    max_tool_rounds: {int(config.provider.ollama.max_tool_rounds)}",
         "  external:",
         f"    base_url: {json.dumps(config.provider.external.base_url)}",
@@ -268,6 +270,10 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
                 base_url=_as_text(ollama_payload.get("base_url"), DEFAULT_OLLAMA_BASE_URL),
                 api_key=_as_text(ollama_payload.get("api_key"), ""),
                 request_timeout_seconds=max(1.0, _as_float(ollama_payload.get("request_timeout_seconds"), 600.0)),
+                stream_idle_timeout_seconds=max(
+                    1.0,
+                    _as_float(ollama_payload.get("stream_idle_timeout_seconds"), 120.0),
+                ),
                 max_tool_rounds=max(1, _as_int(ollama_payload.get("max_tool_rounds"), 6)),
             ),
             external=ExternalProviderSettings(

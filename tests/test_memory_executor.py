@@ -48,7 +48,7 @@ class MemoryExecutorTests(unittest.TestCase):
 
     def test_memory_write_and_lookup_current_category(self) -> None:
         write_result = self.runner.execute(
-            "memory.write",
+            "write_memory",
             {
                 "chat_context": _chat_context(),
                 "summary": "Use mvls for hwmon testing",
@@ -57,7 +57,7 @@ class MemoryExecutorTests(unittest.TestCase):
         )
 
         lookup_result = self.runner.execute(
-            "memory.lookup",
+            "lookup_memory",
             {
                 "chat_context": _chat_context(),
                 "query": "hwmon testing",
@@ -72,7 +72,7 @@ class MemoryExecutorTests(unittest.TestCase):
 
     def test_memory_write_can_target_parent_category(self) -> None:
         write_result = self.runner.execute(
-            "memory.write",
+            "write_memory",
             {
                 "chat_context": _chat_context(),
                 "summary": "Driver-wide convention",
@@ -87,7 +87,7 @@ class MemoryExecutorTests(unittest.TestCase):
 
     def test_memory_lookup_reads_parent_category_when_enabled(self) -> None:
         self.runner.execute(
-            "memory.write",
+            "write_memory",
             {
                 "chat_context": _chat_context(),
                 "summary": "Parent note",
@@ -97,7 +97,7 @@ class MemoryExecutorTests(unittest.TestCase):
         )
 
         lookup_result = self.runner.execute(
-            "memory.lookup",
+            "lookup_memory",
             {
                 "chat_context": _chat_context(child_reads_parent=True),
                 "query": "parent memory",
@@ -110,7 +110,7 @@ class MemoryExecutorTests(unittest.TestCase):
 
     def test_memory_lookup_stops_at_category_when_parent_reads_disabled(self) -> None:
         self.runner.execute(
-            "memory.write",
+            "write_memory",
             {
                 "chat_context": _chat_context(),
                 "summary": "Parent note",
@@ -120,7 +120,7 @@ class MemoryExecutorTests(unittest.TestCase):
         )
 
         lookup_result = self.runner.execute(
-            "memory.lookup",
+            "lookup_memory",
             {
                 "chat_context": _chat_context(child_reads_parent=False),
                 "query": "parent memory",

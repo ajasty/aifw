@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -36,9 +37,11 @@ class FileExecutorTests(unittest.TestCase):
 
         tools = runner.supported_tools()
 
-        self.assertIn("git.exec", tools)
-        self.assertIn("build.exec", tools)
-        self.assertIn("file.classify", tools)
+        self.assertIn("run_git", tools)
+        self.assertIn("run_build", tools)
+        self.assertIn("classify_file", tools)
+        self.assertNotIn("git.exec", tools)
+        self.assertNotIn("file.classify", tools)
 
     def test_build_exec_rejects_non_whitelisted_command(self) -> None:
         runner = FileExecutorToolRunner(
@@ -50,9 +53,133 @@ class FileExecutorTests(unittest.TestCase):
         self.addCleanup(runner.close)
 
         with self.assertRaises(RuntimeError) as exc_info:
-            runner.execute("build.exec", {"argv": ["python3", "-V"]})
+            runner.execute("run_build", {"argv": ["python3", "-V"]})
 
         self.assertIn("whitelisted build tools", str(exc_info.exception))
+
+    def test_file_read_rejects_line_range_arguments(self) -> None:
+        source_path = self.root / "demo.py"
+        source_path.write_text("def demo():\n    return 1\n", encoding="utf-8")
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        with self.assertRaises(RuntimeError) as exc_info:
+            runner.execute(
+                "file.read",
+                {
+                    "path": str(source_path),
+                    "line_start": 1,
+                    "line_end": 2,
+                },
+            )
+
+        self.assertIn("Rejected file.read call", str(exc_info.exception))
+        self.assertIn("Use read_span", str(exc_info.exception))
+
+    def test_file_patch_reports_changed_ranges(self) -> None:
+        source_path = self.root / "demo.txt"
+        source_path.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        result = runner.execute(
+            "file.patch",
+            {
+                "patch": (
+                    "*** Begin Patch\n"
+                    "*** Update File: demo.txt\n"
+                    "@@\n"
+                    "-alpha\n"
+                    "+alpha updated\n"
+                    "*** End Patch\n"
+                )
+            },
+        )
+
+        self.assertTrue(result["patched"])
+        self.assertEqual(result["path"], str(source_path))
+        changed_files = result["changed_files"]
+        self.assertEqual(changed_files[0]["path"], str(source_path))
+        changed_range = changed_files[0]["changed_ranges"][0]
+        self.assertEqual(changed_range["old_start"], 1)
+        self.assertEqual(changed_range["new_start"], 1)
+        self.assertEqual(changed_range["removed_lines"], 1)
+        self.assertEqual(changed_range["added_lines"], 1)
+        self.assertIn("alpha updated", [line["text"] for line in changed_range["preview"]])
+
+    def test_file_write_reports_changed_ranges_for_text(self) -> None:
+        source_path = self.root / "demo.txt"
+        source_path.write_text("old\n", encoding="utf-8")
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        result = runner.execute("write_file", {"path": str(source_path), "content": "new\n"})
+
+        changed_range = result["changed_files"][0]["changed_ranges"][0]
+        self.assertEqual(changed_range["change_type"], "replace")
+        self.assertEqual(changed_range["old_start"], 1)
+        self.assertEqual(changed_range["new_start"], 1)
+        self.assertIn("new", [line["text"] for line in changed_range["preview"]])
+
+    def test_gpt_file_tool_aliases_execute_canonical_operations(self) -> None:
+        source_path = self.root / "demo.txt"
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        write_result = runner.execute("write_file", {"path": str(source_path), "content": "hello\n"})
+        list_result = runner.execute("list_files", {"path": str(self.root)})
+
+        self.assertEqual(write_result["path"], str(source_path))
+        self.assertTrue(any(item["name"] == "demo.txt" for item in list_result["entries"]))
+
+    def test_file_patch_failure_includes_recovery_context(self) -> None:
+        source_path = self.root / "demo.txt"
+        source_path.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        with self.assertRaises(RuntimeError) as exc_info:
+            runner.execute(
+                "file.patch",
+                {
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: demo.txt\n"
+                        "@@\n"
+                        "-missing\n"
+                        "+replacement\n"
+                        "*** End Patch\n"
+                    )
+                },
+            )
+
+        message = str(exc_info.exception)
+        diagnostic = json.loads(message)
+        self.assertEqual(diagnostic["status"], "patch_failed")
+        self.assertEqual(diagnostic["recovery"]["format"], "patch_failure_recovery_v1")
+        self.assertEqual(diagnostic["recovery"]["targets"][0]["path"], str(source_path))
+        self.assertEqual(diagnostic["recovery"]["targets"][0]["matching_anchors"], [])
+        self.assertIn("current_file_start", diagnostic["recovery"]["targets"][0])
 
     def test_allowed_build_command_helper_accepts_known_wrappers(self) -> None:
         self.assertTrue(_is_allowed_build_command("./gradlew"))
@@ -69,7 +196,7 @@ class FileExecutorTests(unittest.TestCase):
         )
         self.addCleanup(runner.close)
 
-        result = runner.execute("git.exec", {"argv": ["--version"]})
+        result = runner.execute("run_git", {"argv": ["--version"]})
 
         self.assertEqual(result["returncode"], 0)
         self.assertIn("git version", result["stdout"])
@@ -85,7 +212,7 @@ class FileExecutorTests(unittest.TestCase):
         )
         self.addCleanup(runner.close)
 
-        result = runner.execute("build.exec", {"argv": ["make", "--version"]})
+        result = runner.execute("run_build", {"argv": ["make", "--version"]})
 
         self.assertEqual(result["returncode"], 0)
         self.assertEqual(result["command"], "make")
@@ -104,7 +231,7 @@ class FileExecutorTests(unittest.TestCase):
 
         wrong_path = repo_parent / "include"
         with self.assertRaises(RuntimeError) as exc_info:
-            runner.execute("file.list", {"path": str(wrong_path)})
+            runner.execute("list_files", {"path": str(wrong_path)})
 
         self.assertIn(f"Did you mean: {include_dir}", str(exc_info.exception))
 

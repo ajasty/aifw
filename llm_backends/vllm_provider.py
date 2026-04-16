@@ -17,7 +17,7 @@ from executors.tool_support import (
     extract_harmony_tool_calls,
     extract_xml_tool_calls_with_leading_text,
     preferred_tool_format_for_model,
-    tool_to_compact_canonical_payload,
+    tool_to_canonical_payload,
 )
 
 from .base import (
@@ -26,9 +26,8 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
-    tool_result_was_explicitly_rejected,
+    format_tool_error_result,
 )
-from .tool_loop_compaction import compact_tool_loop_messages
 
 
 DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000"
@@ -117,8 +116,6 @@ class VLLMProvider:
         available_tools = self._build_available_tools(request)
         tool_format = self._effective_tool_format(request.model)
         messages = self._build_messages(request)
-        base_message_count = len(messages)
-        tool_loop_context_applied = False
         productive_tool_rounds = 0
 
         yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
@@ -140,10 +137,6 @@ class VLLMProvider:
             if stop_requested and stop_requested():
                 return
             if round_result.tool_calls:
-                if request.tool_loop_context_messages and not tool_loop_context_applied:
-                    messages = self._build_messages(request, source_messages=request.tool_loop_context_messages)
-                    base_message_count = len(messages)
-                    tool_loop_context_applied = True
                 messages.append(_assistant_message_with_tool_calls(round_result.content, round_result.tool_calls))
                 yield ProviderStreamEvent(
                     type="progress",
@@ -156,11 +149,7 @@ class VLLMProvider:
                     stop_requested=stop_requested,
                 )
                 messages.extend(tool_messages)
-                messages = compact_tool_loop_messages(messages, base_message_count=base_message_count, max_raw_rounds=1)
-                if tool_messages and not all(
-                    tool_result_was_explicitly_rejected(str(message.get("content") or ""))
-                    for message in tool_messages
-                ):
+                if tool_messages:
                     productive_tool_rounds += 1
                     if productive_tool_rounds > max_rounds:
                         raise LLMProviderError("vLLM exceeded the maximum number of tool rounds.")
@@ -321,10 +310,10 @@ class VLLMProvider:
         tools: list[dict[str, Any]] = []
         if request.backend_tools and request.backend_tool_callback is not None:
             for tool in request.backend_tools:
-                tools.append(tool_to_compact_canonical_payload(tool))
+                tools.append(tool_to_canonical_payload(tool))
         if request.allow_remote_file_tools and request.remote_tool_callback is not None:
             for tool in REMOTE_FILE_TOOL_DEFINITIONS:
-                tools.append(tool_to_compact_canonical_payload(tool))
+                tools.append(tool_to_canonical_payload(tool))
         return tools
 
     def _effective_tool_format(self, model: str) -> str:
@@ -352,14 +341,18 @@ class VLLMProvider:
                     result = str(request.backend_tool_callback(call.name, dict(call.arguments), stop_requested))
                 elif call.name in REMOTE_FILE_TOOL_NAMES:
                     if not request.allow_remote_file_tools or request.remote_tool_callback is None:
-                        result = f"{call.name} is not enabled for this conversation."
+                        result = format_tool_error_result(
+                            call.name,
+                            f"{call.name} is not enabled for this conversation.",
+                            status="tool_unavailable",
+                        )
                     else:
                         result = str(request.remote_tool_callback(call.name, dict(call.arguments), stop_requested))
                 else:
-                    result = f"Unknown tool: {call.name}"
+                    result = format_tool_error_result(call.name, f"Unknown tool: {call.name}", status="unknown_tool")
             except Exception as exc:
                 LOGGER.warning("tool_call_failed name=%s error=%s", call.name, exc)
-                result = f"Tool {call.name} failed: {exc}"
+                result = format_tool_error_result(call.name, exc)
             LOGGER.info("tool_result_returned name=%s chars=%s", call.name, len(result))
             tool_messages.append(
                 {

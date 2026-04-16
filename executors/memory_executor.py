@@ -15,7 +15,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
-from executors.tool_support import MEMORY_TOOL_DEFINITIONS
+from executors.tool_support import GPT_EXECUTOR_TOOL_ALIASES, MEMORY_TOOL_DEFINITIONS, canonical_executor_tool_name
 
 
 MEMORY_TOOL_NAMES = [tool.name for tool in MEMORY_TOOL_DEFINITIONS]
@@ -60,6 +60,7 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
         request_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         del request_context
+        tool_name = canonical_executor_tool_name(tool_name)
         if tool_name == "memory.lookup":
             return self._memory_lookup(arguments)
         if tool_name == "memory.write":
@@ -67,7 +68,7 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
         raise RuntimeError(f"Unsupported tool: {tool_name}")
 
     def supported_tools(self) -> list[str]:
-        return list(MEMORY_TOOL_NAMES)
+        return [GPT_EXECUTOR_TOOL_ALIASES[name] for name in MEMORY_TOOL_NAMES]
 
     def _memory_lookup(self, arguments: dict[str, Any]) -> dict[str, Any]:
         tree = self._workspace_tree_from_arguments(arguments)
@@ -114,11 +115,11 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
     def _memory_write(self, arguments: dict[str, Any]) -> dict[str, Any]:
         tree = self._workspace_tree_from_arguments(arguments)
         if not tree.categories:
-            raise RuntimeError("memory.write requires the chat to live inside at least one category.")
+            raise RuntimeError("write_memory requires the chat to live inside at least one category.")
         summary = str(arguments.get("summary") or "").strip()
         facts = [str(item).strip() for item in arguments.get("facts", []) if str(item).strip()]
         if not summary and not facts:
-            raise RuntimeError("memory.write requires a summary or at least one fact.")
+            raise RuntimeError("write_memory requires a summary or at least one fact.")
         scope = str(arguments.get("scope") or "current_category").strip().lower() or "current_category"
         target_category = self._target_category(tree, scope=scope)
         confidence = _coerce_float(arguments.get("confidence"))
@@ -159,7 +160,7 @@ class MemoryExecutorToolRunner(BaseExecutorToolRunner):
             if len(tree.categories) >= 2:
                 return tree.categories[-2]
             return current
-        raise RuntimeError("memory.write scope must be 'current_category' or 'parent_category'.")
+        raise RuntimeError("write_memory scope must be 'current_category' or 'parent_category'.")
 
     def _readable_categories(self, tree: _WorkspaceTreeContext) -> list[_CategoryContext]:
         if not tree.categories:

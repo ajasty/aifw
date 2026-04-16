@@ -15,7 +15,7 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
-    tool_result_was_explicitly_rejected,
+    format_tool_error_result,
 )
 
 
@@ -265,10 +265,7 @@ class OpenAIProvider:
                     request=request,
                     stop_requested=stop_requested,
                 )
-                if input_payload and not all(
-                    tool_result_was_explicitly_rejected(str(item.get("output") or ""))
-                    for item in input_payload
-                ):
+                if input_payload:
                     productive_tool_rounds += 1
                     if productive_tool_rounds > MAX_BACKEND_TOOL_ROUNDS:
                         raise LLMProviderError("OpenAI exceeded the maximum number of backend tool rounds.")
@@ -410,12 +407,12 @@ def _build_function_call_outputs(
         result = ""
         try:
             if request.backend_tool_callback is None:
-                result = f"Tool {call.name} is not available."
+                result = format_tool_error_result(call.name, f"Tool {call.name} is not available.", status="tool_unavailable")
             else:
                 result = str(request.backend_tool_callback(call.name, dict(call.arguments), stop_requested))
         except Exception as exc:
             LOGGER.warning("tool_call_failed name=%s error=%s", call.name, exc)
-            result = f"Tool {call.name} failed: {exc}"
+            result = format_tool_error_result(call.name, exc)
         LOGGER.info("tool_result_returned name=%s chars=%s", call.name, len(result))
         outputs.append(
             {

@@ -29,7 +29,7 @@ from .base import (
     ProviderResponse,
     ProviderStreamEvent,
     ProviderStreamRequest,
-    tool_result_was_explicitly_rejected,
+    format_tool_error_result,
 )
 
 
@@ -411,10 +411,7 @@ class ExternalProvider:
                     tool_format=tool_format,
                     stop_requested=stop_requested,
                 )
-                if tool_outputs and not all(
-                    tool_result_was_explicitly_rejected(str(output.get("output") or ""))
-                    for output in tool_outputs
-                ):
+                if tool_outputs:
                     productive_tool_rounds += 1
                     if productive_tool_rounds > max_tool_rounds:
                         raise LLMProviderError("External provider exceeded the maximum number of tool rounds.")
@@ -446,14 +443,9 @@ class ExternalProvider:
         previous_response_id: str | None,
         tool_outputs: list[dict[str, str]],
     ) -> dict[str, Any]:
-        request_messages = (
-            request.tool_loop_context_messages
-            if tool_outputs and request.tool_loop_context_messages
-            else request.messages
-        )
         payload: dict[str, Any] = {
             "model": request.model,
-            "messages": list(request_messages),
+            "messages": list(request.messages),
             "latest_user_text": request.latest_user_text,
             "instructions": request.instructions,
             "metadata": {
@@ -507,16 +499,16 @@ class ExternalProvider:
             try:
                 if call.name in _REMOTE_FILE_TOOL_NAMES:
                     if request.remote_tool_callback is None:
-                        result = f"Tool {call.name} is not available."
+                        result = format_tool_error_result(call.name, f"Tool {call.name} is not available.", status="tool_unavailable")
                     else:
                         result = str(request.remote_tool_callback(call.name, dict(call.arguments), stop_requested))
                 elif request.backend_tool_callback is None:
-                    result = f"Tool {call.name} is not available."
+                    result = format_tool_error_result(call.name, f"Tool {call.name} is not available.", status="tool_unavailable")
                 else:
                     result = str(request.backend_tool_callback(call.name, dict(call.arguments), stop_requested))
             except Exception as exc:
                 LOGGER.warning("tool_call_failed name=%s error=%s", call.name, exc)
-                result = f"Tool {call.name} failed: {exc}"
+                result = format_tool_error_result(call.name, exc)
             LOGGER.info("tool_result_returned name=%s chars=%s", call.name, len(result))
             output_payload = {"tool_call_id": call.call_id, "output": result}
             if tool_format in {_OPENAI_HARMONY_TOOL_FORMAT, _XML_TOOL_FORMAT}:

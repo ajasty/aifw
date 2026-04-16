@@ -18,6 +18,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from executors.executor import BaseExecutorApp, BaseExecutorToolRunner
+from executors.tool_support import canonical_executor_tool_name
 
 
 _PDF_PAGE_LIMIT = 50
@@ -46,6 +47,7 @@ class DocumentExecutorToolRunner(BaseExecutorToolRunner):
         request_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         del request_context
+        tool_name = canonical_executor_tool_name(tool_name)
         if tool_name == "file.read":
             return self._read_file(arguments)
         if tool_name == "file.write":
@@ -70,16 +72,16 @@ class DocumentExecutorToolRunner(BaseExecutorToolRunner):
 
     def supported_tools(self) -> list[str]:
         return [
-            "file.read",
-            "file.write",
-            "file.mkdir",
-            "file.move",
-            "file.list",
-            "file.find",
-            "file.stat",
-            "file.classify",
-            "file.search_text",
-            "document.read",
+            "read_text_file",
+            "write_file",
+            "create_directory",
+            "move_file",
+            "list_files",
+            "find_files",
+            "stat_file",
+            "classify_file",
+            "search_text",
+            "read_document",
         ]
 
     def _read_document(self, arguments: dict[str, Any]) -> dict[str, Any]:

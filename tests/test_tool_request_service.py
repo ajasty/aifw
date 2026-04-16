@@ -91,12 +91,12 @@ class ToolRequestServiceTests(unittest.TestCase):
             allowed_roots=["/mnt/vent/Work/src/linux"],
             target_node_id=31,
             unsafe_full_access=False,
-            supported_tools=["file.read"],
+            supported_tools=["read_text_file"],
         )
 
         mismatch = self.service.executor_request_mismatch_reason(
             registration,
-            "file.read",
+            "read_text_file",
             {"path": "/tmp/outside-root.txt"},
         )
 
@@ -107,7 +107,7 @@ class ToolRequestServiceTests(unittest.TestCase):
         tool_request = ToolRequest(
             id=416,
             conversation_id=21,
-            tool_name="file.read",
+            tool_name="read_text_file",
             status="claimed",
             claimed_by_client_id="other-client",
             claimed_by_name="other-executor",
@@ -126,7 +126,7 @@ class ToolRequestServiceTests(unittest.TestCase):
         tool_request = ToolRequest(
             id=417,
             conversation_id=21,
-            tool_name="file.read",
+            tool_name="read_text_file",
             status="error",
             error_text="Path '/' is outside the allowed roots for executor 'arch'.",
         )
@@ -151,9 +151,9 @@ class ToolRequestServiceTests(unittest.TestCase):
             supported_tools=[],
         )
 
-        self.assertFalse(self.service.executor_supports_tool(registration, "git.exec"))
-        self.assertFalse(self.service.executor_supports_tool(registration, "build.exec"))
-        self.assertFalse(self.service.executor_supports_tool(registration, "email.list_messages"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "run_git"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "run_build"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "list_email_messages"))
 
     def test_email_tools_must_be_explicitly_advertised(self) -> None:
         registration = ExecutorRegistration(
@@ -162,11 +162,31 @@ class ToolRequestServiceTests(unittest.TestCase):
             allowed_roots=[],
             target_node_id=31,
             unsafe_full_access=False,
-            supported_tools=["email.list_messages"],
+            supported_tools=["list_email_messages"],
         )
 
-        self.assertTrue(self.service.executor_supports_tool(registration, "email.list_messages"))
-        self.assertFalse(self.service.executor_supports_tool(registration, "email.read_message"))
+        self.assertTrue(self.service.executor_supports_tool(registration, "list_email_messages"))
+        self.assertFalse(self.service.executor_supports_tool(registration, "read_email_message"))
+
+    def test_gpt_tool_aliases_match_canonical_executor_advertisements(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="executor-1",
+            name="arch",
+            allowed_roots=["/mnt/vent/Work/src/linux"],
+            target_node_id=31,
+            unsafe_full_access=False,
+            supported_tools=["write_file", "run_git"],
+        )
+
+        self.assertTrue(self.service.executor_supports_tool(registration, "write_file"))
+        self.assertTrue(self.service.executor_supports_tool(registration, "run_git"))
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "write_file",
+                {"path": "/mnt/vent/Work/src/linux/demo.txt", "content": "ok\n"},
+            )
+        )
 
     def test_global_executor_matches_conversation_when_not_disabled(self) -> None:
         registration = ExecutorRegistration(
@@ -175,7 +195,7 @@ class ToolRequestServiceTests(unittest.TestCase):
             allowed_roots=["/tmp/memory"],
             scope="global",
             executor_key="memory",
-            supported_tools=["memory.lookup"],
+            supported_tools=["lookup_memory"],
         )
 
         self.assertTrue(self.service.executor_matches_conversation(registration, 21))
@@ -188,7 +208,7 @@ class ToolRequestServiceTests(unittest.TestCase):
             scope="category",
             target_node_id=11,
             executor_key="memory",
-            supported_tools=["memory.lookup"],
+            supported_tools=["lookup_memory"],
         )
 
         self.assertTrue(self.service.executor_matches_conversation(registration, 21))
@@ -200,7 +220,7 @@ class ToolRequestServiceTests(unittest.TestCase):
             allowed_roots=["/tmp/project"],
             scope="project",
             target_node_id=5,
-            supported_tools=["file.read"],
+            supported_tools=["read_text_file"],
         )
 
         self.assertTrue(self.service.executor_matches_conversation(registration, 21))
@@ -214,7 +234,7 @@ class ToolRequestServiceTests(unittest.TestCase):
             scope="category",
             target_node_id=11,
             executor_key="memory",
-            supported_tools=["memory.lookup"],
+            supported_tools=["lookup_memory"],
         )
 
         self.assertFalse(self.service.executor_matches_conversation(registration, 21))

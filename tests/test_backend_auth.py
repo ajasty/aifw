@@ -7,6 +7,11 @@ from pathlib import Path
 from backend.auth import hash_password, verify_password
 from backend.json_server import WorkspaceJSONServer
 from backend.container import build_backend_services
+from workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
+
+
+def _auth_params(**values: object) -> dict[str, object]:
+    return {PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION, **values}
 
 
 class BackendAuthTests(unittest.TestCase):
@@ -30,13 +35,14 @@ class BackendAuthTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 server.dispatch(client_id, {"method": "settings.get", "params": {}})
 
-            status = server.dispatch(client_id, {"method": "auth.status", "params": {}})
+            status = server.dispatch(client_id, {"method": "auth.status", "params": _auth_params()})
             self.assertFalse(status["authenticated"])
             self.assertFalse(status["guest"])
+            self.assertEqual(status["protocol_version"], WORKSPACE_PROTOCOL_VERSION)
 
             login = server.dispatch(
                 client_id,
-                {"method": "auth.login", "params": {"login_name": "alice", "password": "pw123"}},
+                {"method": "auth.login", "params": _auth_params(login_name="alice", password="pw123")},
             )
             self.assertTrue(login["authenticated"])
             self.assertEqual(login["user_id"], user.id)
@@ -68,7 +74,7 @@ class BackendAuthTests(unittest.TestCase):
             client_id = server.open_client_session()
             server.dispatch(
                 client_id,
-                {"method": "auth.login", "params": {"login_name": "root", "password": "adminpw"}},
+                {"method": "auth.login", "params": _auth_params(login_name="root", password="adminpw")},
             )
 
             created = server.dispatch(
@@ -119,7 +125,7 @@ class BackendAuthTests(unittest.TestCase):
 
             login = server.dispatch(
                 client_id,
-                {"method": "auth.login", "params": {"login_name": "builder", "password": "execpw"}},
+                {"method": "auth.login", "params": _auth_params(login_name="builder", password="execpw")},
             )
             self.assertTrue(login["authenticated"])
             self.assertFalse(login["guest"])
@@ -156,7 +162,7 @@ class BackendAuthTests(unittest.TestCase):
             user_client = server.open_client_session()
             server.dispatch(
                 user_client,
-                {"method": "auth.login", "params": {"login_name": "alice", "password": "pw123"}},
+                {"method": "auth.login", "params": _auth_params(login_name="alice", password="pw123")},
             )
             with self.assertRaises(PermissionError):
                 server.dispatch(
@@ -175,7 +181,7 @@ class BackendAuthTests(unittest.TestCase):
             executor_client = server.open_client_session()
             registration = server.dispatch(
                 executor_client,
-                {"method": "auth.login", "params": {"login_name": "builder", "password": "execpw"}},
+                {"method": "auth.login", "params": _auth_params(login_name="builder", password="execpw")},
             )
             self.assertEqual(registration["user_id"], executor_user.id)
             payload = server.dispatch(
@@ -199,8 +205,8 @@ class BackendAuthTests(unittest.TestCase):
             client_a = server.open_client_session()
             client_b = server.open_client_session()
 
-            status_a = server.dispatch(client_a, {"method": "auth.status", "params": {}})
-            status_b = server.dispatch(client_b, {"method": "auth.status", "params": {}})
+            status_a = server.dispatch(client_a, {"method": "auth.status", "params": _auth_params()})
+            status_b = server.dispatch(client_b, {"method": "auth.status", "params": _auth_params()})
 
             self.assertFalse(status_a["authenticated"])
             self.assertTrue(status_a["guest"])
@@ -217,6 +223,36 @@ class BackendAuthTests(unittest.TestCase):
                 },
             )
             self.assertEqual(project_payload["project"]["created_by_user_id"], status_a["user_id"])
+
+    def test_auth_status_and_login_reject_protocol_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_id = server.open_client_session()
+
+            with self.assertRaises(ValueError) as missing_status:
+                server.dispatch(client_id, {"method": "auth.status", "params": {}})
+            self.assertIn("Protocol version mismatch", str(missing_status.exception))
+
+            with self.assertRaises(ValueError) as wrong_login:
+                server.dispatch(
+                    client_id,
+                    {
+                        "method": "auth.login",
+                        "params": {
+                            "protocol_version": WORKSPACE_PROTOCOL_VERSION + 1,
+                            "login_name": "alice",
+                            "password": "pw123",
+                        },
+                    },
+                )
+            self.assertIn("Protocol version mismatch", str(wrong_login.exception))
 
 
 if __name__ == "__main__":

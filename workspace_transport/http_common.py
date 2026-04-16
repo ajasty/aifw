@@ -9,9 +9,16 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 from runtime_config import BACKEND_CONNECT_TIMEOUT_SECONDS
+from workspace_protocol.version import (
+    PROTOCOL_VERSION_FIELD,
+    PROTOCOL_VERSION_HEADER,
+    WORKSPACE_PROTOCOL_VERSION,
+    protocol_version_payload,
+)
 
 
 CLIENT_ID_HEADER = "X-Workspace-Client-ID"
+AUTH_PROTOCOL_METHODS = frozenset({"auth.status", "auth.login", "auth.logout"})
 
 
 def build_base_url(host: str, port: int) -> str:
@@ -34,10 +41,15 @@ class HTTPWorkspaceClientCore:
         with self._session_lock:
             if self._client_id is not None:
                 return self._client_id
-            payload = _post_json(f"{self._base_url}/session/open", {}, timeout=BACKEND_CONNECT_TIMEOUT_SECONDS)
+            payload = _post_json(
+                f"{self._base_url}/session/open",
+                protocol_version_payload(),
+                timeout=BACKEND_CONNECT_TIMEOUT_SECONDS,
+            )
             result = payload.get("result")
             if not isinstance(result, dict):
                 raise RuntimeError("Backend session.open returned an invalid payload.")
+            _require_matching_protocol_version(result.get(PROTOCOL_VERSION_FIELD))
             client_id = str(result.get("client_id") or "").strip()
             if not client_id:
                 raise RuntimeError("Backend did not return a client_id.")
@@ -68,10 +80,13 @@ class HTTPWorkspaceClientCore:
         timeout: float,
     ) -> dict[str, object]:
         client_id = self.open_session()
+        request_params = dict(params or {})
+        if method in AUTH_PROTOCOL_METHODS:
+            request_params[PROTOCOL_VERSION_FIELD] = WORKSPACE_PROTOCOL_VERSION
         payload = {
             "id": uuid.uuid4().hex,
             "method": method,
-            "params": params or {},
+            "params": request_params,
         }
         response = _post_json(
             f"{self._base_url}/rpc",
@@ -178,8 +193,22 @@ def _extract_error_message(body: bytes) -> str | None:
     return message or None
 
 
+def _require_matching_protocol_version(value: object) -> None:
+    try:
+        version = int(str(value).strip())
+    except Exception as exc:
+        raise RuntimeError(
+            f"Backend protocol version mismatch: client={WORKSPACE_PROTOCOL_VERSION} backend={value or 'missing'}."
+        ) from exc
+    if version != WORKSPACE_PROTOCOL_VERSION:
+        raise RuntimeError(
+            f"Backend protocol version mismatch: client={WORKSPACE_PROTOCOL_VERSION} backend={version}."
+        )
+
+
 __all__ = [
     "CLIENT_ID_HEADER",
+    "PROTOCOL_VERSION_HEADER",
     "HTTPWorkspaceClientCore",
     "build_base_url",
     "fetch_backend_health",

@@ -119,9 +119,7 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
     ),
     RepoMemoryToolDefinition(
         name="memory_lookup",
-        description=(
-            "Cheapest repository read aid. Search stored memory notes before rereading source files that may already be summarized."
-        ),
+        description="Search stored repository memory notes for previously learned facts.",
         parameters_json_schema={
             "type": "object",
             "required": ["query"],
@@ -170,9 +168,8 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
         name="read_file",
         description=(
             "Expensive full-file fallback. Use only when the whole file structure matters or the file is small. "
-            "Prefer read_span for targeted inspection, and do not pass line-range arguments here. "
-            "Tool read_file failed: read_file does not support line-range arguments. "
-            "Use read_span with start_line and end_line for bounded reads."
+            "Prefer read_span for targeted inspection. "
+            "Use read_span with start_line and end_line for bounded reads. Line ranges are invalid for read_file."
         ),
         parameters_json_schema={
             "type": "object",
