@@ -5,3 +5,7 @@
 	path = client
 	url = git@git:aifw-client
 	branch = main
+[submodule "ui"]
+	path = ui
+	url = git@git:aifw-ui
+	branch = main
