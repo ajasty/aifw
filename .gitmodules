@@ -13,3 +13,7 @@
 	path = lib
 	url = git@git:aifw-lib
 	branch = main
+[submodule "web"]
+	path = web
+	url = git@git:aifw-web
+	branch = main
