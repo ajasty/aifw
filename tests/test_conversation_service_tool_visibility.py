@@ -50,6 +50,25 @@ class ConversationServiceToolVisibilityTests(unittest.TestCase):
 
         self.assertEqual(visible_ids, set())
 
+    def test_build_tool_message_payload_includes_request_arguments(self) -> None:
+        service = object.__new__(ConversationService)
+        message = Message(
+            id=7,
+            conversation_id=1,
+            role="tool",
+            content_markdown='{"ok": true}',
+            content_structured_json={
+                "tool_name": "list_files",
+                "arguments": {"path": "."},
+            },
+        )
+
+        payload = service.build_message_payload(message)
+
+        self.assertIn("Tool request", str(payload["html"]))
+        self.assertIn("list_files", str(payload["html"]))
+        self.assertIn("Tool response", str(payload["html"]))
+
     def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
         messages = [
             Message(

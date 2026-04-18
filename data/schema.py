@@ -66,13 +66,17 @@ CREATE TABLE IF NOT EXISTS conversations (
     allow_remote_file_tools INTEGER NOT NULL DEFAULT 0,
     apply_global_agent_instructions INTEGER NOT NULL DEFAULT 0,
     disabled_global_executor_keys_json TEXT NOT NULL DEFAULT '[]',
+    auto_compress_enabled INTEGER NOT NULL DEFAULT 0,
+    auto_compress_threshold_chars INTEGER NOT NULL DEFAULT 65536,
+    summary_agent_id INTEGER NULL,
     remote_conversation_id TEXT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
     FOREIGN KEY(tree_node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
-    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(summary_agent_id) REFERENCES agents(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS agents (
@@ -130,6 +134,7 @@ CREATE TABLE IF NOT EXISTS conversation_summaries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id INTEGER NOT NULL,
     summary_markdown TEXT NOT NULL DEFAULT '',
+    manual_append_markdown TEXT NOT NULL DEFAULT '',
     through_message_id INTEGER NOT NULL DEFAULT 0,
     created_by_agent_id INTEGER NULL,
     created_by_agent_name TEXT NOT NULL DEFAULT '',
@@ -297,6 +302,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         allow_remote_file_tools TINYINT(1) NOT NULL DEFAULT 0,
         apply_global_agent_instructions TINYINT(1) NOT NULL DEFAULT 0,
         disabled_global_executor_keys_json LONGTEXT NULL,
+        auto_compress_enabled TINYINT(1) NOT NULL DEFAULT 0,
+        auto_compress_threshold_chars BIGINT NOT NULL DEFAULT 65536,
+        summary_agent_id BIGINT NULL,
         remote_conversation_id VARCHAR(255) NULL,
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
@@ -371,6 +379,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         conversation_id BIGINT NOT NULL,
         summary_markdown LONGTEXT NULL,
+        manual_append_markdown LONGTEXT NULL,
         through_message_id BIGINT NOT NULL DEFAULT 0,
         created_by_agent_id BIGINT NULL,
         created_by_agent_name VARCHAR(255) NOT NULL DEFAULT '',
@@ -490,6 +499,9 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "conversations", "allow_remote_file_tools", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "conversations", "apply_global_agent_instructions", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "conversations", "disabled_global_executor_keys_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_sqlite_column(conn, "conversations", "auto_compress_enabled", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "conversations", "auto_compress_threshold_chars", "INTEGER NOT NULL DEFAULT 65536")
+        _ensure_sqlite_column(conn, "conversations", "summary_agent_id", "INTEGER NULL")
 
         _ensure_sqlite_column(conn, "agents", "description", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "agents", "model", "TEXT NULL")
@@ -516,6 +528,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "messages", "user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
+
+        _ensure_sqlite_column(conn, "conversation_summaries", "manual_append_markdown", "TEXT NOT NULL DEFAULT ''")
 
         _ensure_sqlite_column(conn, "tool_requests", "conversation_id", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "tool_requests", "tool_name", "TEXT NOT NULL DEFAULT ''")
@@ -561,6 +575,9 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "conversations", "allow_remote_file_tools", "TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_mysql_column(conn, "conversations", "apply_global_agent_instructions", "TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_mysql_column(conn, "conversations", "disabled_global_executor_keys_json", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "conversations", "auto_compress_enabled", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "conversations", "auto_compress_threshold_chars", "BIGINT NOT NULL DEFAULT 65536")
+        _ensure_mysql_column(conn, "conversations", "summary_agent_id", "BIGINT NULL")
 
         _ensure_mysql_column(conn, "agents", "description", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "agents", "model", "VARCHAR(255) NULL")
@@ -587,6 +604,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "messages", "user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
+
+        _ensure_mysql_column(conn, "conversation_summaries", "manual_append_markdown", "LONGTEXT NULL")
 
         _ensure_mysql_column(conn, "tool_requests", "conversation_id", "BIGINT NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "tool_name", "VARCHAR(191) NOT NULL")

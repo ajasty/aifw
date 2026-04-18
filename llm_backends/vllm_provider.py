@@ -28,6 +28,7 @@ from .base import (
     ProviderStreamRequest,
     format_tool_error_result,
 )
+from .tool_loop_compaction import compact_tool_loop_messages
 
 
 DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000"
@@ -116,6 +117,7 @@ class VLLMProvider:
         available_tools = self._build_available_tools(request)
         tool_format = self._effective_tool_format(request.model)
         messages = self._build_messages(request)
+        base_message_count = len(messages)
         productive_tool_rounds = 0
 
         yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
@@ -149,6 +151,7 @@ class VLLMProvider:
                     stop_requested=stop_requested,
                 )
                 messages.extend(tool_messages)
+                messages = compact_tool_loop_messages(messages, base_message_count=base_message_count)
                 if tool_messages:
                     productive_tool_rounds += 1
                     if productive_tool_rounds > max_rounds:

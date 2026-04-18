@@ -157,6 +157,9 @@ def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
 def conversation_from_dict(data: dict[str, object]) -> Conversation:
     payload = dict(data)
     payload.setdefault("created_by_user_id", None)
+    payload.setdefault("auto_compress_enabled", False)
+    payload.setdefault("auto_compress_threshold_chars", 65536)
+    payload.setdefault("summary_agent_id", None)
     return Conversation(**payload)
 
 
@@ -165,6 +168,7 @@ def conversation_summary_from_dict(data: dict[str, object]) -> ConversationSumma
     payload.setdefault("created_by_agent_id", None)
     payload.setdefault("created_by_agent_name", "")
     payload.setdefault("error_text", None)
+    payload.setdefault("manual_append_markdown", "")
     return ConversationSummary(**payload)
 
 

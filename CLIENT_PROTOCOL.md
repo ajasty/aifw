@@ -96,7 +96,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `2`
+- Current protocol version: `5`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -115,7 +115,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=2`
+- `ws://127.0.0.1:8765/ws?protocol_version=5`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -143,13 +143,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":2}
+{"protocol_version":5}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":2}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":5}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -160,7 +160,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 2,
+    "protocol_version": 5,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -181,11 +181,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=2` implicitly creates a client session, and the first text
+`/ws?protocol_version=5` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":2}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":5}}
 ```
 
 Important behavior:
@@ -430,6 +430,10 @@ Notes:
   "inherits_project_defaults": true,
   "allow_remote_file_tools": false,
   "apply_global_agent_instructions": false,
+  "disabled_executor_keys": [],
+  "auto_compress_enabled": false,
+  "auto_compress_threshold_chars": 65536,
+  "summary_agent_id": null,
   "remote_conversation_id": "resp_...",
   "created_at": "...",
   "updated_at": "...",
@@ -441,6 +445,11 @@ Notes:
 
 - `allow_remote_file_tools` is legacy stored state and is no longer used to gate
   executor tool exposure
+- `auto_compress_enabled`, `auto_compress_threshold_chars`, and
+  `summary_agent_id` configure optional automatic hidden summary refreshes for
+  this conversation
+- `summary_agent_id = null` means `chat.generate_summary` uses the default
+  global agent named `summarizer`
 - `remote_conversation_id` is now legacy compatibility state
 - normal OpenAI thread continuation is tracked per `AgentInstance` via
   `openai_response_id`
@@ -535,6 +544,7 @@ summary is available.
   "id": 9,
   "conversation_id": 100,
   "summary_markdown": "Durable compact state for future prompts.",
+  "manual_append_markdown": "Manual durable notes preserved across generated summary refreshes.",
   "through_message_id": 240,
   "created_by_agent_id": 4,
   "created_by_agent_name": "summarizer",
@@ -548,6 +558,10 @@ summary is available.
 Notes:
 
 - summaries are not visible chat messages
+- `manual_append_markdown` is an operator-maintained appendix that is appended
+  to the generated `summary_markdown` when building prompts
+- refreshing a summary with `chat.generate_summary` replaces `summary_markdown`
+  but preserves `manual_append_markdown`
 - the backend sends the latest complete summary plus messages newer than
   `through_message_id` when constructing future model prompts
 - summary-backed prompts do not continue OpenAI remote response threads, so the
@@ -789,14 +803,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":2}
+{"protocol_version":5}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 2,
+  "protocol_version": 5,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -835,7 +849,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 2,
+  "protocol_version": 5,
   "login_name": "builder",
   "password": "secret"
 }
@@ -845,7 +859,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 2,
+  "protocol_version": 5,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1546,6 +1560,39 @@ Broadcasts:
 
 - `workspace.changed` with `reason = "conversation_updated"`
 
+### `conversation.update_summary_settings`
+
+Stores per-conversation hidden-summary automation settings. These settings are
+used by clients to decide when to automatically call `chat.generate_summary`,
+and by the backend to choose the configured summary agent when no explicit
+`agent_id` is supplied.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "auto_compress_enabled": true,
+  "auto_compress_threshold_chars": 65536,
+  "summary_agent_id": 4
+}
+```
+
+`summary_agent_id` may be `null`, which restores the default behavior of using
+the agent named `summarizer`.
+
+Result:
+
+```json
+{
+  "conversation": Conversation
+}
+```
+
+Broadcasts:
+
+- `conversation.changed` with `reason = "summary_settings_updated"`
+
 ### `conversation.set_agent_roster`
 
 Replaces the ordered agent roster for a conversation and chooses which agent is
@@ -1972,18 +2019,24 @@ Followed by the same async `chat.*` events as `chat.send`.
 
 ### `chat.generate_summary`
 
-Generate a hidden conversation-level summary using the global agent named
-`summarizer`. The summarizer agent does not need to be in the conversation
-roster. The call starts a background job, does not create a visible message, and
-stores the returned summary for future prompt compaction.
+Generate a hidden conversation-level summary. If `agent_id` is omitted, the
+backend uses the conversation's configured `summary_agent_id`; if that is also
+`null`, it falls back to the global agent named `summarizer`. The summary agent
+does not need to be in the conversation roster. The call starts a background
+job, does not create a visible message, and stores the returned summary for
+future prompt compaction.
 
 Params:
 
 ```json
 {
-  "conversation_id": 100
+  "conversation_id": 100,
+  "agent_id": 4
 }
 ```
+
+`agent_id` is optional and acts as a one-call override for the stored
+conversation summary agent.
 
 Immediate result:
 
@@ -2005,6 +2058,37 @@ Broadcasts:
 - `conversation.changed` with `reason = "summary_started"`
 - `conversation.changed` with `reason = "summary_updated"` when the summary is stored
 - `conversation.changed` with `reason = "summary_failed"` if generation fails
+
+### `chat.update_summary_append`
+
+Updates the manual appendix for an existing hidden conversation-level summary.
+This preserves the generated `summary_markdown` and the summary row's
+`through_message_id`, so future prompt compaction uses the generated summary plus
+the manual appendix for the same summarized snapshot. The appendix is preserved
+when `chat.generate_summary` refreshes the generated summary text.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "summary_id": 9,
+  "manual_append_markdown": "Manual durable notes to append to the generated summary."
+}
+```
+
+Result:
+
+```json
+{
+  "summary": ConversationSummary
+}
+```
+
+Broadcasts:
+
+- `conversation.changed` with `reason = "summary_updated"` and
+  `source = "manual_append"`
 
 ### `chat.stop`
 
@@ -2200,12 +2284,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=2`.
+server after connecting to `/ws?protocol_version=5`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":2}
+{"client_id":"server-generated-id","protocol_version":5}
 ```
 
 ### `settings.changed`
@@ -2678,7 +2762,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":2}`
+1. `POST /session/open` with `{"protocol_version":5}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -2687,7 +2771,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=2`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=5`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

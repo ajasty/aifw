@@ -146,6 +146,23 @@ class ConversationRepository:
             },
         )
 
+    def update_summary_settings(
+        self,
+        conversation_id: int,
+        *,
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: int | None,
+    ) -> Conversation:
+        return self._update_fields(
+            conversation_id,
+            {
+                "auto_compress_enabled": 1 if auto_compress_enabled else 0,
+                "auto_compress_threshold_chars": int(auto_compress_threshold_chars),
+                "summary_agent_id": summary_agent_id,
+            },
+        )
+
     def update_remote_conversation_id(self, conversation_id: int, remote_conversation_id: str | None) -> Conversation:
         return self._update_fields(conversation_id, {"remote_conversation_id": _clean_optional_text(remote_conversation_id)})
 
@@ -223,6 +240,13 @@ class ConversationRepository:
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
             archived=bool(row["archived"]),
+            auto_compress_enabled=bool(_row_get(row, "auto_compress_enabled") or False),
+            auto_compress_threshold_chars=int(_row_get(row, "auto_compress_threshold_chars") or 65536),
+            summary_agent_id=(
+                int(_row_get(row, "summary_agent_id"))
+                if _row_get(row, "summary_agent_id") is not None
+                else None
+            ),
         )
 
 
@@ -255,3 +279,10 @@ def _load_string_list(value: object) -> list[str]:
     if not isinstance(payload, list):
         return []
     return _normalize_string_list([str(item) for item in payload])
+
+
+def _row_get(row: sqlite3.Row, name: str):
+    try:
+        return row[name]
+    except (KeyError, IndexError):
+        return None

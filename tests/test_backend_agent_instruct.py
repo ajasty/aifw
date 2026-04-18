@@ -220,12 +220,20 @@ class BackendAgentInstructTests(unittest.TestCase):
             project, root_node = backend.workspace_service.create_project("Linux", "")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
             summarizer = backend.agent_service.create_agent(name="summarizer")
-            backend.message_repository.create(
+            user_message = backend.message_repository.create(
                 conversation_id=conversation.id,
                 role="user",
                 content_markdown="Current chat state to summarize.",
                 status="complete",
                 content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            previous_summary = backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Earlier generated summary.",
+                manual_append_markdown="Pinned manual appendix.",
+                through_message_id=user_message.id,
+                created_by_agent_id=summarizer.id,
+                created_by_agent_name=summarizer.name,
             )
 
             server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
@@ -240,13 +248,14 @@ class BackendAgentInstructTests(unittest.TestCase):
             stored_summary = None
             while time.monotonic() < deadline:
                 stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
-                if stored_summary is not None:
+                if stored_summary is not None and stored_summary.id != previous_summary.id:
                     break
                 time.sleep(0.02)
 
             self.assertIsNotNone(stored_summary)
             assert stored_summary is not None
             self.assertEqual(stored_summary.summary_markdown, "Stubbed agent reply.")
+            self.assertEqual(stored_summary.manual_append_markdown, "Pinned manual appendix.")
             self.assertEqual(stored_summary.created_by_agent_id, summarizer.id)
             self.assertEqual(backend.message_repository.list_by_conversation(conversation.id), before_messages)
             self.assertTrue(stub_provider.requests)
@@ -255,6 +264,90 @@ class BackendAgentInstructTests(unittest.TestCase):
             self.assertFalse(request.allow_web_tools)
             self.assertIn("[Conversation summary trigger]", request.latest_user_text)
             _wait_for_server_summary_jobs(server)
+
+    def test_conversation_summary_rpc_uses_configured_summary_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="firewall",
+            )
+            summary_agent = backend.agent_service.create_agent(name="compact-agent")
+            backend.conversation_service.update_summary_settings(
+                conversation.id,
+                auto_compress_enabled=True,
+                auto_compress_threshold_chars=65536,
+                summary_agent_id=summary_agent.id,
+            )
+            user_message = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Summarize using the configured agent.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result = server._chat_generate_summary(client_id, {"conversation_id": conversation.id})
+
+            self.assertEqual(result["through_message_id"], user_message.id)
+            deadline = time.monotonic() + 1.0
+            stored_summary = None
+            while time.monotonic() < deadline:
+                stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
+                if stored_summary is not None:
+                    break
+                time.sleep(0.02)
+
+            self.assertIsNotNone(stored_summary)
+            assert stored_summary is not None
+            self.assertEqual(stored_summary.created_by_agent_id, summary_agent.id)
+            self.assertEqual(stored_summary.created_by_agent_name, "compact-agent")
+            self.assertTrue(stub_provider.requests)
+            self.assertIn("compact-agent", stub_provider.requests[-1].instructions)
+            _wait_for_server_summary_jobs(server)
+
+    def test_update_conversation_summary_append_rpc_preserves_generated_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            summary = backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Original hidden summary.",
+                through_message_id=7,
+                created_by_agent_id=None,
+                created_by_agent_name="summarizer",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            result = server._chat_update_summary_append(
+                {
+                    "conversation_id": conversation.id,
+                    "summary_id": summary.id,
+                    "manual_append_markdown": "Manual hidden appendix.",
+                }
+            )
+
+            self.assertEqual(result["summary"]["id"], summary.id)
+            self.assertEqual(result["summary"]["summary_markdown"], "Original hidden summary.")
+            self.assertEqual(result["summary"]["manual_append_markdown"], "Manual hidden appendix.")
+            self.assertEqual(result["summary"]["through_message_id"], 7)
+            updated = backend.conversation_summary_repository.get_latest(conversation.id)
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated.summary_markdown, "Original hidden summary.")
+            self.assertEqual(updated.manual_append_markdown, "Manual hidden appendix.")
 
 
 def _wait_for_server_streams(server: WorkspaceJSONServer, *, timeout: float = 1.0) -> None:

@@ -9,10 +9,12 @@ from models.agent import Agent
 from models.agent_instance import AgentInstance
 from models.category_settings import CategorySettings
 from models.conversation import Conversation
+from models.conversation_summary import ConversationSummary
 from models.message import Message
 from models.project import Project
 from models.tree_node import TreeNode
 from render.markdown import render_markdown
+from render.tool_message import tool_message_markdown
 from workspace_protocol.contracts import (
     AgentAddressResult,
     AgentConsultResult,
@@ -33,6 +35,7 @@ from .model_codec import (
     category_settings_from_dict,
     category_summary_from_dict,
     conversation_from_dict,
+    conversation_summary_from_dict,
     conversation_snapshot_from_dict,
     effective_config_from_dict,
     message_from_dict,
@@ -444,8 +447,28 @@ class RemoteChatSessionService:
             effective_config=effective_config_from_dict(dict(payload["effective_config"])),
         )
 
-    def generate_summary(self, conversation_id: int) -> dict[str, object]:
-        return dict(self._connection.request("chat.generate_summary", {"conversation_id": conversation_id}))
+    def generate_summary(self, conversation_id: int, *, agent_id: int | None = None) -> dict[str, object]:
+        payload: dict[str, object] = {"conversation_id": conversation_id}
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        return dict(self._connection.request("chat.generate_summary", payload))
+
+    def update_conversation_summary_append(
+        self,
+        conversation_id: int,
+        *,
+        summary_id: int,
+        manual_append_markdown: str,
+    ) -> ConversationSummary:
+        payload = self._connection.request(
+            "chat.update_summary_append",
+            {
+                "conversation_id": conversation_id,
+                "summary_id": summary_id,
+                "manual_append_markdown": manual_append_markdown,
+            },
+        )
+        return conversation_summary_from_dict(dict(payload["summary"]))
 
     def stop_stream(self, *, stream_id: str | None = None, conversation_id: int | None = None) -> list[str]:
         payload = self._connection.request(
@@ -549,11 +572,17 @@ class RemoteConversationService:
             "created_at": message.created_at,
             "updated_at": message.updated_at,
             "meta_text": self._build_message_meta_text(message),
-            "html": render_markdown(message.content_markdown),
+            "html": render_markdown(self._message_markdown_for_payload(message)),
         }
 
     def build_transcript_payload(self, conversation_id: int) -> list[dict[str, object]]:
         return [self.build_message_payload(message) for message in self.list_messages(conversation_id)]
+
+    @staticmethod
+    def _message_markdown_for_payload(message: Message) -> str:
+        if str(message.role or "").strip() != "tool":
+            return message.content_markdown
+        return tool_message_markdown(message.content_markdown, message.content_structured_json)
 
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
@@ -601,6 +630,25 @@ class RemoteConversationService:
         payload = self._connection.request(
             "conversation.update_settings",
             {"conversation_id": conversation_id, **kwargs},
+        )
+        return conversation_from_dict(dict(payload["conversation"]))
+
+    def update_summary_settings(
+        self,
+        conversation_id: int,
+        *,
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: int | None,
+    ) -> Conversation:
+        payload = self._connection.request(
+            "conversation.update_summary_settings",
+            {
+                "conversation_id": conversation_id,
+                "auto_compress_enabled": auto_compress_enabled,
+                "auto_compress_threshold_chars": auto_compress_threshold_chars,
+                "summary_agent_id": summary_agent_id,
+            },
         )
         return conversation_from_dict(dict(payload["conversation"]))
 

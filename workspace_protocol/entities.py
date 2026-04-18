@@ -112,6 +112,9 @@ class Conversation:
     updated_at: str
     archived: bool = False
     created_by_user_id: int | None = None
+    auto_compress_enabled: bool = False
+    auto_compress_threshold_chars: int = 65536
+    summary_agent_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -126,6 +129,7 @@ class ConversationSummary:
     error_text: str | None
     created_at: str
     updated_at: str
+    manual_append_markdown: str = ""
 
 
 @dataclass(slots=True)

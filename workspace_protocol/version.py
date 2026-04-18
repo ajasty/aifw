@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-WORKSPACE_PROTOCOL_VERSION = 2
+WORKSPACE_PROTOCOL_VERSION = 5
 PROTOCOL_VERSION_FIELD = "protocol_version"
 PROTOCOL_VERSION_HEADER = "X-Workspace-Protocol-Version"
 

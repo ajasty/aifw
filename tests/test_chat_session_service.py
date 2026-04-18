@@ -30,6 +30,52 @@ class ChatSessionServiceTests(unittest.TestCase):
             self.assertEqual(history[0].role, "user")
             self.assertEqual(history[0].content_markdown, "Queue this up while the agent is busy.")
 
+    def test_update_summary_settings_persists_auto_compress_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+            summary_agent = backend.agent_service.create_agent(name="compact-agent")
+
+            updated = backend.conversation_service.update_summary_settings(
+                conversation.id,
+                auto_compress_enabled=True,
+                auto_compress_threshold_chars=131072,
+                summary_agent_id=summary_agent.id,
+            )
+
+            self.assertTrue(updated.auto_compress_enabled)
+            self.assertEqual(updated.auto_compress_threshold_chars, 131072)
+            self.assertEqual(updated.summary_agent_id, summary_agent.id)
+
+            reloaded = backend.conversation_service.get_conversation(conversation.id)
+            assert reloaded is not None
+            self.assertTrue(reloaded.auto_compress_enabled)
+            self.assertEqual(reloaded.auto_compress_threshold_chars, 131072)
+            self.assertEqual(reloaded.summary_agent_id, summary_agent.id)
+
+            with self.assertRaises(ValueError):
+                backend.conversation_service.update_summary_settings(
+                    conversation.id,
+                    auto_compress_enabled=True,
+                    auto_compress_threshold_chars=0,
+                    summary_agent_id=summary_agent.id,
+                )
+
+            archived_agent = backend.agent_service.create_agent(name="archived-agent")
+            backend.agent_service.archive_agent(archived_agent.id)
+            with self.assertRaises(ValueError):
+                backend.conversation_service.update_summary_settings(
+                    conversation.id,
+                    auto_compress_enabled=True,
+                    auto_compress_threshold_chars=65536,
+                    summary_agent_id=archived_agent.id,
+                )
+
     def test_prepare_manual_agent_response_uses_selected_agent_without_persisting_user_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -174,7 +220,54 @@ class ChatSessionServiceTests(unittest.TestCase):
                 "agent_work_summary",
             )
 
-    def test_stored_conversation_summary_is_not_used_for_tool_loop_context(self) -> None:
+    def test_prepare_send_uses_stored_conversation_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+            default_agent = backend.agent_service.ensure_default_agent()
+            old_user = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="Old detail that should be summarized away.",
+                status="complete",
+                content_structured_json={"participant_kind": "human", "participant_name": "User"},
+            )
+            old_assistant = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="Old assistant detail that should not replay.",
+                status="complete",
+                content_structured_json={"participant_kind": "agent", "participant_name": "Default"},
+            )
+            backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Compact durable state from the old turns.",
+                manual_append_markdown="Pinned manual appendix.",
+                through_message_id=old_assistant.id,
+                created_by_agent_id=default_agent.id,
+                created_by_agent_name=default_agent.name,
+            )
+
+            prepared = backend.chat_session_service.prepare_send(
+                conversation.id,
+                "New detail after the summary.",
+            )
+
+            serialized = "\n".join(item["content"] for item in prepared.request_messages)
+            self.assertEqual(prepared.tool_loop_context_messages, [])
+            self.assertIn("[Conversation summary through message", prepared.request_messages[0]["content"])
+            self.assertIn("Compact durable state from the old turns.", serialized)
+            self.assertIn("Pinned manual appendix.", serialized)
+            self.assertIn("New detail after the summary.", serialized)
+            self.assertNotIn("Old detail that should be summarized away.", serialized)
+            self.assertNotIn("Old assistant detail that should not replay.", serialized)
+
+    def test_manual_agent_response_uses_stored_conversation_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
 
@@ -220,11 +313,48 @@ class ChatSessionServiceTests(unittest.TestCase):
 
             serialized = "\n".join(item["content"] for item in prepared.request_messages)
             self.assertEqual(prepared.tool_loop_context_messages, [])
-            self.assertNotIn("[Conversation summary through message", prepared.request_messages[0]["content"])
-            self.assertIn("Old detail that should be summarized away.", serialized)
-            self.assertIn("Old assistant detail that should not replay.", serialized)
+            self.assertIn("[Conversation summary through message", prepared.request_messages[0]["content"])
+            self.assertIn("Compact durable state from the old turns.", serialized)
             self.assertIn("New detail after the summary.", serialized)
-            self.assertNotIn("Compact durable state from the old turns.", serialized)
+            self.assertNotIn("Old detail that should be summarized away.", serialized)
+            self.assertNotIn("Old assistant detail that should not replay.", serialized)
+
+    def test_update_conversation_summary_append_preserves_generated_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="firewall",
+            )
+            summary = backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Original summary.",
+                through_message_id=42,
+                created_by_agent_id=None,
+                created_by_agent_name="summarizer",
+            )
+
+            updated = backend.chat_session_service.update_conversation_summary_append(
+                conversation.id,
+                summary_id=summary.id,
+                manual_append_markdown="  Manual appended detail.  ",
+            )
+
+            self.assertEqual(updated.id, summary.id)
+            self.assertEqual(updated.summary_markdown, "Original summary.")
+            self.assertEqual(updated.manual_append_markdown, "Manual appended detail.")
+            self.assertEqual(updated.through_message_id, 42)
+            self.assertIsNone(updated.error_text)
+            self.assertEqual(backend.conversation_summary_repository.get_latest(conversation.id), updated)
+
+            cleared = backend.chat_session_service.update_conversation_summary_append(
+                conversation.id,
+                summary_id=summary.id,
+                manual_append_markdown="   ",
+            )
+            self.assertEqual(cleared.manual_append_markdown, "")
 
     def test_prepare_conversation_summary_uses_summarizer_agent_without_visible_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -253,6 +383,7 @@ class ChatSessionServiceTests(unittest.TestCase):
             backend.conversation_summary_repository.create(
                 conversation_id=conversation.id,
                 summary_markdown="Existing summary.",
+                manual_append_markdown="Manual note that must not be rewritten by the summarizer.",
                 through_message_id=first.id,
                 created_by_agent_id=summarizer.id,
                 created_by_agent_name=summarizer.name,
@@ -271,6 +402,7 @@ class ChatSessionServiceTests(unittest.TestCase):
             self.assertEqual(prepared.effective_config.context_window, 32768)
             self.assertEqual(prepared.through_message_id, second.id)
             self.assertIn("Existing summary.", serialized)
+            self.assertNotIn("Manual note that must not be rewritten by the summarizer.", serialized)
             self.assertIn("Second chunk.", serialized)
             self.assertNotIn("First chunk.", serialized)
             self.assertIn("[Conversation summary trigger]", prepared.latest_user_text)

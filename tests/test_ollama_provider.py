@@ -238,7 +238,7 @@ class OllamaProviderTests(unittest.TestCase):
         self.assertGreaterEqual(progress_phases.count("thinking"), 2)
         third_messages = request_bodies[2]["messages"]
         tool_messages = [message for message in third_messages if message.get("role") == "tool"]
-        self.assertEqual(len(tool_messages), 2)
+        self.assertEqual(len(tool_messages), 1)
         self.assertNotIn("tool output elided by orchestrator", str(tool_messages[0].get("content") or ""))
         self.assertGreater(len(str(tool_messages[0].get("content") or "")), 1005)
         serialized = json.dumps(third_messages)
@@ -339,31 +339,27 @@ class OllamaProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(LLMProviderError, "maximum number of tool rounds"):
                 list(provider.stream_response(request))
 
-    def test_stream_response_times_out_silent_ollama_round(self) -> None:
-        provider = OllamaProvider(OllamaProviderConfig(request_timeout_seconds=0.05))
+    def test_stream_response_can_stop_silent_ollama_round_without_timeout(self) -> None:
+        provider = OllamaProvider(OllamaProviderConfig(request_timeout_seconds=0.05, stream_idle_timeout_seconds=0.05))
         request = ProviderStreamRequest(
             model="qwen2.5-coder",
             messages=[{"role": "user", "content": "Hello"}],
             latest_user_text="Hello",
             allow_web_tools=False,
         )
+        response = _BlockingHTTPResponse()
+        stop_checks = 0
 
-        with patch("urllib.request.urlopen", side_effect=lambda request_object, timeout=None: _BlockingHTTPResponse()):
-            with self.assertRaisesRegex(LLMProviderError, "timed out"):
-                list(provider.stream_response(request))
+        def stop_requested() -> bool:
+            nonlocal stop_checks
+            stop_checks += 1
+            return stop_checks >= 2
 
-    def test_stream_response_uses_idle_timeout_for_silent_stream_line(self) -> None:
-        provider = OllamaProvider(OllamaProviderConfig(request_timeout_seconds=5.0, stream_idle_timeout_seconds=0.05))
-        request = ProviderStreamRequest(
-            model="qwen2.5-coder",
-            messages=[{"role": "user", "content": "Hello"}],
-            latest_user_text="Hello",
-            allow_web_tools=False,
-        )
+        with patch("urllib.request.urlopen", side_effect=lambda request_object, timeout=None: response):
+            events = list(provider.stream_response(request, stop_requested=stop_requested))
 
-        with patch("urllib.request.urlopen", side_effect=lambda request_object, timeout=None: _BlockingHTTPResponse()):
-            with self.assertRaisesRegex(LLMProviderError, "idle"):
-                list(provider.stream_response(request))
+        self.assertEqual(events[0].type, "response.created")
+        self.assertTrue(response._closed.is_set())
 
     def test_logs_request_payload_replay_and_response_stats(self) -> None:
         provider = OllamaProvider(OllamaProviderConfig())

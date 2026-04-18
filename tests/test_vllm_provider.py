@@ -237,7 +237,7 @@ class VLLMProviderTests(unittest.TestCase):
         self.assertEqual(events[-1].text, "Finished")
         third_messages = request_bodies[2]["messages"]
         tool_messages = [message for message in third_messages if message.get("role") == "tool"]
-        self.assertEqual(len(tool_messages), 2)
+        self.assertEqual(len(tool_messages), 1)
         self.assertNotIn("tool output elided by orchestrator", str(tool_messages[0].get("content") or ""))
         self.assertGreater(len(str(tool_messages[0].get("content") or "")), 1005)
         serialized = json.dumps(third_messages)

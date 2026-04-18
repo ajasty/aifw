@@ -46,6 +46,25 @@ class RemoteConversationServiceTests(unittest.TestCase):
         self.assertEqual(payload["visual_role"], "assistant")
         self.assertEqual(payload["display_role"], "Agent")
 
+    def test_build_tool_message_payload_includes_request_arguments(self) -> None:
+        message = Message(
+            id=8,
+            conversation_id=1,
+            role="tool",
+            content_markdown='{"ok": true}',
+            content_structured_json={
+                "tool_name": "read_file",
+                "arguments": {"path": "README.md"},
+            },
+        )
+
+        payload = self.service.build_message_payload(message)
+
+        self.assertIn("Tool request", str(payload["html"]))
+        self.assertIn("read_file", str(payload["html"]))
+        self.assertIn("README.md", str(payload["html"]))
+        self.assertIn("Tool response", str(payload["html"]))
+
     def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
         messages = [
             Message(

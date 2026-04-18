@@ -737,6 +737,8 @@ class WorkspaceJSONServer:
                 return self._conversation_set_disabled_executors(params)
             if method == "conversation.update_settings":
                 return self._conversation_update_settings(params)
+            if method == "conversation.update_summary_settings":
+                return self._conversation_update_summary_settings(params)
             if method == "conversation.export_markdown":
                 conversation_id = _require_int(params, "conversation_id")
                 return {"markdown": self.backend.conversation_service.export_transcript_markdown(conversation_id)}
@@ -782,6 +784,8 @@ class WorkspaceJSONServer:
                 return self._chat_summarize_agent(client_id, params)
             if method == "chat.generate_summary":
                 return self._chat_generate_summary(client_id, params)
+            if method == "chat.update_summary_append":
+                return self._chat_update_summary_append(params)
             if method == "chat.stop":
                 return self._chat_stop(params)
             raise ValueError(f"Unknown method: {method}")
@@ -1145,6 +1149,24 @@ class WorkspaceJSONServer:
         )
         return {"conversation": serialize_dataclass(conversation)}
 
+    def _conversation_update_summary_settings(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        conversation = self.backend.conversation_service.update_summary_settings(
+            conversation_id,
+            auto_compress_enabled=_require_bool(params, "auto_compress_enabled"),
+            auto_compress_threshold_chars=_require_int(params, "auto_compress_threshold_chars"),
+            summary_agent_id=_optional_int(params.get("summary_agent_id")),
+        )
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "summary_settings_updated",
+                "conversation_id": conversation.id,
+                "node_id": conversation.tree_node_id,
+            },
+        )
+        return {"conversation": serialize_dataclass(conversation)}
+
     def _conversation_set_agent_roster(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
@@ -1467,9 +1489,18 @@ class WorkspaceJSONServer:
 
     def _chat_generate_summary(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
-        summarizer = self.backend.agent_service.get_agent_by_name("summarizer")
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        summary_agent_id = _optional_int(params.get("agent_id")) or conversation.summary_agent_id
+        if summary_agent_id is not None:
+            summarizer = self.backend.agent_service.get_agent(summary_agent_id)
+            if summarizer is None:
+                raise LookupError(f"Summary agent {summary_agent_id} was not found.")
+        else:
+            summarizer = self.backend.agent_service.get_agent_by_name("summarizer")
         if summarizer is None:
-            raise LookupError("Create an agent named 'summarizer' before generating chat summaries.")
+            raise LookupError("Choose a summary agent or create an agent named 'summarizer' before generating chat summaries.")
         prepared = self.backend.chat_session_service.prepare_conversation_summary(
             conversation_id,
             summarizer_agent=summarizer,
@@ -1508,6 +1539,29 @@ class WorkspaceJSONServer:
             "through_message_id": prepared.through_message_id,
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
+
+    def _chat_update_summary_append(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        summary_id = _require_int(params, "summary_id")
+        manual_append_markdown = str(params.get("manual_append_markdown") or "")
+        summary = self.backend.chat_session_service.update_conversation_summary_append(
+            conversation_id,
+            summary_id=summary_id,
+            manual_append_markdown=manual_append_markdown,
+        )
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "summary_updated",
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id if conversation is not None else None,
+                "summary_id": summary.id,
+                "through_message_id": summary.through_message_id,
+                "source": "manual_append",
+            },
+        )
+        return {"summary": serialize_dataclass(summary)}
 
     def _start_manual_agent_response_stream(
         self,
@@ -2305,6 +2359,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=FILE_READ_RANGE_REJECTION,
+                arguments=arguments,
                 structured_json={"rejected": True, "arguments": dict(arguments)},
             )
             return FILE_READ_RANGE_REJECTION
@@ -2386,6 +2441,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=result_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_consult",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2408,6 +2464,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=error_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_consult",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2467,6 +2524,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=result_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_instruct",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2487,6 +2545,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=error_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_instruct",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2560,6 +2619,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=result_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_address",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2584,6 +2644,7 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 requested_by_client_id=requested_by_client_id,
                 content=error_text,
+                arguments=arguments,
                 structured_json={
                     "kind": "agent_address",
                     "caller_agent_instance_id": caller_agent_instance_id,
@@ -2692,6 +2753,7 @@ class WorkspaceJSONServer:
         assistant_message_id: int,
         requested_by_client_id: str,
         content: str,
+        arguments: dict[str, object] | None = None,
         structured_json: dict[str, object] | None = None,
     ) -> None:
         payload = {
@@ -2699,6 +2761,8 @@ class WorkspaceJSONServer:
             "assistant_message_id": assistant_message_id,
             "requested_by_client_id": requested_by_client_id,
         }
+        if arguments is not None:
+            payload["arguments"] = dict(arguments)
         if structured_json:
             payload.update(structured_json)
         self.backend.message_repository.create(
@@ -2723,6 +2787,7 @@ class WorkspaceJSONServer:
             content_structured_json={
                 "tool_request_id": tool_request.id,
                 "tool_name": tool_request.tool_name,
+                "arguments": tool_request.arguments_json,
                 "assistant_message_id": tool_request.assistant_message_id,
                 "result": tool_request.result_json,
                 "error": tool_request.error_text,

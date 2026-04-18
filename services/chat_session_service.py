@@ -116,10 +116,17 @@ class ChatSessionService:
         user_message = self.append_user_message(conversation_id, prompt, human_name=human_name)
 
         history = self._message_repository.list_by_conversation(conversation_id)
-        request_messages = self._build_response_input(history)
+        request_messages, used_conversation_summary = self._build_response_input_for_conversation(
+            conversation_id,
+            history,
+        )
         tool_loop_context_messages: list[dict[str, str]] = []
         previous_response_id = active_agent_instance.openai_response_id
-        if (
+        if used_conversation_summary:
+            previous_response_id = None
+            if active_agent_instance.openai_response_id:
+                self._conversation_service.clear_agent_instance_openai_response_id(active_agent_instance.id)
+        elif (
             resolved_provider.provider_name != "openai"
             or not resolved_provider.capabilities.supports_remote_threads
         ):
@@ -190,6 +197,24 @@ class ChatSessionService:
         self._conversation_repository.touch(conversation_id)
         return user_message
 
+    def update_conversation_summary_append(
+        self,
+        conversation_id: int,
+        *,
+        summary_id: int,
+        manual_append_markdown: str,
+    ) -> ConversationSummary:
+        conversation = self._conversation_repository.get(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        summary = self._conversation_summary_repository.update_manual_append(
+            summary_id=summary_id,
+            conversation_id=conversation_id,
+            manual_append_markdown=manual_append_markdown,
+        )
+        self._conversation_repository.touch(conversation_id)
+        return summary
+
     def prepare_manual_agent_response(
         self,
         conversation_id: int,
@@ -234,7 +259,10 @@ class ChatSessionService:
                 "Use the instant/fast profile or switch to a thinking-capable model."
             )
         human_name = self._settings_service.get_user_display_name()
-        request_messages = self._build_response_input(snapshot.messages)
+        request_messages, _used_conversation_summary = self._build_response_input_for_conversation(
+            conversation_id,
+            snapshot.messages,
+        )
         tool_loop_context_messages: list[dict[str, str]] = []
         manual_prompt = (
             self._agent_summary_prompt(agent_name=target_agent.name)
@@ -440,7 +468,7 @@ class ChatSessionService:
         messages: list[Message],
     ) -> tuple[list[dict[str, str]], bool]:
         summary = self._conversation_summary_repository.get_latest(conversation_id)
-        if summary is None or not summary.summary_markdown.strip() or summary.through_message_id <= 0:
+        if summary is None or not self._summary_context_text(summary).strip() or summary.through_message_id <= 0:
             return self._build_response_input(messages), False
         newer_messages = [message for message in messages if int(message.id) > summary.through_message_id]
         return [
@@ -464,21 +492,34 @@ class ChatSessionService:
             return cls._build_response_input(messages), through_message_id
         newer_messages = [message for message in messages if int(message.id) > existing_summary.through_message_id]
         return [
-            cls._summary_context_message(existing_summary),
+            cls._summary_context_message(existing_summary, include_manual_append=False),
             *cls._build_response_input(newer_messages),
         ], through_message_id
 
-    @staticmethod
-    def _summary_context_message(summary: ConversationSummary) -> dict[str, str]:
+    @classmethod
+    def _summary_context_message(
+        cls,
+        summary: ConversationSummary,
+        *,
+        include_manual_append: bool = True,
+    ) -> dict[str, str]:
         return {
             "role": "system",
             "content": "\n".join(
                 [
                     f"[Conversation summary through message {summary.through_message_id}]",
-                    summary.summary_markdown.strip(),
+                    cls._summary_context_text(summary, include_manual_append=include_manual_append),
                 ]
             ).strip(),
         }
+
+    @staticmethod
+    def _summary_context_text(summary: ConversationSummary, *, include_manual_append: bool = True) -> str:
+        parts = [summary.summary_markdown.strip()]
+        manual_append = summary.manual_append_markdown.strip() if include_manual_append else ""
+        if manual_append:
+            parts.append(f"[Manual appended summary]\n{manual_append}")
+        return "\n\n".join(part for part in parts if part).strip()
 
     @classmethod
     def _latest_summarizable_message_id(cls, messages: list[Message]) -> int:

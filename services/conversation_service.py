@@ -27,6 +27,7 @@ from models.project import Project
 from models.tool_request import ExecutorRegistration
 from models.tree_node import TreeNode
 from render.markdown import render_markdown
+from render.tool_message import tool_message_markdown
 from services.settings_service import SettingsService
 from workspace_protocol.contracts import (
     AgentTokenUsageSummary,
@@ -338,11 +339,17 @@ class ConversationService:
             "created_at": message.created_at,
             "updated_at": message.updated_at,
             "meta_text": self._build_message_meta_text(message),
-            "html": render_markdown(message.content_markdown),
+            "html": render_markdown(self._message_markdown_for_payload(message)),
         }
 
     def build_transcript_payload(self, conversation_id: int) -> list[dict[str, object]]:
         return [self.build_message_payload(message) for message in self.list_messages(conversation_id)]
+
+    @staticmethod
+    def _message_markdown_for_payload(message: Message) -> str:
+        if str(message.role or "").strip() != "tool":
+            return message.content_markdown
+        return tool_message_markdown(message.content_markdown, message.content_structured_json)
 
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
@@ -428,6 +435,31 @@ class ConversationService:
             instruction_text=effective.instruction_text,
         )
         return self._conversation_repository.get(conversation_id) or updated
+
+    def update_summary_settings(
+        self,
+        conversation_id: int,
+        *,
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: int | None,
+    ) -> Conversation:
+        self._require_conversation(conversation_id)
+        threshold = int(auto_compress_threshold_chars or 0)
+        if threshold <= 0:
+            raise ValueError("Auto-compress threshold must be a positive character count.")
+        if summary_agent_id is not None:
+            agent = self._agent_repository.get(summary_agent_id)
+            if agent is None:
+                raise LookupError(f"Summary agent {summary_agent_id} was not found")
+            if agent.archived:
+                raise ValueError(f"Summary agent '{agent.name}' is archived.")
+        return self._conversation_repository.update_summary_settings(
+            conversation_id,
+            auto_compress_enabled=auto_compress_enabled,
+            auto_compress_threshold_chars=threshold,
+            summary_agent_id=summary_agent_id,
+        )
 
     def get_path(self, conversation_id: int) -> list[TreeNode]:
         conversation = self._require_conversation(conversation_id)

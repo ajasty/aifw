@@ -10,6 +10,7 @@ from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -110,6 +111,7 @@ class ChatWindow(QMainWindow):
         self._show_tool_messages = False
         self._summary_job_id: str | None = None
         self._summary_running = False
+        self._last_auto_compress_trigger_key: str | None = None
         self._global_agents: list[Agent] = []
         self._latest_snapshot: "ConversationSnapshot | None" = None
         self._last_conversation_state_token = ""
@@ -173,12 +175,14 @@ class ChatWindow(QMainWindow):
         self._tool_output_button.setCheckable(True)
         self._tool_output_button.toggled.connect(self._toggle_tool_messages)
 
-        self._summary_button = QPushButton("Summarizing")
-        self._summary_button.setToolTip("Generate and store a hidden chat summary with the summarizer agent")
+        self._summary_button = QPushButton("0/0")
+        self._summary_button.setToolTip("Generate and store a hidden chat summary with the configured summary agent")
         self._summary_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._summary_button.setFixedHeight(self._HEADER_BUTTON_HEIGHT)
         self._summary_button.setStyleSheet(self._summary_button_style(False))
+        self._summary_button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._summary_button.clicked.connect(self._generate_conversation_summary)
+        self._summary_button.customContextMenuRequested.connect(lambda _position: self._show_conversation_summary())
 
         self._export_button = self._create_icon_button(
             icon=self.style().standardIcon(QStyle.StandardPixmap.SP_DialogSaveButton),
@@ -255,6 +259,7 @@ class ChatWindow(QMainWindow):
         self._agents_pane.activate_agent_requested.connect(self._activate_agent_for_conversation)
         self._agents_pane.respond_as_agent_requested.connect(self._respond_as_agent_in_conversation)
         self._agents_pane.summarize_agent_requested.connect(self._summarize_agent_work_in_conversation)
+        self._agents_pane.summary_settings_changed.connect(self._update_summary_settings)
         self._agents_pane.disable_executor_requested.connect(self._disable_executor_for_conversation)
         self._agents_pane.enable_executor_requested.connect(self._enable_executor_for_conversation)
 
@@ -416,6 +421,7 @@ class ChatWindow(QMainWindow):
         self._apply_snapshot_header(snapshot)
         self._apply_agents_pane(snapshot)
         self._sync_stream_state_from_snapshot(snapshot)
+        self._maybe_auto_compress(snapshot)
         visible_tool_message_ids = (
             self._services.conversation_service.latest_iteration_tool_message_ids(snapshot.messages)
             if self._show_tool_messages
@@ -697,6 +703,9 @@ class ChatWindow(QMainWindow):
             agent_instances=snapshot.agent_instances,
             all_agents=self._all_agents_for_picker(snapshot),
             active_agent_id=snapshot.effective_config.active_agent_id,
+            auto_compress_enabled=snapshot.conversation.auto_compress_enabled,
+            auto_compress_threshold_chars=snapshot.conversation.auto_compress_threshold_chars,
+            summary_agent_id=snapshot.conversation.summary_agent_id,
             busy=self._active_stream_id is not None,
         )
 
@@ -872,37 +881,407 @@ class ChatWindow(QMainWindow):
         self._tool_output_button.setToolTip(tooltip)
         self._tool_output_button.setAccessibleName(tooltip)
 
-    def _generate_conversation_summary(self) -> None:
-        if self._summary_running:
-            return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
+    def _update_summary_settings(
+        self,
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: object,
+    ) -> None:
         try:
-            result = self._services.chat_session_service.generate_summary(self._conversation_id)
+            normalized_agent_id = int(summary_agent_id) if summary_agent_id is not None else None
+        except (TypeError, ValueError):
+            normalized_agent_id = None
+        self._last_auto_compress_trigger_key = None
+        try:
+            self._services.conversation_service.update_summary_settings(
+                self._conversation_id,
+                auto_compress_enabled=auto_compress_enabled,
+                auto_compress_threshold_chars=auto_compress_threshold_chars,
+                summary_agent_id=normalized_agent_id,
+            )
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Summarize Chat", str(exc))
+            QMessageBox.warning(self, "Unable to Save Summary Settings", str(exc))
+            self.refresh_from_database(force_full=False)
             return
+        self.refresh_from_database(force_full=False)
+
+    def _generate_conversation_summary(self) -> None:
+        agent_id = None
+        if self._latest_snapshot is not None:
+            agent_id = self._latest_snapshot.conversation.summary_agent_id
+        self._start_conversation_summary(agent_id=agent_id, automatic=False)
+
+    def _start_conversation_summary(self, *, agent_id: int | None, automatic: bool) -> bool:
+        if self._summary_running:
+            return False
+        if self._active_stream_id is not None:
+            if not automatic:
+                QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
+            return False
+        try:
+            result = self._services.chat_session_service.generate_summary(self._conversation_id, agent_id=agent_id)
+        except Exception as exc:
+            if automatic:
+                self._set_status(f"Auto-compress failed: {exc}")
+            else:
+                QMessageBox.warning(self, "Unable to Summarize Chat", str(exc))
+            return False
 
         self._summary_job_id = str(result.get("summary_job_id") or "") or None
         self._summary_running = True
-        self._set_status("Summarizing")
+        self._set_status("Auto-compressing" if automatic else "Summarizing")
         self._update_summary_button(self._latest_snapshot)
+        return True
+
+    def _maybe_auto_compress(self, snapshot: "ConversationSnapshot") -> None:
+        conversation = snapshot.conversation
+        if not conversation.auto_compress_enabled:
+            return
+        if self._summary_running or self._active_stream_id is not None:
+            return
+        threshold = max(1, int(conversation.auto_compress_threshold_chars or 65536))
+        unsummarized_chars = self._unsummarized_tail_chars(snapshot)
+        if unsummarized_chars < threshold:
+            return
+        latest_visible_id = self._latest_visible_message_id(snapshot)
+        summary = getattr(snapshot, "summary", None)
+        summary_id = int(getattr(summary, "id", 0) or 0) if summary is not None else 0
+        through_message_id = int(getattr(summary, "through_message_id", 0) or 0) if summary is not None else 0
+        agent_id = conversation.summary_agent_id
+        trigger_key = f"{latest_visible_id}:{summary_id}:{through_message_id}:{threshold}:{agent_id or 0}"
+        if trigger_key == self._last_auto_compress_trigger_key:
+            return
+        self._last_auto_compress_trigger_key = trigger_key
+        self._start_conversation_summary(agent_id=agent_id, automatic=True)
+
+    @classmethod
+    def _unsummarized_tail_chars(cls, snapshot: "ConversationSnapshot") -> int:
+        summary = getattr(snapshot, "summary", None)
+        through_message_id = 0
+        if summary is not None:
+            summary_text = cls._effective_summary_text(
+                str(getattr(summary, "summary_markdown", "") or ""),
+                str(getattr(summary, "manual_append_markdown", "") or ""),
+            )
+            if summary_text.strip():
+                through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+        parts = [
+            cls._message_context_text(message)
+            for message in list(getattr(snapshot, "messages", []) or [])
+            if cls._message_counts_for_summary(message)
+            and int(getattr(message, "id", 0) or 0) > through_message_id
+        ]
+        return cls._joined_context_chars(parts)
+
+    @classmethod
+    def _latest_visible_message_id(cls, snapshot: "ConversationSnapshot") -> int:
+        latest_id = 0
+        for message in list(getattr(snapshot, "messages", []) or []):
+            if cls._message_counts_for_summary(message):
+                latest_id = max(latest_id, int(getattr(message, "id", 0) or 0))
+        return latest_id
+
+    def _show_conversation_summary(self) -> None:
+        summary = self._current_conversation_summary()
+        summary_text = str(getattr(summary, "summary_markdown", "") or "").strip() if summary is not None else ""
+        manual_append_text = (
+            str(getattr(summary, "manual_append_markdown", "") or "").strip() if summary is not None else ""
+        )
+        if not summary_text and not manual_append_text:
+            QMessageBox.information(self, "No Summary", "This conversation does not have a stored hidden summary yet.")
+            return
+
+        through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+        agent_name = str(getattr(summary, "created_by_agent_name", "") or "unknown").strip() or "unknown"
+        status = str(getattr(summary, "status", "") or "unknown").strip() or "unknown"
+        updated_at = str(getattr(summary, "updated_at", "") or "").strip()
+        summarized_count, total_count = self._summary_coverage(self._latest_snapshot, summary)
+        metadata_parts = [
+            f"Coverage {summarized_count}/{total_count}",
+            f"through message {through_message_id}",
+            f"by {agent_name}",
+            f"status {status}",
+        ]
+        if updated_at:
+            metadata_parts.append(f"updated {updated_at}")
+
+        dialog = QDialog(self)
+        summary_id = int(getattr(summary, "id", 0) or 0)
+        dialog.setWindowTitle("Append Hidden Conversation Summary")
+        dialog.resize(640, 520)
+
+        layout = QVBoxLayout(dialog)
+        header = QLabel(" | ".join(metadata_parts), dialog)
+        header.setWordWrap(True)
+        header.setStyleSheet("color: palette(mid);")
+        layout.addWidget(header)
+
+        summary_label = QLabel("Current summary", dialog)
+        summary_label.setStyleSheet("font-weight: 600;")
+        layout.addWidget(summary_label)
+
+        summary_view = QTextEdit(dialog)
+        summary_view.setReadOnly(True)
+        summary_view.setAcceptRichText(False)
+        summary_view.setPlainText(summary_text)
+        summary_view.setMinimumSize(560, 220)
+
+        context_size = QLabel(
+            self._summary_context_size_text(
+                summary,
+                summary_text_override=self._effective_summary_text(summary_text, manual_append_text),
+            ),
+            dialog,
+        )
+        context_size.setWordWrap(True)
+        context_size.setStyleSheet("color: palette(mid);")
+        layout.addWidget(context_size)
+        layout.addWidget(summary_view, 1)
+
+        append_label = QLabel("Manual appended summary", dialog)
+        append_label.setStyleSheet("font-weight: 600;")
+        layout.addWidget(append_label)
+
+        append_view = QTextEdit(dialog)
+        append_view.setAcceptRichText(False)
+        append_view.setPlainText(manual_append_text)
+        append_view.setPlaceholderText("Add durable corrections, decisions, or state to append to the hidden summary.")
+        append_view.setMinimumSize(560, 110)
+        append_view.textChanged.connect(
+            lambda: context_size.setText(
+                self._summary_context_size_text(
+                    summary,
+                    summary_text_override=self._effective_summary_text(summary_text, append_view.toPlainText()),
+                )
+            )
+        )
+        layout.addWidget(append_view)
+
+        buttons = QHBoxLayout()
+        copy_button = QPushButton("Copy", dialog)
+        save_button = QPushButton("Save Appendix", dialog)
+        cancel_button = QPushButton("Cancel", dialog)
+        copy_button.clicked.connect(
+            lambda: self._copy_summary_text(self._effective_summary_text(summary_text, append_view.toPlainText()))
+        )
+        save_button.clicked.connect(
+            lambda: self._save_conversation_summary_append_from_dialog(
+                dialog,
+                summary_id=summary_id,
+                original_append_text=manual_append_text,
+                manual_append_text=append_view.toPlainText(),
+            )
+        )
+        cancel_button.clicked.connect(dialog.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(copy_button)
+        buttons.addWidget(save_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+
+        dialog.exec()
+
+    def _copy_summary_text(self, summary_text: str) -> None:
+        QApplication.clipboard().setText(summary_text)
+        self._set_status("Summary copied")
+
+    def _save_conversation_summary_append_from_dialog(
+        self,
+        dialog: QDialog,
+        *,
+        summary_id: int,
+        original_append_text: str,
+        manual_append_text: str,
+    ) -> None:
+        normalized_append = manual_append_text.strip()
+        if normalized_append == original_append_text.strip():
+            dialog.accept()
+            return
+        try:
+            self._services.chat_session_service.update_conversation_summary_append(
+                self._conversation_id,
+                summary_id=summary_id,
+                manual_append_markdown=normalized_append,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Save Summary Appendix", str(exc))
+            return
+        self._set_status("Summary appendix saved")
+        self.refresh_from_database(force_full=False)
+        dialog.accept()
+
+    @staticmethod
+    def _effective_summary_text(summary_text: str, appendix_text: str) -> str:
+        base = summary_text.strip()
+        appendix = appendix_text.strip()
+        if not appendix:
+            return base
+        if not base:
+            return appendix
+        return f"{base}\n\n[Manual appended summary]\n{appendix}"
+
+    def _current_conversation_summary(self):
+        if self._latest_snapshot is None:
+            try:
+                self._latest_snapshot = self._services.conversation_service.get_snapshot(self._conversation_id)
+            except Exception as exc:
+                QMessageBox.warning(self, "Unable to Load Summary", str(exc))
+                return None
+        return getattr(self._latest_snapshot, "summary", None)
+
+    def _summary_context_size_text(self, summary, *, summary_text_override: str | None = None) -> str:
+        snapshot = self._latest_snapshot
+        if snapshot is None:
+            return "Current context: unavailable"
+        stats = self._summary_context_size(snapshot, summary, summary_text_override=summary_text_override)
+        limit = int(getattr(snapshot.effective_config, "context_window", 0) or 0)
+        limit_text = f" / {limit:,}" if limit > 0 else ""
+        delta_tokens = max(0, stats["unsummarized_tokens"] - stats["summarized_tokens"])
+        if stats["unsummarized_tokens"] > 0:
+            saved_percent = round((delta_tokens / stats["unsummarized_tokens"]) * 100)
+            delta_text = f"; saves ~{delta_tokens:,} tokens ({saved_percent}%)"
+        else:
+            delta_text = ""
+        return (
+            "Current context: "
+            f"summarized ~{stats['summarized_tokens']:,}{limit_text} tokens; "
+            f"unsummarized ~{stats['unsummarized_tokens']:,}{limit_text} tokens"
+            f"{delta_text}. "
+            f"Message payload: {stats['summarized_chars']:,} summarized chars vs "
+            f"{stats['unsummarized_chars']:,} unsummarized chars."
+        )
+
+    @classmethod
+    def _summary_context_size(
+        cls,
+        snapshot: "ConversationSnapshot",
+        summary,
+        *,
+        summary_text_override: str | None = None,
+    ) -> dict[str, int]:
+        instruction_tokens = int(getattr(snapshot.token_usage, "estimated_instruction_tokens", 0) or 0)
+        messages = list(getattr(snapshot, "messages", []) or [])
+        visible_messages = [message for message in messages if cls._message_counts_for_summary(message)]
+        through_message_id = int(getattr(summary, "through_message_id", 0) or 0) if summary is not None else 0
+
+        unsummarized_parts = [cls._message_context_text(message) for message in visible_messages]
+        summarized_parts = []
+        if summary_text_override is not None:
+            summary_text = summary_text_override.strip()
+        else:
+            generated_summary = (
+                str(getattr(summary, "summary_markdown", "") or "").strip() if summary is not None else ""
+            )
+            manual_append = (
+                str(getattr(summary, "manual_append_markdown", "") or "").strip() if summary is not None else ""
+            )
+            summary_text = cls._effective_summary_text(generated_summary, manual_append)
+        if summary_text and through_message_id > 0:
+            summarized_parts.append(f"[Conversation summary through message {through_message_id}]\n{summary_text}")
+        summarized_parts.extend(
+            cls._message_context_text(message)
+            for message in visible_messages
+            if int(getattr(message, "id", 0) or 0) > through_message_id
+        )
+
+        unsummarized_chars = cls._joined_context_chars(unsummarized_parts)
+        summarized_chars = cls._joined_context_chars(summarized_parts)
+        return {
+            "summarized_tokens": instruction_tokens + cls._estimate_tokens_from_chars(summarized_chars),
+            "unsummarized_tokens": instruction_tokens + cls._estimate_tokens_from_chars(unsummarized_chars),
+            "summarized_chars": summarized_chars,
+            "unsummarized_chars": unsummarized_chars,
+        }
+
+    @staticmethod
+    def _joined_context_chars(parts: list[str]) -> int:
+        return len("\n\n".join(part.strip() for part in parts if part.strip()))
+
+    @classmethod
+    def _message_context_text(cls, message) -> str:
+        content = str(getattr(message, "content_markdown", "") or "").strip()
+        if not content:
+            return ""
+        participant_kind, participant_name = cls._message_participant_identity(message)
+        if participant_kind == "human":
+            return f"[Human participant: {participant_name or 'User'}]\n{content}"
+        if participant_kind == "agent":
+            return f"[Agent participant: {participant_name or 'Assistant'}]\n{content}"
+        return content
+
+    @staticmethod
+    def _message_participant_identity(message) -> tuple[str, str]:
+        structured = getattr(message, "content_structured_json", None)
+        if not isinstance(structured, dict):
+            structured = {}
+        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+        participant_name = str(structured.get("participant_name") or "").strip()
+        if not participant_kind and str(getattr(message, "role", "") or "").strip() == "assistant":
+            participant_kind = "agent"
+            participant_name = str(getattr(message, "agent_name_snapshot", "") or "").strip()
+        return participant_kind, participant_name
+
+    @staticmethod
+    def _estimate_tokens_from_chars(char_count: int) -> int:
+        if char_count <= 0:
+            return 0
+        return max(1, (char_count + 3) // 4)
 
     def _update_summary_button(self, snapshot: "ConversationSnapshot | None") -> None:
         summary = getattr(snapshot, "summary", None) if snapshot is not None else None
-        has_summary = summary is not None and bool(str(getattr(summary, "summary_markdown", "") or "").strip())
+        has_summary = summary is not None and bool(
+            self._effective_summary_text(
+                str(getattr(summary, "summary_markdown", "") or ""),
+                str(getattr(summary, "manual_append_markdown", "") or ""),
+            ).strip()
+        )
+        summarized_count, total_count = self._summary_coverage(snapshot, summary)
+        self._summary_button.setText(f"{summarized_count}/{total_count}")
         self._summary_button.setStyleSheet(self._summary_button_style(has_summary))
-        self._summary_button.setEnabled(self._active_stream_id is None and not self._summary_running)
+        self._summary_button.setEnabled(True)
         if self._summary_running:
-            tooltip = "Generating a hidden chat summary with the summarizer agent"
+            tooltip = (
+                "Generating a hidden chat summary with the configured summary agent. "
+                f"Current saved coverage: {summarized_count}/{total_count} model-visible messages. "
+                "Right-click to view or append to the saved output."
+            )
         elif has_summary:
             through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
-            tooltip = f"Hidden chat summary available through message {through_message_id}. Click to refresh it."
+            tooltip = (
+                f"Hidden chat summary covers {summarized_count}/{total_count} model-visible messages "
+                f"through message {through_message_id}. Click to refresh it; right-click to view or append to it."
+            )
         else:
-            tooltip = "Generate and store a hidden chat summary with the summarizer agent"
+            tooltip = (
+                "Generate and store a hidden chat summary with the configured summary agent. "
+                f"No saved coverage yet: {summarized_count}/{total_count} model-visible messages."
+            )
         self._summary_button.setToolTip(tooltip)
         self._summary_button.setAccessibleName(tooltip)
+
+    @classmethod
+    def _summary_coverage(cls, snapshot: "ConversationSnapshot | None", summary) -> tuple[int, int]:
+        if snapshot is None:
+            return 0, 0
+        messages = list(getattr(snapshot, "messages", []) or [])
+        visible_messages = [message for message in messages if cls._message_counts_for_summary(message)]
+        total_count = len(visible_messages)
+        if summary is None:
+            return 0, total_count
+        through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+        summarized_count = sum(
+            1 for message in visible_messages if int(getattr(message, "id", 0) or 0) <= through_message_id
+        )
+        return summarized_count, total_count
+
+    @staticmethod
+    def _message_counts_for_summary(message) -> bool:
+        role = str(getattr(message, "role", "") or "").strip()
+        if role in {"system", "tool"}:
+            return False
+        if str(getattr(message, "status", "") or "").strip() == "error":
+            return False
+        return bool(str(getattr(message, "content_markdown", "") or "").strip())
 
     def _should_display_message(self, message, *, visible_tool_message_ids: set[int] | None = None) -> bool:
         if str(getattr(message, "role", "") or "").strip() != "tool":
@@ -955,9 +1334,9 @@ class ChatWindow(QMainWindow):
 
     @staticmethod
     def _summary_button_style(has_summary: bool) -> str:
-        background = "#dcfce7" if has_summary else "#f3f4f6"
+        background = "#dcfce7" if has_summary else "#ffffff"
         border = "#86efac" if has_summary else "#d1d5db"
-        color = "#166534" if has_summary else "#4b5563"
+        color = "#166534" if has_summary else "#374151"
         return (
             "QPushButton {"
             "padding: 1px 10px;"

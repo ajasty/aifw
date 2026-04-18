@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import json
-import time
 import urllib.error
 import urllib.request
 import uuid
@@ -32,6 +31,7 @@ from .base import (
     ProviderStreamRequest,
     format_tool_error_result,
 )
+from .tool_loop_compaction import compact_tool_loop_messages
 from .ollama_web_tools import (
     FallbackWebToolClient,
     FallbackWebToolConfig,
@@ -173,6 +173,7 @@ class OllamaProvider:
                     stop_requested=stop_requested,
                 )
                 messages.extend(tool_messages)
+                messages = compact_tool_loop_messages(messages, base_message_count=base_message_count)
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
                 if tool_messages:
                     productive_tool_rounds += 1
@@ -281,21 +282,14 @@ class OllamaProvider:
         tool_calls: list[dict[str, Any]] = []
         usage_payload: dict[str, int] | None = None
 
-        timeout_seconds = max(1.0, float(self._config.request_timeout_seconds))
-        idle_timeout_seconds = max(1.0, min(timeout_seconds, float(self._config.stream_idle_timeout_seconds)))
-        deadline = time.monotonic() + timeout_seconds
         try:
-            with urllib.request.urlopen(http_request, timeout=idle_timeout_seconds) as response:
+            with urllib.request.urlopen(http_request, timeout=None) as response:
                 reader_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ollama-http")
                 try:
                     while True:
                         raw_line = _read_ollama_stream_line(
                             response,
                             reader_executor=reader_executor,
-                            model=request.model,
-                            timeout_seconds=timeout_seconds,
-                            idle_timeout_seconds=idle_timeout_seconds,
-                            deadline=deadline,
                             stop_requested=stop_requested,
                         )
                         if not raw_line:
@@ -639,42 +633,16 @@ def _read_ollama_stream_line(
     response: Any,
     *,
     reader_executor: ThreadPoolExecutor,
-    model: str,
-    timeout_seconds: float,
-    idle_timeout_seconds: float,
-    deadline: float,
     stop_requested: Callable[[], bool] | None,
 ) -> bytes:
     future = reader_executor.submit(response.readline)
-    idle_deadline = time.monotonic() + idle_timeout_seconds
     while True:
         if stop_requested and stop_requested():
             _close_response(response)
             future.cancel()
             raise _OllamaStoppedError()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _close_response(response)
-            future.cancel()
-            LOGGER.warning("ollama_request_timed_out model=%s timeout_seconds=%s", model, timeout_seconds)
-            raise LLMProviderError(
-                f"Ollama request for model '{model}' timed out after {timeout_seconds:.0f}s without completing."
-            )
-        idle_remaining = idle_deadline - time.monotonic()
-        if idle_remaining <= 0:
-            _close_response(response)
-            future.cancel()
-            LOGGER.warning(
-                "ollama_stream_idle_timed_out model=%s idle_timeout_seconds=%s total_timeout_seconds=%s",
-                model,
-                idle_timeout_seconds,
-                timeout_seconds,
-            )
-            raise LLMProviderError(
-                f"Ollama stream for model '{model}' was idle for {idle_timeout_seconds:.0f}s without output."
-            )
         try:
-            return future.result(timeout=min(1.0, remaining, idle_remaining))
+            return future.result(timeout=1.0)
         except FutureTimeoutError:
             continue
 

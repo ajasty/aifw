@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtGui import QIntValidator
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -27,12 +29,16 @@ class ConversationAgentsPane(QWidget):
     activate_agent_requested = pyqtSignal(int)
     respond_as_agent_requested = pyqtSignal(int)
     summarize_agent_requested = pyqtSignal(int)
+    summary_settings_changed = pyqtSignal(bool, int, object)
     disable_executor_requested = pyqtSignal(str)
     enable_executor_requested = pyqtSignal(str)
+
+    _THRESHOLD_OPTIONS = (16384, 32768, 65536, 131072, 262144, 524288)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._busy = False
+        self._loading_state = False
         self._selected_kind: str | None = None
         self._selected_agent_id: int | None = None
         self._selected_executor_client_id: str | None = None
@@ -47,6 +53,32 @@ class ConversationAgentsPane(QWidget):
         self._subtitle_label = QLabel("Double-click an agent participant to make it active.")
         self._subtitle_label.setWordWrap(True)
         self._subtitle_label.setStyleSheet("color: palette(mid);")
+
+        self._auto_compress_checkbox = QCheckBox("Auto-compress")
+        self._auto_compress_checkbox.setToolTip("Automatically refresh the hidden conversation summary when the unsummarized tail grows past the selected character count.")
+        self._auto_compress_checkbox.toggled.connect(self._emit_summary_settings_changed)
+
+        self._threshold_combo = QComboBox()
+        self._threshold_combo.setToolTip("Unsummarized character threshold before auto-compress runs.")
+        self._threshold_combo.setEditable(True)
+        self._threshold_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._threshold_combo.setValidator(QIntValidator(1, 1_000_000_000, self._threshold_combo))
+        self._threshold_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._threshold_combo.currentIndexChanged.connect(self._emit_summary_settings_changed)
+        self._threshold_combo.lineEdit().editingFinished.connect(self._emit_summary_settings_changed)
+
+        auto_row = QHBoxLayout()
+        auto_row.setContentsMargins(0, 0, 0, 0)
+        auto_row.setSpacing(8)
+        auto_row.addWidget(self._auto_compress_checkbox)
+        auto_row.addWidget(self._threshold_combo, 1)
+
+        self._summary_agent_label = QLabel("Summary agent")
+        self._summary_agent_label.setStyleSheet("font-size: 11px; color: palette(mid);")
+        self._summary_agent_combo = QComboBox()
+        self._summary_agent_combo.setToolTip("Agent used for conversation-level hidden summaries.")
+        self._summary_agent_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._summary_agent_combo.currentIndexChanged.connect(self._emit_summary_settings_changed)
 
         self._agent_list = QListWidget()
         self._agent_list.currentItemChanged.connect(self._on_selection_changed)
@@ -87,6 +119,9 @@ class ConversationAgentsPane(QWidget):
         layout.setSpacing(10)
         layout.addWidget(self._title_label)
         layout.addWidget(self._subtitle_label)
+        layout.addLayout(auto_row)
+        layout.addWidget(self._summary_agent_label)
+        layout.addWidget(self._summary_agent_combo)
         layout.addWidget(self._agent_list, 1)
         layout.addLayout(actions_row)
         layout.addLayout(add_row)
@@ -102,9 +137,13 @@ class ConversationAgentsPane(QWidget):
         agent_instances: list["AgentInstance"],
         all_agents: list[Agent],
         active_agent_id: int | None,
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: int | None,
         busy: bool,
     ) -> None:
         self._busy = busy
+        self._loading_state = True
         self._capture_selection_state()
 
         agent_by_id = {agent.id: agent for agent in current_agents}
@@ -149,6 +188,13 @@ class ConversationAgentsPane(QWidget):
         if not available_agents:
             self._add_combo.addItem("No more agents available", None)
 
+        self._set_summary_controls(
+            all_agents=all_agents,
+            auto_compress_enabled=auto_compress_enabled,
+            auto_compress_threshold_chars=auto_compress_threshold_chars,
+            summary_agent_id=summary_agent_id,
+        )
+
         self._subtitle_label.setText(
             "Agent changes and manual replies are disabled while a response is in progress."
             if busy
@@ -160,6 +206,7 @@ class ConversationAgentsPane(QWidget):
             )
         )
         self._capture_selection_state()
+        self._loading_state = False
         self._sync_controls()
 
     def selected_agent_id(self) -> int | None:
@@ -208,6 +255,15 @@ class ConversationAgentsPane(QWidget):
         if agent_id is None:
             return
         self.summarize_agent_requested.emit(agent_id)
+
+    def _emit_summary_settings_changed(self, *_args) -> None:
+        if self._loading_state:
+            return
+        self.summary_settings_changed.emit(
+            self._auto_compress_checkbox.isChecked(),
+            self._threshold_value(),
+            self._summary_agent_combo.currentData(),
+        )
 
     def _activate_selected_agent(self, item: QListWidgetItem) -> None:
         value = item.data(Qt.ItemDataRole.UserRole)
@@ -312,6 +368,54 @@ class ConversationAgentsPane(QWidget):
         self._remove_button.setEnabled(removable)
         self._add_combo.setEnabled(addable)
         self._add_button.setEnabled(addable)
+
+    def _set_summary_controls(
+        self,
+        *,
+        all_agents: list[Agent],
+        auto_compress_enabled: bool,
+        auto_compress_threshold_chars: int,
+        summary_agent_id: int | None,
+    ) -> None:
+        with (
+            QSignalBlocker(self._auto_compress_checkbox),
+            QSignalBlocker(self._threshold_combo),
+            QSignalBlocker(self._summary_agent_combo),
+        ):
+            self._auto_compress_checkbox.setChecked(auto_compress_enabled)
+            self._threshold_combo.clear()
+            threshold = int(auto_compress_threshold_chars or 65536)
+            options = list(self._THRESHOLD_OPTIONS)
+            if threshold not in options:
+                options.append(threshold)
+                options.sort()
+            for option in options:
+                self._threshold_combo.addItem(str(option), option)
+            threshold_index = self._threshold_combo.findData(threshold)
+            self._threshold_combo.setCurrentIndex(max(0, threshold_index))
+
+            self._summary_agent_combo.clear()
+            self._summary_agent_combo.addItem("Default: summarizer", None)
+            for agent in all_agents:
+                if agent.archived:
+                    continue
+                self._summary_agent_combo.addItem(agent.name, agent.id)
+            if summary_agent_id is not None and self._summary_agent_combo.findData(summary_agent_id) < 0:
+                self._summary_agent_combo.addItem(f"Missing agent #{summary_agent_id}", summary_agent_id)
+            agent_index = self._summary_agent_combo.findData(summary_agent_id)
+            self._summary_agent_combo.setCurrentIndex(max(0, agent_index))
+
+    def _threshold_value(self) -> int:
+        text = self._threshold_combo.currentText().replace(",", "").replace("chars", "").strip()
+        try:
+            parsed = int(text)
+        except ValueError:
+            value = self._threshold_combo.currentData()
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                parsed = 65536
+        return max(1, parsed)
 
     def _agent_count(self) -> int:
         count = 0
