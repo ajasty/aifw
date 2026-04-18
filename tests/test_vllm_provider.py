@@ -52,6 +52,35 @@ class VLLMProviderTests(unittest.TestCase):
         self.assertEqual(models, ["model-a", "model-b"])
         self.assertEqual(captured_urls, ["http://127.0.0.1:8000/v1/models"])
 
+    def test_stream_response_emits_thinking_feedback_and_strips_think_block(self) -> None:
+        provider = VLLMProvider(VLLMProviderConfig())
+        request = ProviderStreamRequest(
+            model="qwen3.5:27b",
+            messages=[{"role": "user", "content": "Hello"}],
+            latest_user_text="Hello",
+        )
+
+        def fake_urlopen(request_object, timeout=None):
+            return _FakeHTTPResponse(
+                lines=[
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"<think>Check the ask.</think>Visible answer"},"finish_reason":null}]}\n',
+                    "\n",
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}\n',
+                    "\n",
+                    "data: [DONE]\n",
+                    "\n",
+                ]
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        thinking_events = [event for event in events if event.type == "response.thinking.done"]
+        self.assertEqual(len(thinking_events), 1)
+        self.assertEqual(thinking_events[0].text, "Check the ask.")
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "Visible answer")
+
     def test_stream_response_runs_native_tool_loop(self) -> None:
         provider = VLLMProvider(VLLMProviderConfig(tool_format="native", extra_body={"top_k": 40}))
         tool = ProviderFunctionTool(

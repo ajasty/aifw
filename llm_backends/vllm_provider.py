@@ -63,6 +63,7 @@ class _NativeToolCallBuffer:
 @dataclass(slots=True)
 class _VLLMRoundResult:
     content: str
+    thinking: str
     tool_calls: list[_VLLMToolCall]
     usage: dict[str, int] | None
     incomplete_reason: str | None = None
@@ -138,6 +139,14 @@ class VLLMProvider:
             )
             if stop_requested and stop_requested():
                 return
+            if round_result.thinking:
+                yield ProviderStreamEvent(
+                    type="response.thinking.done",
+                    response_id=response_id,
+                    text=round_result.thinking,
+                    phase="thinking",
+                )
+                yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
             if round_result.tool_calls:
                 messages.append(_assistant_message_with_tool_calls(round_result.content, round_result.tool_calls))
                 yield ProviderStreamEvent(
@@ -208,6 +217,7 @@ class VLLMProvider:
 
         native_tool_calls: dict[int, _NativeToolCallBuffer] = {}
         content_chunks: list[str] = []
+        thinking_chunks: list[str] = []
         usage_payload: dict[str, int] | None = None
         finish_reason: str | None = None
         headers = self._build_headers(content_type="application/json", accept="text/event-stream")
@@ -217,7 +227,7 @@ class VLLMProvider:
             with urllib.request.urlopen(http_request, timeout=self._config.request_timeout_seconds) as response:
                 for event in _iter_sse_payloads(response, stop_requested=stop_requested):
                     if stop_requested and stop_requested():
-                        return _VLLMRoundResult(content="", tool_calls=[], usage=usage_payload)
+                        return _VLLMRoundResult(content="", thinking="", tool_calls=[], usage=usage_payload)
                     error_payload = event.get("error")
                     if isinstance(error_payload, dict):
                         raise LLMProviderError(
@@ -237,6 +247,7 @@ class VLLMProvider:
                         if not isinstance(delta, dict):
                             delta = choice.get("message") if isinstance(choice.get("message"), dict) else {}
                         content_chunks.extend(_extract_delta_content(delta))
+                        thinking_chunks.extend(_extract_delta_thinking(delta))
                         raw_tool_calls = delta.get("tool_calls")
                         if isinstance(raw_tool_calls, list):
                             _merge_native_tool_call_deltas(native_tool_calls, raw_tool_calls)
@@ -248,6 +259,10 @@ class VLLMProvider:
             raise LLMProviderError(str(exc) or "vLLM streaming connection failed.") from exc
 
         content_text = "".join(content_chunks)
+        thinking_text = "".join(thinking_chunks)
+        extracted_thinking, content_text = _split_leading_think_block(content_text)
+        if extracted_thinking:
+            thinking_text = "\n\n".join(part for part in [thinking_text.strip(), extracted_thinking] if part).strip()
         tool_calls = _finalize_native_tool_calls(native_tool_calls)
         if tool_format == OPENAI_HARMONY_TOOL_FORMAT and not tool_calls and available_tools:
             tool_calls = [
@@ -270,6 +285,7 @@ class VLLMProvider:
             incomplete_reason = finish_reason
         return _VLLMRoundResult(
             content=content_text,
+            thinking=thinking_text,
             tool_calls=tool_calls,
             usage=usage_payload,
             incomplete_reason=incomplete_reason,
@@ -501,6 +517,28 @@ def _extract_delta_content(delta: dict[str, Any]) -> list[str]:
         if text:
             chunks.append(text)
     return chunks
+
+
+def _extract_delta_thinking(delta: dict[str, Any]) -> list[str]:
+    chunks: list[str] = []
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            chunks.append(value)
+    return chunks
+
+
+def _split_leading_think_block(text: str) -> tuple[str, str]:
+    value = str(text or "")
+    stripped = value.lstrip()
+    if not stripped.startswith("<think>"):
+        return "", value
+    end_index = stripped.find("</think>")
+    if end_index < 0:
+        return "", value
+    thinking = stripped[len("<think>") : end_index].strip()
+    remainder = stripped[end_index + len("</think>") :].lstrip()
+    return thinking, remainder
 
 
 def _merge_native_tool_call_deltas(

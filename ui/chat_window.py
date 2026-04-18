@@ -171,7 +171,7 @@ class ChatWindow(QMainWindow):
         self._agents_button.setCheckable(True)
         self._agents_button.toggled.connect(self._toggle_agents_pane)
 
-        self._tool_output_button = self._create_icon_button(text="⚒", tooltip="Show latest tool output")
+        self._tool_output_button = self._create_icon_button(text="⚒", tooltip="Show latest tool and thinking output")
         self._tool_output_button.setCheckable(True)
         self._tool_output_button.toggled.connect(self._toggle_tool_messages)
 
@@ -877,7 +877,7 @@ class ChatWindow(QMainWindow):
         self._tool_output_button.blockSignals(True)
         self._tool_output_button.setChecked(self._show_tool_messages)
         self._tool_output_button.blockSignals(False)
-        tooltip = "Hide latest tool output" if self._show_tool_messages else "Show latest tool output"
+        tooltip = "Hide latest tool and thinking output" if self._show_tool_messages else "Show latest tool and thinking output"
         self._tool_output_button.setToolTip(tooltip)
         self._tool_output_button.setAccessibleName(tooltip)
 

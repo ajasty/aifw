@@ -39,6 +39,20 @@ class _StubProvider:
         return ProviderResponse(response_id="stub-response", status="completed", text="Stubbed agent reply.")
 
 
+class _ThinkingStubProvider(_StubProvider):
+    def stream_response(self, request: ProviderStreamRequest, *, stop_requested=None):
+        del stop_requested
+        self.requests.append(request)
+        yield ProviderStreamEvent(type="response.created", response_id="stub-response")
+        yield ProviderStreamEvent(
+            type="response.thinking.done",
+            response_id="stub-response",
+            text="I should inspect the current request.",
+        )
+        yield ProviderStreamEvent(type="response.output_text.done", text="Stubbed agent reply.")
+        yield ProviderStreamEvent(type="response.completed", response_id="stub-response", text="Stubbed agent reply.")
+
+
 class BackendAgentInstructTests(unittest.TestCase):
     def test_backend_tools_include_agent_instruct_for_other_participants(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -149,6 +163,50 @@ class BackendAgentInstructTests(unittest.TestCase):
             ]
             self.assertTrue(tool_messages)
             _wait_for_server_streams(server)
+
+    def test_thinking_feedback_is_persisted_as_latest_tool_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _ThinkingStubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="firewall",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result = server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Handle this."})
+            _wait_for_server_streams(server)
+
+            deadline = time.monotonic() + 1.0
+            messages = []
+            thinking_messages = []
+            while time.monotonic() < deadline:
+                messages = backend.message_repository.list_by_conversation(conversation.id)
+                thinking_messages = [
+                    item
+                    for item in messages
+                    if item.role == "tool"
+                    and (item.content_structured_json or {}).get("kind") == "thinking_feedback"
+                ]
+                if thinking_messages:
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(len(thinking_messages), 1)
+            self.assertEqual(thinking_messages[0].content_markdown, "I should inspect the current request.")
+            self.assertEqual(
+                (thinking_messages[0].content_structured_json or {}).get("assistant_message_id"),
+                result["assistant_message_id"],
+            )
+            visible_ids = backend.conversation_service.latest_iteration_tool_message_ids(messages)
+            self.assertIn(thinking_messages[0].id, visible_ids)
 
     def test_agent_summary_rpc_uses_summary_mode_without_backend_tools(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -352,10 +410,16 @@ class BackendAgentInstructTests(unittest.TestCase):
 
 def _wait_for_server_streams(server: WorkspaceJSONServer, *, timeout: float = 1.0) -> None:
     deadline = time.monotonic() + timeout
+    empty_since: float | None = None
     while time.monotonic() < deadline:
         with server._streams_lock:
             if not server._streams:
-                return
+                if empty_since is None:
+                    empty_since = time.monotonic()
+                elif time.monotonic() - empty_since >= 0.05:
+                    return
+            else:
+                empty_since = None
         time.sleep(0.02)
 
 

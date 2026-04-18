@@ -149,6 +149,12 @@ class OllamaProvider:
             except _OllamaStoppedError:
                 return
             if round_result.thinking:
+                yield ProviderStreamEvent(
+                    type="response.thinking.done",
+                    response_id=response_id,
+                    text=round_result.thinking,
+                    phase="thinking",
+                )
                 yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
 
             if round_result.tool_calls:

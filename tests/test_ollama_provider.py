@@ -71,6 +71,33 @@ class OllamaProviderTests(unittest.TestCase):
         self.assertEqual(events[-1].text, "Done")
         self.assertEqual(request_bodies[0]["options"]["num_ctx"], 32768)
 
+    def test_stream_response_emits_thinking_feedback_when_available(self) -> None:
+        provider = OllamaProvider(OllamaProviderConfig())
+        request = ProviderStreamRequest(
+            model="qwen3:8b",
+            messages=[{"role": "user", "content": "Hello"}],
+            latest_user_text="Hello",
+            reasoning_effort="low",
+        )
+
+        def fake_urlopen(request_object, timeout=None):
+            return _FakeHTTPResponse(
+                lines=[
+                    '{"message":{"thinking":"Inspecting options."},"done":false}\n',
+                    '{"message":{"content":"Done"},"done":false}\n',
+                    '{"done":true}\n',
+                ]
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        thinking_events = [event for event in events if event.type == "response.thinking.done"]
+        self.assertEqual(len(thinking_events), 1)
+        self.assertEqual(thinking_events[0].text, "Inspecting options.")
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "Done")
+
     def test_stream_response_sends_full_tool_schemas(self) -> None:
         provider = OllamaProvider(OllamaProviderConfig())
         tool = ProviderFunctionTool(

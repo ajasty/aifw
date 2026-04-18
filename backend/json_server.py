@@ -108,6 +108,8 @@ class ActiveStream:
     last_event_type: str = ""
     response_id: str = ""
     auth_user: User | None = None
+    thinking_message_id: int | None = None
+    thinking_feedback: str = ""
 
 
 @dataclass(slots=True)
@@ -2778,6 +2780,50 @@ class WorkspaceJSONServer:
             {"reason": "tool_result", "conversation_id": conversation_id, "tool_name": tool_name},
         )
 
+    def _record_thinking_feedback(self, stream: ActiveStream, feedback: str, *, replace: bool) -> None:
+        text = str(feedback or "")
+        if not text.strip():
+            return
+        if replace:
+            stream.thinking_feedback = text.strip()
+        else:
+            stream.thinking_feedback = f"{stream.thinking_feedback}{text}".strip()
+        content = stream.thinking_feedback.strip()
+        if not content:
+            return
+        structured_json = {
+            "kind": "thinking_feedback",
+            "tool_name": "thinking",
+            "assistant_message_id": stream.assistant_message_id,
+            "requested_by_client_id": stream.client_id,
+        }
+        if stream.thinking_message_id is None:
+            message = self.backend.message_repository.create(
+                conversation_id=stream.conversation_id,
+                role="tool",
+                content_markdown=content,
+                status="complete",
+                content_structured_json=structured_json,
+            )
+            stream.thinking_message_id = message.id
+        else:
+            message = self.backend.message_repository.update_content(
+                stream.thinking_message_id,
+                content,
+                status="complete",
+            )
+            self.backend.message_repository.update_structured_json(message.id, structured_json)
+        self.backend.conversation_repository.touch(stream.conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "thinking_feedback",
+                "conversation_id": stream.conversation_id,
+                "assistant_message_id": stream.assistant_message_id,
+                "message_id": stream.thinking_message_id,
+            },
+        )
+
     def _persist_tool_message(self, *, conversation_id: int, tool_request: ToolRequest, content: str) -> None:
         self.backend.message_repository.create(
             conversation_id=conversation_id,
@@ -2990,6 +3036,14 @@ class WorkspaceJSONServer:
                         phase=event.phase or _classify_progress_phase(event_type=event_type),
                         event_type=event_type,
                         response_id=event.response_id or response_id,
+                    )
+                elif event_type in {"response.thinking.delta", "response.thinking.done"}:
+                    self._mark_stream_progress(stream, phase="thinking", event_type=event_type, response_id=event.response_id or response_id)
+                    feedback = event.delta if event_type.endswith(".delta") else event.text
+                    self._record_thinking_feedback(
+                        stream,
+                        feedback,
+                        replace=event_type == "response.thinking.done",
                     )
                 elif event_type == "response.completed":
                     self._mark_stream_progress(stream, phase="finalizing", event_type=event_type, response_id=response_id)

@@ -69,6 +69,26 @@ class ConversationServiceToolVisibilityTests(unittest.TestCase):
         self.assertIn("list_files", str(payload["html"]))
         self.assertIn("Tool response", str(payload["html"]))
 
+    def test_build_thinking_feedback_payload_uses_thinking_label(self) -> None:
+        service = object.__new__(ConversationService)
+        message = Message(
+            id=8,
+            conversation_id=1,
+            role="tool",
+            content_markdown="I should inspect the build file next.",
+            content_structured_json={
+                "kind": "thinking_feedback",
+                "tool_name": "thinking",
+                "assistant_message_id": 7,
+            },
+        )
+
+        payload = service.build_message_payload(message)
+
+        self.assertIn("Thinking feedback", str(payload["html"]))
+        self.assertIn("I should inspect the build file next.", str(payload["html"]))
+        self.assertNotIn("Tool request", str(payload["html"]))
+
     def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
         messages = [
             Message(

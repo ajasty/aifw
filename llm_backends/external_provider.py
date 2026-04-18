@@ -351,6 +351,20 @@ class ExternalProvider:
                             yield ProviderStreamEvent(type="progress", response_id=result.response_id, phase="thinking")
                     elif parsed.type == "progress":
                         yield ProviderStreamEvent(type="progress", response_id=parsed.response_id or result.response_id, phase=parsed.phase)
+                    elif parsed.type == "response.thinking.delta":
+                        yield ProviderStreamEvent(
+                            type="response.thinking.delta",
+                            response_id=parsed.response_id or result.response_id,
+                            delta=parsed.delta,
+                            phase="thinking",
+                        )
+                    elif parsed.type == "response.thinking.done":
+                        yield ProviderStreamEvent(
+                            type="response.thinking.done",
+                            response_id=parsed.response_id or result.response_id,
+                            text=parsed.text,
+                            phase="thinking",
+                        )
                     elif parsed.type == "response.output_text.delta":
                         if parsed.delta:
                             result.text += parsed.delta
@@ -721,6 +735,18 @@ def _parsed_event_from_payload(payload: dict[str, Any]) -> _ExternalParsedEvent 
             type="progress",
             response_id=_clean_optional_text(payload.get("response_id")),
             phase=_normalize_phase(payload.get("phase")),
+        )
+    if event_type in {"response.thinking.delta", "response.reasoning.delta", "response.reasoning_text.delta"}:
+        return _ExternalParsedEvent(
+            type="response.thinking.delta",
+            response_id=_clean_optional_text(payload.get("response_id")),
+            delta=str(payload.get("delta") or payload.get("text") or ""),
+        )
+    if event_type in {"response.thinking.done", "response.reasoning.done", "response.reasoning_text.done"}:
+        return _ExternalParsedEvent(
+            type="response.thinking.done",
+            response_id=_clean_optional_text(payload.get("response_id")),
+            text=str(payload.get("text") or payload.get("delta") or ""),
         )
     if event_type in {"response.delta", "response.output_text.delta"}:
         return _ExternalParsedEvent(
