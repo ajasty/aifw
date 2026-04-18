@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from llm_backends.base import format_tool_error_result, tool_result_was_explicitly_rejected
+from backend.llm_backends.base import format_tool_error_result, tool_result_was_explicitly_rejected
 
 
 class ProviderToolBudgetTests(unittest.TestCase):

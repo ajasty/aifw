@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import unittest
 
-from services.tool_request_service import ToolRequestService
-from workspace_protocol.entities import Conversation, ExecutorRegistration, ToolRequest, TreeNode
+from backend.services.tool_request_service import ToolRequestService
+from lib.workspace_protocol.entities import Conversation, ExecutorRegistration, ToolRequest, TreeNode
 
 
 class _ConversationRepositoryStub:

@@ -7,9 +7,9 @@ from PyQt6.QtCore import QAbstractItemModel, QModelIndex, Qt
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QStyle
 
-from models.conversation import Conversation
-from models.project import Project
-from models.tree_node import TreeNode
+from backend.models.conversation import Conversation
+from backend.models.project import Project
+from backend.models.tree_node import TreeNode
 
 
 @dataclass(slots=True)

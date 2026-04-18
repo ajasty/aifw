@@ -16,11 +16,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from models.agent import Agent
+from backend.models.agent import Agent
 
 if TYPE_CHECKING:
-    from models.agent_instance import AgentInstance
-    from models.tool_request import ExecutorRegistration
+    from backend.models.agent_instance import AgentInstance
+    from backend.models.tool_request import ExecutorRegistration
 
 
 class ConversationAgentsPane(QWidget):

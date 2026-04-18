@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.config import REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from ui.app.config import REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,

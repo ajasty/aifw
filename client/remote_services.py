@@ -3,19 +3,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html import escape
 
-from app.config import PROFILE_TO_REASONING_EFFORT, ollama_model_supports_thinking
-from llm_backends.routing_provider import split_model_reference
-from models.agent import Agent
-from models.agent_instance import AgentInstance
-from models.category_settings import CategorySettings
-from models.conversation import Conversation
-from models.conversation_summary import ConversationSummary
-from models.message import Message
-from models.project import Project
-from models.tree_node import TreeNode
-from render.markdown import render_markdown
-from render.tool_message import tool_message_markdown
-from workspace_protocol.contracts import (
+from lib.workspace_defaults import PROFILE_TO_REASONING_EFFORT, ollama_model_supports_thinking
+from backend.llm_backends.routing_provider import split_model_reference
+from backend.models.agent import Agent
+from backend.models.agent_instance import AgentInstance
+from backend.models.category_settings import CategorySettings
+from backend.models.conversation import Conversation
+from backend.models.conversation_summary import ConversationSummary
+from backend.models.message import Message
+from backend.models.project import Project
+from backend.models.tree_node import TreeNode
+from ui.services.message_payloads import build_message_payload as build_rendered_message_payload
+from lib.workspace_protocol.contracts import (
     AgentAddressResult,
     AgentConsultResult,
     CategorySummary,
@@ -27,7 +26,7 @@ from workspace_protocol.contracts import (
     WorkspaceSnapshot,
 )
 
-from .connection import JSONServerConnection
+from lib.workspace_client.connection import JSONServerConnection
 from .model_codec import (
     agent_address_result_from_dict,
     agent_from_dict,
@@ -563,26 +562,10 @@ class RemoteConversationService:
         return self.get_snapshot(conversation_id).messages
 
     def build_message_payload(self, message: Message) -> dict[str, object]:
-        return {
-            "id": message.id,
-            "role": message.role,
-            "visual_role": self._message_visual_role(message),
-            "display_role": self._message_display_role(message),
-            "status": message.status,
-            "created_at": message.created_at,
-            "updated_at": message.updated_at,
-            "meta_text": self._build_message_meta_text(message),
-            "html": render_markdown(self._message_markdown_for_payload(message)),
-        }
+        return build_rendered_message_payload(message)
 
     def build_transcript_payload(self, conversation_id: int) -> list[dict[str, object]]:
         return [self.build_message_payload(message) for message in self.list_messages(conversation_id)]
-
-    @staticmethod
-    def _message_markdown_for_payload(message: Message) -> str:
-        if str(message.role or "").strip() != "tool":
-            return message.content_markdown
-        return tool_message_markdown(message.content_markdown, message.content_structured_json)
 
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
@@ -782,51 +765,6 @@ class RemoteConversationService:
         return "model default"
 
     @staticmethod
-    def _build_message_meta_text(message: Message) -> str:
-        parts: list[str] = []
-        structured = dict(message.content_structured_json or {})
-        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
-        participant_name = str(structured.get("participant_name") or "").strip()
-        if participant_kind == "human":
-            parts.append(f"human {participant_name or 'User'}")
-        elif participant_kind == "agent":
-            parts.append(f"agent {participant_name or message.agent_name_snapshot or 'Assistant'}")
-        elif message.role == "assistant" and message.agent_name_snapshot:
-            parts.append(f"agent {message.agent_name_snapshot}")
-        timing = structured.get("timing")
-        if not isinstance(timing, dict):
-            return " · ".join(parts)
-        thought = RemoteConversationService._format_duration_seconds(timing.get("thinking_seconds"))
-        response = RemoteConversationService._format_duration_seconds(timing.get("response_seconds"))
-        total = RemoteConversationService._format_duration_seconds(timing.get("total_seconds"))
-        if thought:
-            parts.append(f"thought {thought}")
-        if response:
-            parts.append(f"response {response}")
-        if total:
-            parts.append(f"total {total}")
-        return " · ".join(parts)
-
-    @staticmethod
-    def _message_visual_role(message: Message) -> str:
-        structured = dict(message.content_structured_json or {})
-        participant_kind = str(structured.get("participant_kind") or "").strip().lower()
-        if participant_kind == "human":
-            return "user"
-        if participant_kind == "agent":
-            return "assistant"
-        return message.role
-
-    @classmethod
-    def _message_display_role(cls, message: Message) -> str:
-        participant_kind, _ = cls._participant_identity(message)
-        if participant_kind == "human":
-            return "Human"
-        if participant_kind == "agent":
-            return "Agent"
-        return str(message.role or "message").capitalize()
-
-    @staticmethod
     def _connected_executor_tools(executors: list[object]) -> list[str]:
         ordered: list[str] = []
         seen: set[str] = set()
@@ -888,20 +826,6 @@ class RemoteConversationService:
         if len(stripped) > 72:
             title = title.rstrip(".,:;!?") + "..."
         return title
-
-    @staticmethod
-    def _format_duration_seconds(value: object) -> str:
-        try:
-            seconds = float(value)
-        except (TypeError, ValueError):
-            return ""
-        if seconds < 0.05:
-            return ""
-        rounded = int(round(seconds))
-        minutes, remaining_seconds = divmod(rounded, 60)
-        if minutes:
-            return f"{minutes}:{remaining_seconds:02d}"
-        return f"{remaining_seconds}s"
 
     @staticmethod
     def _safe_int(value: object) -> int | None:

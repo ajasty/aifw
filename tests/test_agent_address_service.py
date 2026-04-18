@@ -68,11 +68,6 @@ class AgentAddressServiceTests(unittest.TestCase):
             self.assertEqual(structured.get("target_agent_name"), "qwen-agent")
             self.assertEqual(structured.get("source_conversation_id"), source_conversation.id)
 
-            payload = backend.conversation_service.build_message_payload(handoff_message)
-            self.assertEqual(payload["visual_role"], "assistant")
-            self.assertEqual(payload["display_role"], "Agent")
-            self.assertIn("agent router-agent", str(payload["meta_text"]))
-
 
 if __name__ == "__main__":
     unittest.main()

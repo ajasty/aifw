@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 
 from backend.auth import hash_password
-from data.db import Database, DatabaseConfig
-from data.repositories.user_repository import UserRepository
+from backend.data.db import Database, DatabaseConfig
+from backend.data.repositories.user_repository import UserRepository
 from workspace_backend_config import load_workspace_backend_config
 
 

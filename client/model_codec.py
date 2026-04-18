@@ -1,4 +1,4 @@
-from workspace_protocol.codec import (
+from lib.workspace_protocol.codec import (
     agent_address_result_from_dict,
     agent_from_dict,
     agent_instance_from_dict,

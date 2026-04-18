@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, time
 
-from data.repositories.message_repository import MessageRepository
-from llm_backends.base import ProviderCapabilities
-from openai_client.api_metrics_client import APIMetricsRequest, OpenAIAPIMetricsClient
+from backend.data.repositories.message_repository import MessageRepository
+from backend.llm_backends.base import ProviderCapabilities
+from backend.openai_client.api_metrics_client import APIMetricsRequest, OpenAIAPIMetricsClient
 
 from .shared_settings import BackendSettingsService
 

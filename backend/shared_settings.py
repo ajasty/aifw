@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import os
 
-from app.config import DEFAULT_MODEL, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from lib.workspace_defaults import DEFAULT_MODEL, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from backend.auth import get_current_auth_context, get_current_user
-from data.repositories.app_settings_repository import AppSettingsRepository
-from data.repositories.user_repository import UserRepository
-from workspace_protocol.contracts import BackendGlobalSettings
+from backend.data.repositories.app_settings_repository import AppSettingsRepository
+from backend.data.repositories.user_repository import UserRepository
+from lib.workspace_protocol.contracts import BackendGlobalSettings
 
 
 class BackendSettingsService:

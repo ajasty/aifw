@@ -7,10 +7,13 @@ multiple UIs can share the same SQLite-backed workspace state.
 
 The codebase is now split into clearer internal pieces:
 
-- `workspace_protocol/`: shared data contracts and JSON codec helpers
-- `workspace_transport/`: shared Qt/headless HTTP transport clients
+- `lib/workspace_protocol/`: shared data contracts and JSON codec helpers
+- `lib/workspace_transport/`: shared Qt/headless HTTP transport clients
 - `backend/`: backend server and orchestration
-- `app/`, `ui/`, `render/`: desktop GUI
+- `backend/data/`, `backend/models/`, `backend/llm_backends/`: backend persistence,
+  data aliases, and model provider integrations
+- `ui/`: desktop GUI, app bootstrap, rendering helpers, browser extension assets,
+  and UI-side services
 - `executors/file_executor.py`: headless file/repo executor client
 - `executors/document_executor.py`: headless structured document executor client
 - `executors/email_executor.py`: headless IMAP/SMTP email executor client
@@ -46,7 +49,7 @@ python3 run.py
 Or:
 
 ```bash
-python3 -m app.main
+python3 -m ui.app.main
 ```
 
 The desktop client uses the backend server under the hood; it is no longer the

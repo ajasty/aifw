@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from data.schema import _ensure_mysql_index, _parse_mysql_index_create_statement
+from backend.data.schema import _ensure_mysql_index, _parse_mysql_index_create_statement
 
 
 class _FakeCursor:

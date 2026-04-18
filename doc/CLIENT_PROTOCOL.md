@@ -203,7 +203,7 @@ instead of assuming they missed the only copy of the result.
 ## Protocol Versioning
 
 The canonical version lives in
-[`workspace_protocol/version.py`](/home/bill/src/aifw/workspace_protocol/version.py)
+[`lib/workspace_protocol/version.py`](/home/bill/src/aifw/lib/workspace_protocol/version.py)
 as `WORKSPACE_PROTOCOL_VERSION`.
 
 Version rules:
@@ -692,7 +692,7 @@ Returned by `tool.get_request`, `tool.list_requests`, `tool.create_request`,
   "conversation_id": 100,
   "tool_name": "read_file",
   "arguments_json": {
-    "path": "/workspace/app/main.py"
+    "path": "/workspace/ui/app/main.py"
   },
   "status": "claimed",
   "requested_by_client_id": "ui-client-id",

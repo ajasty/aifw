@@ -23,12 +23,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.config import CATEGORY_INSTRUCTION_MODE_OPTIONS, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
-from models.agent import Agent
-from models.tool_request import ExecutorRegistration
+from ui.app.config import CATEGORY_INSTRUCTION_MODE_OPTIONS, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from backend.models.agent import Agent
+from backend.models.tool_request import ExecutorRegistration
 
 if TYPE_CHECKING:
-    from app.bootstrap import AppServices
+    from ui.app.bootstrap import AppServices
 
 
 class AgentEditorDock(QDockWidget):

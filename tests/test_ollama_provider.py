@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from executors.tool_support import ProviderFunctionTool
-from llm_backends.base import LLMProviderError, ProviderStreamRequest
-from llm_backends.ollama_provider import OllamaProvider, OllamaProviderConfig
+from backend.llm_backends.base import LLMProviderError, ProviderStreamRequest
+from backend.llm_backends.ollama_provider import OllamaProvider, OllamaProviderConfig
 
 
 class _FakeHTTPResponse:

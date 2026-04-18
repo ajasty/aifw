@@ -20,7 +20,7 @@ except ModuleNotFoundError:
 
 from conversation_locator import resolve_conversation
 from workspace_backend_config import load_workspace_backend_config
-from workspace_transport.headless import ExecutorJSONConnection
+from lib.workspace_transport.headless import ExecutorJSONConnection
 
 
 @dataclass(slots=True)

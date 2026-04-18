@@ -4,7 +4,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from app.config import get_app_paths
+from lib.workspace_paths import get_app_paths
 
 
 LOGGER_NAME = "workspace.backend"

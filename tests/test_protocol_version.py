@@ -3,13 +3,13 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
-from workspace_transport.http_common import HTTPWorkspaceClientCore
+from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
+from lib.workspace_transport.http_common import HTTPWorkspaceClientCore
 
 
 class ProtocolVersionTests(unittest.TestCase):
     def test_http_session_open_sends_and_checks_protocol_version(self) -> None:
-        with patch("workspace_transport.http_common._post_json") as post_json:
+        with patch("lib.workspace_transport.http_common._post_json") as post_json:
             post_json.return_value = {
                 "ok": True,
                 "result": {"client_id": "client-1", PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION},
@@ -21,7 +21,7 @@ class ProtocolVersionTests(unittest.TestCase):
             self.assertEqual(post_json.call_args.args[1], {PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION})
 
     def test_http_session_open_rejects_backend_protocol_mismatch(self) -> None:
-        with patch("workspace_transport.http_common._post_json") as post_json:
+        with patch("lib.workspace_transport.http_common._post_json") as post_json:
             post_json.return_value = {
                 "ok": True,
                 "result": {"client_id": "client-1", PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION + 1},
@@ -34,7 +34,7 @@ class ProtocolVersionTests(unittest.TestCase):
             self.assertIn("protocol version mismatch", str(exc_info.exception).lower())
 
     def test_auth_login_request_includes_protocol_version(self) -> None:
-        with patch("workspace_transport.http_common._post_json") as post_json:
+        with patch("lib.workspace_transport.http_common._post_json") as post_json:
             post_json.side_effect = [
                 {
                     "ok": True,

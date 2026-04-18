@@ -10,7 +10,7 @@ import uuid
 
 from runtime_config import BACKEND_CONNECT_TIMEOUT_SECONDS, BACKEND_STARTUP_TIMEOUT_SECONDS
 from workspace_backend_config import load_workspace_backend_config
-from workspace_transport.http_common import fetch_backend_health
+from lib.workspace_transport.http_common import fetch_backend_health
 
 
 class BackendServerProcessManager:

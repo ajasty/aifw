@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from client.remote_services import RemoteConversationService
-from workspace_protocol.entities import Message
+from lib.workspace_protocol.entities import Message
 
 
 class _DummySettingsService:
@@ -64,6 +64,25 @@ class RemoteConversationServiceTests(unittest.TestCase):
         self.assertIn("read_file", str(payload["html"]))
         self.assertIn("README.md", str(payload["html"]))
         self.assertIn("Tool response", str(payload["html"]))
+
+    def test_build_thinking_feedback_payload_uses_thinking_label(self) -> None:
+        message = Message(
+            id=9,
+            conversation_id=1,
+            role="tool",
+            content_markdown="I should inspect the build file next.",
+            content_structured_json={
+                "kind": "thinking_feedback",
+                "tool_name": "thinking",
+                "assistant_message_id": 7,
+            },
+        )
+
+        payload = self.service.build_message_payload(message)
+
+        self.assertIn("Thinking feedback", str(payload["html"]))
+        self.assertIn("I should inspect the build file next.", str(payload["html"]))
+        self.assertNotIn("Tool request", str(payload["html"]))
 
     def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
         messages = [

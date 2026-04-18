@@ -7,7 +7,7 @@ from pathlib import Path
 from backend.auth import hash_password, verify_password
 from backend.json_server import WorkspaceJSONServer
 from backend.container import build_backend_services
-from workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
+from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
 
 
 def _auth_params(**values: object) -> dict[str, object]:

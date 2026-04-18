@@ -20,8 +20,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.config import APP_NAME, apply_theme
-from render.markdown import render_markdown
+from ui.app.config import APP_NAME, apply_theme
+from ui.render.markdown import render_markdown
 from ui.agent_editor_dock import AgentEditorDock
 from ui.chat_window import ChatWindow
 from ui.dialogs.category_settings_dialog import CategorySettingsDialog
@@ -32,8 +32,8 @@ from ui.dialogs.settings_dialog import SettingsDialog
 from ui.tree_model import WorkspaceTreeModel
 
 if TYPE_CHECKING:
-    from app.bootstrap import AppServices
-    from models.tree_node import TreeNode
+    from ui.app.bootstrap import AppServices
+    from backend.models.tree_node import TreeNode
     from services.api_metrics_service import APIMetricsSnapshot
 
 

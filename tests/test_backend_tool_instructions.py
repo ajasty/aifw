@@ -6,7 +6,7 @@ from pathlib import Path
 
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
-from models.tool_request import ExecutorRegistration
+from backend.models.tool_request import ExecutorRegistration
 from executors.tool_support import ProviderFunctionTool
 
 

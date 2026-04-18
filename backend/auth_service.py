@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from backend.auth import normalize_login_name, verify_password
-from data.repositories.user_repository import UserRepository
-from models.user import User
+from backend.data.repositories.user_repository import UserRepository
+from backend.models.user import User
 
 
 @dataclass(slots=True, frozen=True)

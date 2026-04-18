@@ -7,7 +7,7 @@ from pathlib import Path
 
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
-from llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
+from backend.llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
 
 
 class _StubProvider:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from llm_backends.tool_loop_compaction import compact_tool_loop_messages
+from backend.llm_backends.tool_loop_compaction import compact_tool_loop_messages
 
 
 class ToolLoopCompactionTests(unittest.TestCase):

@@ -26,16 +26,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from app.config import FAST_FLUSH_INTERVAL_MS, IDLE_REFRESH_INTERVAL_MS, apply_theme
+from ui.app.config import FAST_FLUSH_INTERVAL_MS, IDLE_REFRESH_INTERVAL_MS, apply_theme
 from client.model_codec import message_from_dict
-from models.agent import Agent
-from render.bridge import ChatBridge
+from backend.models.agent import Agent
+from ui.render.bridge import ChatBridge
 from ui.conversation_agents_pane import ConversationAgentsPane
 from ui.dialogs.conversation_settings_dialog import ConversationSettingsDialog
 
 if TYPE_CHECKING:
-    from app.bootstrap import AppServices
-    from services.conversation_service import ConversationSnapshot
+    from ui.app.bootstrap import AppServices
+    from lib.workspace_protocol.contracts import ConversationSnapshot
     from services.api_metrics_service import APIMetricsSnapshot
 
 

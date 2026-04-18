@@ -22,8 +22,8 @@ from backend.auth import reset_current_user, set_current_user
 from backend.container import BackendServices, build_backend_services
 from backend.logging_utils import configure_backend_logging, get_backend_logger
 from backend.metrics import build_api_metrics_snapshot
-from data.db import DatabaseConfig
-from data.repositories.change_event_repository import ChangeEventRepository
+from backend.data.db import DatabaseConfig
+from backend.data.repositories.change_event_repository import ChangeEventRepository
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.controller_policy import REPO_MEMORY_PROMPT_BLOCK
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_DEFINITIONS, REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME
@@ -37,20 +37,20 @@ from executors.tool_support import (
     preferred_tool_format_for_model,
     render_tool_format_guidance,
 )
-from llm_backends.base import (
+from backend.llm_backends.base import (
     LLMProviderError,
     ProviderFunctionTool,
     ProviderResponse,
     ProviderStreamRequest,
     format_tool_error_result,
 )
-from models.category_settings import CategorySettings
-from models.tool_request import ExecutorRegistration, ToolRequest
-from models.user import User
-from llm_backends.factory import ProviderConfig
-from llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
-from services.agent_consult_service import CONSULT_CONTEXT_MODES
-from workspace_protocol.version import (
+from backend.models.category_settings import CategorySettings
+from backend.models.tool_request import ExecutorRegistration, ToolRequest
+from backend.models.user import User
+from backend.llm_backends.factory import ProviderConfig
+from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
+from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
+from lib.workspace_protocol.version import (
     PROTOCOL_VERSION_FIELD,
     PROTOCOL_VERSION_HEADER,
     WORKSPACE_PROTOCOL_VERSION,

@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from services.workspace_service import MoveTarget
+from backend.services.workspace_service import MoveTarget
 
 
 class MoveNodeDialog(QDialog):

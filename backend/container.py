@@ -3,29 +3,29 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.config import get_app_paths
-from data.db import Database, DatabaseConfig
-from data.repositories.agent_instance_repository import AgentInstanceRepository
-from data.repositories.agent_repository import AgentRepository
-from data.repositories.app_settings_repository import AppSettingsRepository
-from data.repositories.change_event_repository import ChangeEventRepository
-from data.repositories.conversation_summary_repository import ConversationSummaryRepository
-from data.repositories.conversation_repository import ConversationRepository
-from data.repositories.message_repository import MessageRepository
-from data.repositories.project_repository import ProjectRepository
-from data.repositories.tool_request_repository import ToolRequestRepository
-from data.repositories.tree_repository import TreeRepository
-from data.repositories.user_repository import UserRepository
+from lib.workspace_paths import get_app_paths
+from backend.data.db import Database, DatabaseConfig
+from backend.data.repositories.agent_instance_repository import AgentInstanceRepository
+from backend.data.repositories.agent_repository import AgentRepository
+from backend.data.repositories.app_settings_repository import AppSettingsRepository
+from backend.data.repositories.change_event_repository import ChangeEventRepository
+from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
+from backend.data.repositories.conversation_repository import ConversationRepository
+from backend.data.repositories.message_repository import MessageRepository
+from backend.data.repositories.project_repository import ProjectRepository
+from backend.data.repositories.tool_request_repository import ToolRequestRepository
+from backend.data.repositories.tree_repository import TreeRepository
+from backend.data.repositories.user_repository import UserRepository
 from backend.auth_service import AuthService
-from services.agent_address_service import AgentAddressService
-from services.agent_consult_service import AgentConsultService
-from services.agent_service import AgentService
-from services.chat_session_service import ChatSessionService
-from services.conversation_service import ConversationService
-from services.tool_request_service import ToolRequestService
-from services.workspace_service import WorkspaceService
-from llm_backends.base import LLMProvider
-from llm_backends.factory import ProviderConfig, build_provider
+from backend.services.agent_address_service import AgentAddressService
+from backend.services.agent_consult_service import AgentConsultService
+from backend.services.agent_service import AgentService
+from backend.services.chat_session_service import ChatSessionService
+from backend.services.conversation_service import ConversationService
+from backend.services.tool_request_service import ToolRequestService
+from backend.services.workspace_service import WorkspaceService
+from backend.llm_backends.base import LLMProvider
+from backend.llm_backends.factory import ProviderConfig, build_provider
 
 from .shared_settings import BackendSettingsService
 

@@ -34,7 +34,7 @@ except ModuleNotFoundError:
 from conversation_locator import ResolvedWorkspaceTarget, resolve_workspace_target
 from patch_tools import apply_apply_patch, extract_patch_paths, is_apply_patch_format
 from workspace_backend_config import load_workspace_backend_config
-from workspace_transport.headless import ExecutorJSONConnection
+from lib.workspace_transport.headless import ExecutorJSONConnection
 from executors.tool_support import FILE_READ_RANGE_ARGUMENT_KEYS, FILE_READ_RANGE_REJECTION
 
 

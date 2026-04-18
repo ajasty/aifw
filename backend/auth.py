@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import secrets
 
-from models.user import User
+from backend.models.user import User
 
 
 PASSWORD_SCHEME = "scrypt"

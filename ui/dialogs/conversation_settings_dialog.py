@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import html
 
-from app.config import PROFILE_TO_REASONING_EFFORT, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from ui.app.config import PROFILE_TO_REASONING_EFFORT, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
