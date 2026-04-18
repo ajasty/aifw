@@ -9,3 +9,7 @@
 	path = ui
 	url = git@git:aifw-ui
 	branch = main
+[submodule "lib"]
+	path = lib
+	url = git@git:aifw-lib
+	branch = main
