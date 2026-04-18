@@ -2,15 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-import os
 from pathlib import Path
 from typing import Any
 
+from lib.workspace_paths import default_backend_database_path, default_workspace_base_dir
 
-APP_NAME = "OpenAI Workspace Client"
-ORGANIZATION_NAME = "BaseUtils"
 DEFAULT_CONFIG_FILENAME = "backend-config.yaml"
-DEFAULT_DB_FILENAME = "workspace.sqlite3"
 DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8765
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -100,18 +97,6 @@ class WorkspaceBackendConfig:
     provider: ProviderSettings = field(default_factory=ProviderSettings)
     auth: AuthSettings = field(default_factory=AuthSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
-
-
-def default_workspace_base_dir() -> Path:
-    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
-    if xdg_data_home:
-        return Path(xdg_data_home).expanduser() / ORGANIZATION_NAME / APP_NAME
-    return Path.home() / ".local" / "share" / ORGANIZATION_NAME / APP_NAME
-
-
-def default_backend_database_path(*, base_dir: Path | None = None) -> Path:
-    root = base_dir or default_workspace_base_dir()
-    return root / DEFAULT_DB_FILENAME
 
 
 def default_backend_config_path(*, base_dir: Path | None = None) -> Path:

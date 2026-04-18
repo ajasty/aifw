@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from runtime_config import (
+from lib.runtime_config import (
     BACKEND_CONNECT_TIMEOUT_SECONDS,
     BACKEND_DEFAULT_HOST,
     BACKEND_DEFAULT_PORT,

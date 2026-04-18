@@ -56,7 +56,7 @@ from lib.workspace_protocol.version import (
     WORKSPACE_PROTOCOL_VERSION,
     protocol_version_payload,
 )
-from workspace_backend_config import load_workspace_backend_config
+from backend.config import load_workspace_backend_config
 
 from .serializers import (
     serialize_agent,

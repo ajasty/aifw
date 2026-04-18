@@ -8,7 +8,7 @@ import sys
 from backend.auth import hash_password
 from backend.data.db import Database, DatabaseConfig
 from backend.data.repositories.user_repository import UserRepository
-from workspace_backend_config import load_workspace_backend_config
+from backend.config import load_workspace_backend_config
 
 
 def _database_from_args(args: argparse.Namespace) -> Database:

@@ -4,7 +4,7 @@ import queue
 import threading
 from dataclasses import dataclass
 
-from runtime_config import BACKEND_REQUEST_TIMEOUT_SECONDS
+from lib.runtime_config import BACKEND_REQUEST_TIMEOUT_SECONDS
 
 from .http_common import HTTPWorkspaceClientCore
 

@@ -27,7 +27,7 @@ from executors.tool_support import (
     GPT_EXECUTOR_TOOL_ALIASES,
     canonical_executor_tool_name,
 )
-from workspace_backend_config import _as_bool, _as_int, _as_mapping, _as_text, _load_yaml_mapping
+from backend.config import _as_bool, _as_int, _as_mapping, _as_text, _load_yaml_mapping
 
 
 @dataclass(slots=True)

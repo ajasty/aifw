@@ -24,7 +24,7 @@ from ui.services.settings_service import SettingsService
 from ui.services.window_state_service import WindowStateService
 from ui.dialogs.login_dialog import LoginDialog
 from ui.main_window import MainWindow
-from workspace_backend_config import (
+from backend.config import (
     WorkspaceBackendConfig,
     default_backend_config_path,
     ensure_workspace_backend_config,

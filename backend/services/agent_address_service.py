@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from conversation_locator import resolve_conversation
+from lib.conversation_locator import resolve_conversation
 from backend.models.agent import Agent
 from backend.models.agent_instance import AgentInstance
 from backend.services.agent_service import AgentService

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workspace_backend_config import (
+from backend.config import (
     WorkspaceBackendConfig,
     load_workspace_backend_config,
     save_workspace_backend_config,

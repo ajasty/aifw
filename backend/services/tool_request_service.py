@@ -19,7 +19,7 @@ from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_NAMES
 from backend.models.conversation import Conversation
 from backend.models.tool_request import ExecutorRegistration, ToolRequest
-from patch_tools import extract_patch_paths
+from executors.patch_tools import extract_patch_paths
 
 
 FILE_TOOL_NAMES = {

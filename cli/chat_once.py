@@ -8,18 +8,18 @@ import threading
 import time
 from pathlib import Path
 
-PACKAGE_ROOT = Path(__file__).resolve().parent
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 try:
-    from runtime_config import BACKEND_DEFAULT_HOST, BACKEND_DEFAULT_PORT
+    from lib.runtime_config import BACKEND_DEFAULT_HOST, BACKEND_DEFAULT_PORT
 except ModuleNotFoundError:
     BACKEND_DEFAULT_HOST = "127.0.0.1"
     BACKEND_DEFAULT_PORT = 8765
 
-from conversation_locator import resolve_conversation
-from workspace_backend_config import load_workspace_backend_config
+from lib.conversation_locator import resolve_conversation
+from backend.config import load_workspace_backend_config
 from lib.workspace_transport.headless import ExecutorJSONConnection
 
 

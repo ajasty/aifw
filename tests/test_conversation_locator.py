@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from conversation_locator import resolve_workspace_target
+from lib.conversation_locator import resolve_workspace_target
 
 
 class WorkspaceTargetResolverTests(unittest.TestCase):

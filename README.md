@@ -17,7 +17,7 @@ The codebase is now split into clearer internal pieces:
 - `executors/file_executor.py`: headless file/repo executor client
 - `executors/document_executor.py`: headless structured document executor client
 - `executors/email_executor.py`: headless IMAP/SMTP email executor client
-- `chat_once.py`: headless one-shot chat CLI
+- `cli/chat_once.py`: headless one-shot chat CLI
 
 The backend LLM connector is now modular. It can speak to either:
 
@@ -41,12 +41,6 @@ The desktop app now talks to that backend server by default. On launch it will:
 ## Run
 
 From this directory:
-
-```bash
-python3 run.py
-```
-
-Or:
 
 ```bash
 python3 -m ui.app.main
@@ -124,50 +118,38 @@ sampling parameters.
 
 ## Run The Backend JSON Server
 
-From the project directory `utils/openai_workspace_client`:
-
-```bash
-python3 serve_json.py
-```
-
-Or:
+From the project directory:
 
 ```bash
 python3 -m backend.json_server
 ```
 
-From the repo root:
-
-```bash
-python3 utils/openai_workspace_client/serve_json.py
-```
-
 Useful flags:
 
 ```bash
-python3 serve_json.py --host 127.0.0.1 --port 8765 --db /path/to/workspace.sqlite3
+python3 -m backend.json_server --host 127.0.0.1 --port 8765 --db /path/to/workspace.sqlite3
 ```
 
 Or point the server at a specific YAML config file:
 
 ```bash
-python3 serve_json.py --config /path/to/backend-config.yaml
+python3 -m backend.json_server --config /path/to/backend-config.yaml
 ```
 
 Select the LLM backend provider at startup:
 
 ```bash
-python3 serve_json.py --llm-provider openai
-python3 serve_json.py --llm-provider ollama --ollama-base-url http://127.0.0.1:11434
-python3 serve_json.py --llm-provider ollama --ollama-api-key YOUR_OLLAMA_API_KEY
-python3 serve_json.py --llm-provider external --external-base-url http://127.0.0.1:8080
-python3 serve_json.py --llm-provider vllm --vllm-base-url http://127.0.0.1:8000
+python3 -m backend.json_server --llm-provider openai
+python3 -m backend.json_server --llm-provider ollama --ollama-base-url http://127.0.0.1:11434
+python3 -m backend.json_server --llm-provider ollama --ollama-api-key YOUR_OLLAMA_API_KEY
+python3 -m backend.json_server --llm-provider external --external-base-url http://127.0.0.1:8080
+python3 -m backend.json_server --llm-provider vllm --vllm-base-url http://127.0.0.1:8000
 ```
 
 MySQL is also supported for the backend server. SQLite remains the default.
 
 ```bash
-python3 serve_json.py \
+python3 -m backend.json_server \
   --backend mysql \
   --mysql-host 127.0.0.1 \
   --mysql-port 3306 \
@@ -318,23 +300,23 @@ Send one message to an existing conversation and print the active agent reply:
 
 ```bash
 cd utils/openai_workspace_client
-python3 chat_once.py "Project / Category / Conversation" --message "hello"
+python3 -m cli.chat_once "Project / Category / Conversation" --message "hello"
 ```
 
 Or read the message from stdin:
 
 ```bash
-echo "hello" | python3 chat_once.py --conversation-id 123
+echo "hello" | python3 -m cli.chat_once --conversation-id 123
 ```
 
 To keep monitoring the conversation until interrupted:
 
 ```bash
-python3 chat_once.py --conversation-id 123 --message "hello" --follow
+python3 -m cli.chat_once --conversation-id 123 --message "hello" --follow
 ```
 
 Or load host/port defaults from a YAML config file:
 
 ```bash
-python3 chat_once.py --config /path/to/backend-config.yaml --conversation-id 123 --message "hello"
+python3 -m cli.chat_once --config /path/to/backend-config.yaml --conversation-id 123 --message "hello"
 ```

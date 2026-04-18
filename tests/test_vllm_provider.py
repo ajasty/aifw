@@ -11,7 +11,7 @@ from executors.tool_support import OPENAI_HARMONY_TOOL_FORMAT, ProviderFunctionT
 from backend.llm_backends.factory import ProviderConfig, build_provider
 from backend.llm_backends.vllm_provider import VLLMProvider, VLLMProviderConfig
 from backend.llm_backends.base import LLMProviderError, ProviderStreamRequest
-from workspace_backend_config import (
+from backend.config import (
     EnabledProviderSettings,
     WorkspaceBackendConfig,
     load_workspace_backend_config,

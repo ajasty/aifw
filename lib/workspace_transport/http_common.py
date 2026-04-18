@@ -8,7 +8,7 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
-from runtime_config import BACKEND_CONNECT_TIMEOUT_SECONDS
+from lib.runtime_config import BACKEND_CONNECT_TIMEOUT_SECONDS
 from lib.workspace_protocol.version import (
     PROTOCOL_VERSION_FIELD,
     PROTOCOL_VERSION_HEADER,
