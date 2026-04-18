@@ -1,3 +1,7 @@
 [submodule "doc"]
 	path = doc
 	url = git@git:aifw-doc
+[submodule "client"]
+	path = client
+	url = git@git:aifw-client
+	branch = main
