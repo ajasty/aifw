@@ -50,6 +50,7 @@ from backend.models.user import User
 from backend.llm_backends.factory import ProviderConfig
 from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
+from backend.services.workspace_access import user_owns_personal_project
 from lib.workspace_protocol.version import (
     PROTOCOL_VERSION_FIELD,
     PROTOCOL_VERSION_HEADER,
@@ -535,10 +536,96 @@ class WorkspaceJSONServer:
 
     def _broadcast_event_local(self, event: str, data: dict[str, object]) -> None:
         with self._clients_lock:
-            senders = list(self._clients.values())
-        payload = {"type": "event", "event": event, "data": data}
-        for sender in senders:
-            sender(payload)
+            senders = list(self._clients.items())
+        for client_id, sender in senders:
+            session = self._get_client_session(client_id)
+            payload_data = self._event_payload_for_session(event, data, session)
+            if payload_data is None:
+                continue
+            sender({"type": "event", "event": event, "data": payload_data})
+
+    def _event_payload_for_session(
+        self,
+        event: str,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> dict[str, object] | None:
+        if event == "settings.changed" and "settings" in data:
+            user = self._refresh_session_user(session) if session is not None else None
+            token = set_current_user(user)
+            try:
+                return {"settings": self._settings_snapshot()}
+            finally:
+                reset_current_user(token)
+        if not self._event_targets_visible_to_session(event, data, session):
+            return None
+        return data
+
+    def _event_targets_visible_to_session(
+        self,
+        event: str,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> bool:
+        if event.startswith("tool."):
+            conversation_id = self._event_conversation_id(data)
+            if conversation_id is None:
+                return True
+            return self._session_can_access_conversation(session, conversation_id)
+        if event not in {"workspace.changed", "conversation.changed"}:
+            return True
+        conversation_id = self._event_conversation_id(data)
+        if conversation_id is not None:
+            return self._session_can_access_conversation(session, conversation_id)
+        node_id = self._event_node_id(data)
+        if node_id is not None:
+            return self._session_can_access_node(session, node_id)
+        project_id = self._event_project_id(data)
+        if project_id is not None:
+            return self._session_can_access_project(session, project_id)
+        return True
+
+    @staticmethod
+    def _event_conversation_id(data: dict[str, object]) -> int | None:
+        direct = _coerce_int(data.get("conversation_id"))
+        if direct is not None:
+            return direct
+        tool_request = data.get("tool_request")
+        if isinstance(tool_request, dict):
+            return _coerce_int(tool_request.get("conversation_id"))
+        return None
+
+    @staticmethod
+    def _event_node_id(data: dict[str, object]) -> int | None:
+        direct = _coerce_int(data.get("node_id"))
+        if direct is not None:
+            return direct
+        return _coerce_int(data.get("target_node_id"))
+
+    @staticmethod
+    def _event_project_id(data: dict[str, object]) -> int | None:
+        return _coerce_int(data.get("project_id"))
+
+    def _session_can_access_conversation(self, session: ClientSession | None, conversation_id: int) -> bool:
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return False
+        return self._session_can_access_project(session, conversation.project_id)
+
+    def _session_can_access_node(self, session: ClientSession | None, node_id: int) -> bool:
+        node = self.backend.tree_repository.get(node_id)
+        if node is None:
+            return False
+        return self._session_can_access_project(session, node.project_id)
+
+    def _session_can_access_project(self, session: ClientSession | None, project_id: int) -> bool:
+        user = self._refresh_session_user(session) if session is not None else None
+        if user is None:
+            return False
+        project = self.backend.project_repository.get(project_id)
+        if project is None:
+            return False
+        return user_owns_personal_project(project, user.id)
 
     def _record_change_event(self, event: str, data: dict[str, object]) -> None:
         event_id = self._change_event_repository.append(
@@ -1290,8 +1377,12 @@ class WorkspaceJSONServer:
         }
 
     def _tool_create_request(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
         tool_request = self.backend.tool_request_service.create_request(
-            conversation_id=_require_int(params, "conversation_id"),
+            conversation_id=conversation_id,
             tool_name=_require_str(params, "tool_name"),
             arguments_json=_require_dict(params, "arguments"),
             requested_by_user_id=self.backend.settings_service.get_current_user_id(),
@@ -1887,6 +1978,9 @@ class WorkspaceJSONServer:
         arguments: dict[str, object],
         stop_requested: Callable[[], bool] | None,
     ) -> ToolRequest:
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
         if not self._has_matching_executor_for_tool(conversation_id, tool_name):
             raise LLMProviderError(
                 f"No connected executor currently advertises tool '{tool_name}' for conversation {conversation_id}."
@@ -3501,7 +3595,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mysql-user", default=loaded_config.database.mysql_user, help="MySQL username")
     parser.add_argument("--mysql-password", default=loaded_config.database.mysql_password, help="MySQL password")
     parser.add_argument("--mysql-database", default=loaded_config.database.mysql_database, help="MySQL database name")
-    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external", "vllm"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
+    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external", "vllm", "claude"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
     parser.add_argument("--ollama-base-url", default=loaded_config.provider.ollama.base_url, help=f"Ollama base URL, default {loaded_config.provider.ollama.base_url}")
     parser.add_argument("--ollama-api-key", default=loaded_config.provider.ollama.api_key, help="Optional Ollama API key for hosted web search/fetch tools")
     parser.add_argument("--ollama-request-timeout", type=float, default=loaded_config.provider.ollama.request_timeout_seconds, help=f"Ollama request timeout in seconds, default {loaded_config.provider.ollama.request_timeout_seconds}")
@@ -3530,6 +3624,10 @@ def main(argv: list[str] | None = None) -> int:
         default=loaded_config.provider.vllm.extra_body_json,
         help="Optional JSON object merged into vLLM chat-completions requests.",
     )
+    parser.add_argument("--claude-api-key", default=loaded_config.provider.claude.api_key, help="Optional Anthropic API key")
+    parser.add_argument("--claude-request-timeout", type=float, default=loaded_config.provider.claude.request_timeout_seconds, help=f"Claude request timeout in seconds, default {loaded_config.provider.claude.request_timeout_seconds}")
+    parser.add_argument("--claude-max-tool-rounds", type=int, default=loaded_config.provider.claude.max_tool_rounds, help=f"Maximum Claude tool rounds before failing, default {loaded_config.provider.claude.max_tool_rounds}")
+    parser.add_argument("--claude-max-tokens", type=int, default=loaded_config.provider.claude.max_tokens, help=f"Claude max output tokens per request, default {loaded_config.provider.claude.max_tokens}")
     parser.add_argument("--log-file", type=Path, default=loaded_config.logging.file, help="Optional backend log file path")
     parser.add_argument(
         "--sqlite-allow-all-logins",
@@ -3556,6 +3654,8 @@ def main(argv: list[str] | None = None) -> int:
         enabled_provider_names.append("external")
     if loaded_config.provider.enabled.vllm:
         enabled_provider_names.append("vllm")
+    if loaded_config.provider.enabled.claude:
+        enabled_provider_names.append("claude")
     if str(args.llm_provider or "").strip().lower() not in enabled_provider_names:
         enabled_provider_names.insert(0, str(args.llm_provider or "openai").strip().lower())
     provider_config = ProviderConfig(
@@ -3577,6 +3677,10 @@ def main(argv: list[str] | None = None) -> int:
         vllm_max_tool_rounds=max(1, int(args.vllm_max_tool_rounds)),
         vllm_tool_format=str(args.vllm_tool_format or "auto").strip() or "auto",
         vllm_extra_body_json=str(args.vllm_extra_body_json or "").strip(),
+        claude_api_key=str(args.claude_api_key or "").strip() or None,
+        claude_request_timeout_seconds=max(1.0, float(args.claude_request_timeout)),
+        claude_max_tool_rounds=max(1, int(args.claude_max_tool_rounds)),
+        claude_max_tokens=max(1024, int(args.claude_max_tokens)),
     )
     if args.backend == "mysql":
         database_config = DatabaseConfig.mysql(
@@ -3726,6 +3830,15 @@ def _optional_int(value: object) -> int | None:
     if value is None or value == "":
         return None
     return int(value)
+
+
+def _coerce_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return _optional_int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_protocol_version(value: object) -> int:

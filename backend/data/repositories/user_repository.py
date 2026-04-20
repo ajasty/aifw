@@ -28,14 +28,18 @@ class UserRepository:
         with self._database.connection() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO users (login_name, display_name, password_hash, role, disabled, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users (
+                    login_name, display_name, password_hash, role, access_group_ids_json,
+                    disabled, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_login,
                     clean_display_name,
                     password_hash,
                     _normalize_role(role),
+                    "[]",
                     1 if disabled else 0,
                     timestamp,
                     timestamp,

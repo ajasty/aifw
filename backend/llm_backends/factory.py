@@ -4,6 +4,13 @@ from dataclasses import dataclass
 import json
 import os
 
+from .claude_provider import (
+    DEFAULT_CLAUDE_MAX_TOKENS,
+    DEFAULT_CLAUDE_MAX_TOOL_ROUNDS,
+    DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS,
+    ClaudeProvider,
+    ClaudeProviderConfig,
+)
 from .base import LLMProvider, ProviderKind
 from .external_provider import DEFAULT_EXTERNAL_BASE_URL, ExternalProvider, ExternalProviderConfig
 from .ollama_provider import DEFAULT_OLLAMA_BASE_URL, OllamaProvider, OllamaProviderConfig
@@ -32,6 +39,10 @@ class ProviderConfig:
     vllm_max_tool_rounds: int = 6
     vllm_tool_format: str = "auto"
     vllm_extra_body_json: str = ""
+    claude_api_key: str | None = None
+    claude_request_timeout_seconds: float = DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS
+    claude_max_tool_rounds: int = DEFAULT_CLAUDE_MAX_TOOL_ROUNDS
+    claude_max_tokens: int = DEFAULT_CLAUDE_MAX_TOKENS
 
 
 def build_provider(config: ProviderConfig | None = None) -> LLMProvider:
@@ -97,6 +108,15 @@ def _build_single_provider(provider_name: ProviderKind, resolved: ProviderConfig
                 ),
             )
         )
+    if provider_name == "claude":
+        return ClaudeProvider(
+            ClaudeProviderConfig(
+                api_key=(resolved.claude_api_key or os.environ.get("ANTHROPIC_API_KEY", "")).strip() or None,
+                request_timeout_seconds=max(1.0, float(resolved.claude_request_timeout_seconds)),
+                max_tool_rounds=max(1, int(resolved.claude_max_tool_rounds)),
+                max_tokens=max(1024, int(resolved.claude_max_tokens)),
+            )
+        )
     return OpenAIProvider()
 
 
@@ -108,7 +128,7 @@ def _normalize_enabled_provider_names(
     ordered: list[ProviderKind] = []
     for provider_name in configured:
         normalized = str(provider_name or "").strip().lower()
-        if normalized in {"openai", "ollama", "external", "vllm"} and normalized not in ordered:
+        if normalized in {"openai", "ollama", "external", "vllm", "claude"} and normalized not in ordered:
             ordered.append(normalized)
     if default_provider_name not in ordered:
         ordered.insert(0, default_provider_name)

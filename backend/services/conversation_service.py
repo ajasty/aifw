@@ -26,6 +26,7 @@ from backend.models.project import Project
 from backend.models.tool_request import ExecutorRegistration
 from backend.models.tree_node import TreeNode
 from backend.shared_settings import BackendSettingsService
+from backend.services.workspace_access import user_owns_personal_project
 from lib.workspace_protocol.contracts import (
     AgentTokenUsageSummary,
     ConversationSnapshot,
@@ -58,12 +59,13 @@ class ConversationService:
         self._llm_provider = llm_provider
 
     def get_conversation(self, conversation_id: int) -> Conversation | None:
-        return self._conversation_repository.get(conversation_id)
+        conversation = self._conversation_repository.get(conversation_id)
+        if conversation is None or not self._conversation_is_accessible(conversation):
+            return None
+        return conversation
 
     def get_snapshot(self, conversation_id: int) -> ConversationSnapshot:
-        conversation = self._conversation_repository.get(conversation_id)
-        if conversation is None:
-            raise LookupError(f"Conversation {conversation_id} was not found")
+        conversation = self._require_conversation(conversation_id)
         project = self._project_repository.get(conversation.project_id)
         tree_node = self._tree_repository.get(conversation.tree_node_id)
         if project is None or tree_node is None:
@@ -103,6 +105,7 @@ class ConversationService:
         )
 
     def get_state_token(self, conversation_id: int) -> str:
+        self._require_conversation(conversation_id)
         conversation_updated_at = self._conversation_repository.get_state_updated_at(conversation_id)
         message_count, message_updated_at, max_message_id = self._message_repository.get_conversation_state_summary(conversation_id)
         summary_count, summary_updated_at, max_summary_id, max_through_message_id = (
@@ -136,6 +139,7 @@ class ConversationService:
         conversation = conversation or self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         base_config = self._get_base_conversation_config(
             conversation_id,
             conversation=conversation,
@@ -160,6 +164,7 @@ class ConversationService:
         conversation = conversation or self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         base_config = self._get_base_conversation_config(
             conversation_id,
             conversation=conversation,
@@ -187,6 +192,7 @@ class ConversationService:
         conversation = conversation or self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         base_config = self._get_base_conversation_config(
             conversation_id,
             conversation=conversation,
@@ -223,6 +229,7 @@ class ConversationService:
         conversation = conversation or self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         project = project or self._project_repository.get(conversation.project_id)
         if project is None:
             raise LookupError(f"Project {conversation.project_id} was not found")
@@ -290,9 +297,11 @@ class ConversationService:
         )
 
     def get_agent_instances(self, conversation_id: int) -> list[AgentInstance]:
+        self._require_conversation(conversation_id)
         return self._agent_instance_repository.list_by_conversation(conversation_id)
 
     def get_active_agent_instance(self, conversation_id: int) -> AgentInstance | None:
+        self._require_conversation(conversation_id)
         return self._agent_instance_repository.get_active(conversation_id)
 
     def get_active_agent(self, conversation_id: int) -> Agent | None:
@@ -314,6 +323,7 @@ class ConversationService:
         ordered_agent_ids: list[int],
         active_agent_id: int,
     ) -> list[AgentInstance]:
+        self._require_conversation(conversation_id)
         for agent_id in ordered_agent_ids:
             if self._agent_repository.get(agent_id) is None:
                 raise LookupError(f"Agent {agent_id} was not found")
@@ -324,6 +334,7 @@ class ConversationService:
         )
 
     def list_messages(self, conversation_id: int) -> list[Message]:
+        self._require_conversation(conversation_id)
         return self._message_repository.list_by_conversation(conversation_id)
 
     @staticmethod
@@ -469,6 +480,7 @@ class ConversationService:
         )
 
     def set_remote_conversation_id(self, conversation_id: int, remote_conversation_id: str | None) -> Conversation:
+        self._require_conversation(conversation_id)
         return self._conversation_repository.update_remote_conversation_id(conversation_id, remote_conversation_id)
 
     def auto_title_from_first_user_message(self, conversation_id: int, user_text: str) -> Conversation:
@@ -682,7 +694,18 @@ class ConversationService:
         conversation = self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         return conversation
+
+    def _require_conversation_access(self, conversation: Conversation) -> None:
+        if not self._conversation_is_accessible(conversation):
+            raise PermissionError("You do not have access to this conversation.")
+
+    def _conversation_is_accessible(self, conversation: Conversation) -> bool:
+        project = self._project_repository.get(conversation.project_id)
+        if project is None:
+            return False
+        return user_owns_personal_project(project, self._settings_service.get_current_user_id())
 
     def _get_base_conversation_config(
         self,
@@ -695,6 +718,7 @@ class ConversationService:
         conversation = conversation or self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        self._require_conversation_access(conversation)
         project = project or self._project_repository.get(conversation.project_id)
         if project is None:
             raise LookupError(f"Project {conversation.project_id} was not found")

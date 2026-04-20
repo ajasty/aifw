@@ -756,6 +756,7 @@ class MainWindow(QMainWindow):
         can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"})
         can_move = bool(node and node.node_type in {"category", "conversation"})
 
+        self._new_project_action.setEnabled(False)
         self._new_category_action.setEnabled(can_contain_children or is_conversation)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
@@ -763,7 +764,7 @@ class MainWindow(QMainWindow):
         self._conversation_settings_action.setEnabled(is_conversation)
         self._rename_action.setEnabled(has_node)
         self._move_action.setEnabled(can_move)
-        self._delete_action.setEnabled(has_node)
+        self._delete_action.setEnabled(has_node and not is_project)
         self._open_action.setEnabled(is_conversation)
 
         self._preview_new_conversation_button.setVisible(can_spawn_conversation)
@@ -800,7 +801,8 @@ class MainWindow(QMainWindow):
             menu.addAction(self._move_action)
         menu.addSeparator()
         menu.addAction(self._rename_action)
-        menu.addAction(self._delete_action)
+        if node.node_type != "project":
+            menu.addAction(self._delete_action)
         menu.addSeparator()
         menu.addAction(self._show_workspace_toolbar_action)
         menu.addAction(self._agent_editor_action)

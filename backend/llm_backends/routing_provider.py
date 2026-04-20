@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from .base import LLMProvider, LLMProviderError, ProviderCapabilities, ProviderKind, ProviderResponse, ProviderStreamRequest
 
 
-_KNOWN_PROVIDER_NAMES: tuple[ProviderKind, ...] = ("openai", "ollama", "external", "vllm")
+_KNOWN_PROVIDER_NAMES: tuple[ProviderKind, ...] = ("openai", "ollama", "external", "vllm", "claude")
 
 
 @dataclass(slots=True, frozen=True)

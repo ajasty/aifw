@@ -20,10 +20,12 @@ from executors.tool_support import (
     REMOTE_FILE_TOOL_NAMES,
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
+    extract_harmony_tool_calls,
     extract_xml_tool_calls_with_leading_text,
     harmony_name_by_tool_name,
     is_nemotron_model as _is_nemotron_model,
     preferred_tool_format_for_model,
+    render_tool_format_guidance,
     tool_to_function_call_payload,
 )
 from .base import (
@@ -131,9 +133,11 @@ class OllamaProvider:
     ) -> Iterable[ProviderStreamEvent]:
         response_id = f"ollama-{uuid.uuid4().hex}"
         tool_name_map = _ollama_tool_name_map(request)
+        available_tools = _available_ollama_tools(request)
         messages = self._build_messages(request)
         base_message_count = len(messages)
         productive_tool_rounds = 0
+        empty_tool_intent_retries = 0
         max_tool_rounds = max(1, self._config.max_tool_rounds)
         yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
 
@@ -190,6 +194,27 @@ class OllamaProvider:
                     if productive_tool_rounds > max_tool_rounds:
                         raise LLMProviderError("Ollama exceeded the maximum number of tool rounds.")
                 continue
+
+            if (
+                available_tools
+                and not round_result.content.strip()
+                and round_result.thinking.strip()
+            ):
+                if empty_tool_intent_retries < 1:
+                    empty_tool_intent_retries += 1
+                    messages.append(
+                        {
+                            "role": "system",
+                            "content": (
+                                "The previous assistant turn produced private thinking but no user-visible answer "
+                                "and no tool call. If you intended to use a tool, emit the required tool call now. "
+                                "Otherwise, provide the final answer."
+                            ),
+                        }
+                    )
+                    yield ProviderStreamEvent(type="progress", response_id=response_id, phase="thinking")
+                    continue
+                raise LLMProviderError("Ollama produced private thinking but no answer or tool call.")
 
             if round_result.content:
                 yield ProviderStreamEvent(
@@ -356,10 +381,28 @@ class OllamaProvider:
         except OSError as exc:
             raise LLMProviderError(str(exc) or "Ollama streaming connection failed.") from exc
 
+        content_text = "".join(content_chunks)
+        thinking_text = "".join(thinking_chunks).strip()
+        tool_format = preferred_tool_format_for_model(request.model)
+        available_tools = _available_ollama_tools(request)
+        if tool_format == OPENAI_HARMONY_TOOL_FORMAT and not tool_calls and available_tools:
+            harmony_calls = extract_harmony_tool_calls(content_text, available_tools)
+            if harmony_calls:
+                LOGGER.info(
+                    "tool_call_parsed_from_harmony model=%s count=%s source=content",
+                    request.model,
+                    len(harmony_calls),
+                )
+                content_text = ""
+                tool_calls.extend(
+                    _tool_call_from_canonical(tool_name, arguments, tool_name_map=tool_name_map)
+                    for tool_name, arguments in harmony_calls
+                )
+
         return _OllamaRoundResult(
             response_id=response_id,
-            thinking="".join(thinking_chunks).strip(),
-            content="".join(content_chunks),
+            thinking=thinking_text,
+            content=content_text,
             tool_calls=tool_calls,
             usage=usage_payload,
         )
@@ -379,9 +422,7 @@ class OllamaProvider:
                 continue
             wire_name = str(function.get("name") or "").strip()
             canonical_name = tool_name_map.canonical_name(wire_name)
-            arguments = function.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = {}
+            arguments = _parse_tool_arguments(function.get("arguments"))
             prepared_calls.append((wire_name, canonical_name, arguments))
 
         tool_messages: list[dict[str, str]] = []
@@ -512,6 +553,12 @@ class OllamaProvider:
                     ),
                 }
             )
+        tool_guidance = render_tool_format_guidance(
+            _available_ollama_tools(request),
+            tool_format=preferred_tool_format_for_model(request.model),
+        )
+        if tool_guidance:
+            messages.append({"role": "system", "content": tool_guidance})
         input_messages = source_messages if source_messages is not None else request.messages
         for message in input_messages:
             role = str(message.get("role") or "").strip().lower()
@@ -637,6 +684,33 @@ def _canonical_tool_calls(tool_calls: list[dict[str, Any]], *, tool_name_map: _O
             updated["function"] = updated_function
         canonicalized.append(updated)
     return canonicalized
+
+
+def _tool_call_from_canonical(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    tool_name_map: _OllamaToolNameMap,
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": tool_name_map.wire_name(tool_name),
+            "arguments": dict(arguments),
+        },
+    }
+
+
+def _parse_tool_arguments(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            payload = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return dict(payload) if isinstance(payload, dict) else {}
+    return {}
 
 
 def _read_ollama_stream_line(

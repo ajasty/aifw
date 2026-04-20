@@ -1,7 +1,7 @@
 # OpenAI Workspace Client Backend Protocol
 
 This document describes the HTTP and WebSocket protocol exposed by the backend server in
-[`backend/json_server.py`](/home/bill/src/base/utils/openai_workspace_client/backend/json_server.py).
+[`backend/json_server.py`](/home/bill/src/aifw/backend/json_server.py).
 It is written so another Codex instance can build a separate client against the
 existing backend, for example Android, iOS, web, or another desktop UI.
 
@@ -25,6 +25,10 @@ The backend is the shared source of truth for:
 - backend-managed agent consultation
 - backend-managed cross-conversation agent handoff
 - LLM request execution through OpenAI, Ollama, vLLM, or an external provider
+
+The database also contains schema-only access-group groundwork for future
+multi-user rights. That groundwork is not enforced by the backend yet and is not
+currently a complete client-visible API.
 
 The intended deployment model is:
 
@@ -214,6 +218,9 @@ Version rules:
 - update all in-repo clients and executors in the same change
 - stale clients fail at `POST /session/open`, WebSocket connect, `auth.status`,
   or `auth.login` with a protocol mismatch error
+- DB-only schema additions that are not returned through RPC do not require a
+  protocol bump; the current access-group schema is in this category until the
+  models, serializers, and methods expose it
 
 The backend returns `protocol_version` in `GET /healthz`, `POST /session/open`,
 `server.ready`, `auth.status`, and `auth.login` so clients can display useful
@@ -378,6 +385,48 @@ All dates are string timestamps as stored by the backend.
 - `executor`
 - `guest`
 - `user`
+
+Database-only note:
+
+- `users` now also has `access_group_ids_json`, a JSON array reserved for direct
+  access-group memberships
+- the normalized schema also has `access_group_users`, so this array is
+  currently a denormalized/user-row convenience for the ongoing permissions
+  rollout
+- the current `User` protocol payload above does not serialize
+  `access_group_ids_json` yet
+
+### Access Group Schema Groundwork
+
+The backend database now has these tables for future hierarchical group rights:
+
+- `access_groups`
+- `access_group_users`
+- `access_group_groups`
+- `access_group_rights`
+
+Supported right names in the schema are:
+
+- `visibility`
+- `browse`
+- `join`
+- `write`
+- `admin`
+- `moderate`
+- `ownership`
+
+Projects and tree nodes also have nullable `access_group_id` columns in the DB.
+For categories, the category row is the `tree_nodes` row with
+`node_type = "category"`.
+
+Current limitation:
+
+- these fields are persistence scaffolding only
+- there are no RPC methods to manage groups or rights yet
+- `Project` and `TreeNode` protocol payloads do not serialize
+  `access_group_id` yet
+- the backend does not enforce visibility, browse, join, write, admin,
+  moderate, or ownership rights yet
 
 ### `WorkspaceBrowseEntry`
 
@@ -2826,8 +2875,9 @@ WebSocket:
 
 The current backend does not provide:
 
-- auth or per-user sessions
 - TLS
+- group/right management RPCs
+- access-group permission enforcement
 - explicit presence or typing indicators
 - fine-grained subscriptions per conversation
 - delta streams for non-originating clients

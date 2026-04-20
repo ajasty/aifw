@@ -13,9 +13,52 @@ CREATE TABLE IF NOT EXISTS users (
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+    access_group_ids_json TEXT NOT NULL DEFAULT '[]',
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS access_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_by_user_id INTEGER NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS access_group_users (
+    group_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, user_id),
+    FOREIGN KEY(group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS access_group_groups (
+    group_id INTEGER NOT NULL,
+    member_group_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id, member_group_id),
+    CHECK(group_id != member_group_id),
+    FOREIGN KEY(group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY(member_group_id) REFERENCES access_groups(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS access_group_rights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    grantee_group_id INTEGER NOT NULL,
+    target_group_id INTEGER NOT NULL,
+    right_name TEXT NOT NULL CHECK(right_name IN ('visibility', 'browse', 'join', 'write', 'admin', 'moderate', 'ownership')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(grantee_group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY(target_group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+    UNIQUE(grantee_group_id, target_group_id, right_name)
 );
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -23,6 +66,7 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     created_by_user_id INTEGER NULL,
+    access_group_id INTEGER NULL,
     default_model TEXT NULL,
     default_response_profile TEXT NULL,
     default_reasoning_effort TEXT NULL,
@@ -32,13 +76,15 @@ CREATE TABLE IF NOT EXISTS projects (
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+    FOREIGN KEY(created_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(access_group_id) REFERENCES access_groups(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS tree_nodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL,
     parent_id INTEGER NULL,
+    access_group_id INTEGER NULL,
     node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation')),
     title TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -46,7 +92,8 @@ CREATE TABLE IF NOT EXISTS tree_nodes (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
-    FOREIGN KEY(parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+    FOREIGN KEY(parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY(access_group_id) REFERENCES access_groups(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -187,6 +234,27 @@ CREATE TABLE IF NOT EXISTS tool_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name
 ON users(login_name);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_access_groups_name
+ON access_groups(name);
+
+CREATE INDEX IF NOT EXISTS idx_access_groups_created_by_user
+ON access_groups(created_by_user_id);
+
+CREATE INDEX IF NOT EXISTS idx_access_groups_archived
+ON access_groups(archived, updated_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_access_group_users_user
+ON access_group_users(user_id, group_id);
+
+CREATE INDEX IF NOT EXISTS idx_access_group_groups_member
+ON access_group_groups(member_group_id, group_id);
+
+CREATE INDEX IF NOT EXISTS idx_access_group_rights_target
+ON access_group_rights(target_group_id, right_name, grantee_group_id);
+
+CREATE INDEX IF NOT EXISTS idx_access_group_rights_grantee
+ON access_group_rights(grantee_group_id, right_name, target_group_id);
+
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_project_parent_order
 ON tree_nodes(project_id, parent_id, sort_order, id);
 
@@ -195,6 +263,12 @@ ON tree_nodes(node_type);
 
 CREATE INDEX IF NOT EXISTS idx_projects_archived
 ON projects(archived, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_projects_access_group
+ON projects(access_group_id);
+
+CREATE INDEX IF NOT EXISTS idx_tree_nodes_access_group
+ON tree_nodes(access_group_id);
 
 CREATE INDEX IF NOT EXISTS idx_conversations_project_archived
 ON conversations(project_id, archived, updated_at);
@@ -242,10 +316,64 @@ MYSQL_SCHEMA_STATEMENTS = [
         display_name VARCHAR(255) NOT NULL,
         password_hash LONGTEXT NOT NULL,
         role VARCHAR(32) NOT NULL,
+        access_group_ids_json LONGTEXT NULL,
         disabled TINYINT(1) NOT NULL DEFAULT 0,
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
         UNIQUE KEY uq_users_login_name (login_name)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS access_groups (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(191) NOT NULL,
+        description LONGTEXT NULL,
+        created_by_user_id BIGINT NULL,
+        archived TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_access_groups_name (name),
+        CONSTRAINT fk_access_groups_created_by_user
+            FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS access_group_users (
+        group_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY (group_id, user_id),
+        CONSTRAINT fk_access_group_users_group
+            FOREIGN KEY (group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+        CONSTRAINT fk_access_group_users_user
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS access_group_groups (
+        group_id BIGINT NOT NULL,
+        member_group_id BIGINT NOT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY (group_id, member_group_id),
+        CONSTRAINT fk_access_group_groups_group
+            FOREIGN KEY (group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+        CONSTRAINT fk_access_group_groups_member_group
+            FOREIGN KEY (member_group_id) REFERENCES access_groups(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS access_group_rights (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        grantee_group_id BIGINT NOT NULL,
+        target_group_id BIGINT NOT NULL,
+        right_name VARCHAR(32) NOT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_access_group_rights_grant (grantee_group_id, target_group_id, right_name),
+        CONSTRAINT fk_access_group_rights_grantee_group
+            FOREIGN KEY (grantee_group_id) REFERENCES access_groups(id) ON DELETE CASCADE,
+        CONSTRAINT fk_access_group_rights_target_group
+            FOREIGN KEY (target_group_id) REFERENCES access_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -254,6 +382,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         name VARCHAR(255) NOT NULL,
         description LONGTEXT NULL,
         created_by_user_id BIGINT NULL,
+        access_group_id BIGINT NULL,
         default_model VARCHAR(255) NULL,
         default_response_profile VARCHAR(64) NULL,
         default_reasoning_effort VARCHAR(64) NULL,
@@ -264,7 +393,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
         CONSTRAINT fk_projects_created_by_user
-            FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+            FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+        CONSTRAINT fk_projects_access_group
+            FOREIGN KEY (access_group_id) REFERENCES access_groups(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -272,6 +403,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         project_id BIGINT NOT NULL,
         parent_id BIGINT NULL,
+        access_group_id BIGINT NULL,
         node_type VARCHAR(32) NOT NULL,
         title VARCHAR(255) NOT NULL,
         sort_order BIGINT NOT NULL DEFAULT 0,
@@ -281,7 +413,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         CONSTRAINT fk_tree_nodes_project
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
         CONSTRAINT fk_tree_nodes_parent
-            FOREIGN KEY (parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE
+            FOREIGN KEY (parent_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+        CONSTRAINT fk_tree_nodes_access_group
+            FOREIGN KEY (access_group_id) REFERENCES access_groups(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -441,9 +575,17 @@ MYSQL_SCHEMA_STATEMENTS = [
 ]
 
 MYSQL_INDEX_STATEMENTS = {
+    "idx_access_groups_created_by_user": "CREATE INDEX idx_access_groups_created_by_user ON access_groups(created_by_user_id)",
+    "idx_access_groups_archived": "CREATE INDEX idx_access_groups_archived ON access_groups(archived, updated_at, id)",
+    "idx_access_group_users_user": "CREATE INDEX idx_access_group_users_user ON access_group_users(user_id, group_id)",
+    "idx_access_group_groups_member": "CREATE INDEX idx_access_group_groups_member ON access_group_groups(member_group_id, group_id)",
+    "idx_access_group_rights_target": "CREATE INDEX idx_access_group_rights_target ON access_group_rights(target_group_id, right_name, grantee_group_id)",
+    "idx_access_group_rights_grantee": "CREATE INDEX idx_access_group_rights_grantee ON access_group_rights(grantee_group_id, right_name, target_group_id)",
     "idx_projects_created_by_user": "CREATE INDEX idx_projects_created_by_user ON projects(created_by_user_id)",
+    "idx_projects_access_group": "CREATE INDEX idx_projects_access_group ON projects(access_group_id)",
     "idx_tree_nodes_project_parent_order": "CREATE INDEX idx_tree_nodes_project_parent_order ON tree_nodes(project_id, parent_id, sort_order, id)",
     "idx_tree_nodes_type": "CREATE INDEX idx_tree_nodes_type ON tree_nodes(node_type)",
+    "idx_tree_nodes_access_group": "CREATE INDEX idx_tree_nodes_access_group ON tree_nodes(access_group_id)",
     "idx_projects_archived": "CREATE INDEX idx_projects_archived ON projects(archived, updated_at)",
     "idx_conversations_created_by_user": "CREATE INDEX idx_conversations_created_by_user ON conversations(created_by_user_id)",
     "idx_conversations_project_archived": "CREATE INDEX idx_conversations_project_archived ON conversations(project_id, archived, updated_at)",
@@ -477,7 +619,9 @@ def apply_schema(conn: object, *, backend: str) -> None:
 def migrate_schema(conn: object, *, backend: str) -> None:
     if backend == "sqlite":
         _ensure_sqlite_user_role_support(conn)
+        _ensure_sqlite_column(conn, "users", "access_group_ids_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_sqlite_column(conn, "projects", "created_by_user_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "projects", "access_group_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "projects", "description", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "projects", "default_model", "TEXT NULL")
         _ensure_sqlite_column(conn, "projects", "default_response_profile", "TEXT NULL")
@@ -486,6 +630,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "projects", "default_temperature", "REAL NULL")
         _ensure_sqlite_column(conn, "projects", "inherit_by_default", "INTEGER NOT NULL DEFAULT 1")
         _ensure_sqlite_column(conn, "projects", "archived", "INTEGER NOT NULL DEFAULT 0")
+
+        _ensure_sqlite_column(conn, "tree_nodes", "access_group_id", "INTEGER NULL")
 
         _ensure_sqlite_column(conn, "conversations", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "conversations", "model", "TEXT NOT NULL DEFAULT ''")
@@ -548,12 +694,15 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "tool_requests", "created_at", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "tool_requests", "updated_at", "TEXT NOT NULL DEFAULT ''")
     else:
+        _ensure_mysql_column(conn, "users", "access_group_ids_json", "LONGTEXT NULL")
+
         _ensure_mysql_column(conn, "change_events", "origin_server_id", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "change_events", "event_name", "VARCHAR(128) NOT NULL")
         _ensure_mysql_column(conn, "change_events", "payload_json", "LONGTEXT NOT NULL")
         _ensure_mysql_column(conn, "change_events", "created_at", "VARCHAR(64) NOT NULL")
 
         _ensure_mysql_column(conn, "projects", "created_by_user_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "projects", "access_group_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "projects", "description", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "projects", "default_model", "VARCHAR(255) NULL")
         _ensure_mysql_column(conn, "projects", "default_response_profile", "VARCHAR(64) NULL")
@@ -562,6 +711,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "projects", "default_temperature", "DOUBLE NULL")
         _ensure_mysql_column(conn, "projects", "inherit_by_default", "TINYINT(1) NOT NULL DEFAULT 1")
         _ensure_mysql_column(conn, "projects", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
+
+        _ensure_mysql_column(conn, "tree_nodes", "access_group_id", "BIGINT NULL")
 
         _ensure_mysql_column(conn, "conversations", "created_by_user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "conversations", "model", "VARCHAR(255) NOT NULL DEFAULT ''")
@@ -624,7 +775,15 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "tool_requests", "created_at", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "updated_at", "VARCHAR(64) NOT NULL")
         for index_name in (
+            "idx_access_groups_created_by_user",
+            "idx_access_groups_archived",
+            "idx_access_group_users_user",
+            "idx_access_group_groups_member",
+            "idx_access_group_rights_target",
+            "idx_access_group_rights_grantee",
             "idx_projects_created_by_user",
+            "idx_projects_access_group",
+            "idx_tree_nodes_access_group",
             "idx_change_events_created",
             "idx_conversations_created_by_user",
             "idx_agents_archived",
@@ -638,6 +797,16 @@ def migrate_schema(conn: object, *, backend: str) -> None:
                 index_name=index_name,
                 create_statement=MYSQL_INDEX_STATEMENTS[index_name],
             )
+
+    user_columns = _table_columns(conn, "users", backend=backend)
+    if "access_group_ids_json" in user_columns:
+        conn.execute(
+            """
+            UPDATE users
+            SET access_group_ids_json = '[]'
+            WHERE access_group_ids_json IS NULL OR access_group_ids_json = ''
+            """
+        )
 
     columns = _table_columns(conn, "conversations", backend=backend)
     if {"model", "system_prompt", "model_override", "instruction_override", "inherits_project_defaults"}.issubset(columns):
@@ -684,6 +853,7 @@ def _ensure_sqlite_column(conn: object, table_name: str, column_name: str, defin
 
 
 def _ensure_sqlite_user_role_support(conn: object) -> None:
+    legacy_columns = _table_columns(conn, "users", backend="sqlite")
     row = conn.execute(
         """
         SELECT sql
@@ -704,19 +874,38 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
             display_name TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+            access_group_ids_json TEXT NOT NULL DEFAULT '[]',
             disabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
-    conn.execute(
-        """
-        INSERT INTO users (id, login_name, display_name, password_hash, role, disabled, created_at, updated_at)
-        SELECT id, login_name, display_name, password_hash, role, disabled, created_at, updated_at
-        FROM users__legacy
-        """
-    )
+    if "access_group_ids_json" in legacy_columns:
+        conn.execute(
+            """
+            INSERT INTO users (
+                id, login_name, display_name, password_hash, role,
+                access_group_ids_json, disabled, created_at, updated_at
+            )
+            SELECT
+                id, login_name, display_name, password_hash, role,
+                COALESCE(NULLIF(access_group_ids_json, ''), '[]'),
+                disabled, created_at, updated_at
+            FROM users__legacy
+            """
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO users (
+                id, login_name, display_name, password_hash, role,
+                access_group_ids_json, disabled, created_at, updated_at
+            )
+            SELECT id, login_name, display_name, password_hash, role, '[]', disabled, created_at, updated_at
+            FROM users__legacy
+            """
+        )
     conn.execute("DROP TABLE users__legacy")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name ON users(login_name)")
     conn.execute("PRAGMA foreign_keys = ON")

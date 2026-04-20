@@ -88,7 +88,7 @@ class ChatSessionService:
         if not prompt:
             raise ValueError("Cannot send an empty message")
 
-        conversation = self._conversation_repository.get(conversation_id)
+        conversation = self._conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
 
@@ -182,7 +182,7 @@ class ChatSessionService:
         prompt = user_text.strip()
         if not prompt:
             raise ValueError("Cannot send an empty message")
-        conversation = self._conversation_repository.get(conversation_id)
+        conversation = self._conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
         resolved_human_name = human_name or self._settings_service.get_user_display_name()
@@ -204,7 +204,7 @@ class ChatSessionService:
         summary_id: int,
         manual_append_markdown: str,
     ) -> ConversationSummary:
-        conversation = self._conversation_repository.get(conversation_id)
+        conversation = self._conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
         summary = self._conversation_summary_repository.update_manual_append(
@@ -372,7 +372,10 @@ class ChatSessionService:
         )
 
     def append_assistant_delta(self, conversation_id: int, message_id: int, delta: str) -> Message:
+        self._require_accessible_conversation(conversation_id)
         message = self._message_repository.append_content(message_id, delta, status="streaming")
+        if message.conversation_id != conversation_id:
+            raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
         self._conversation_repository.touch(conversation_id)
         return message
 
@@ -387,9 +390,12 @@ class ChatSessionService:
         usage_payload: dict[str, int] | None = None,
         timing_payload: dict[str, float] | None = None,
     ) -> Message:
+        self._require_accessible_conversation(conversation_id)
         message = self._message_repository.get(message_id)
         if message is None:
             raise LookupError(f"Message {message_id} was not found")
+        if message.conversation_id != conversation_id:
+            raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
         content = final_text if final_text else message.content_markdown
         updated = self._message_repository.update_content(message_id, content, status="complete")
         structured = dict(message.content_structured_json or {})
@@ -414,9 +420,12 @@ class ChatSessionService:
         remote_response_id: str | None = None,
         timing_payload: dict[str, float] | None = None,
     ) -> Message:
+        self._require_accessible_conversation(conversation_id)
         message = self._message_repository.get(message_id)
         if message is None:
             raise LookupError(f"Message {message_id} was not found")
+        if message.conversation_id != conversation_id:
+            raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
         note = self._build_error_note(error_text)
         content = message.content_markdown
         if note not in content:
@@ -442,9 +451,12 @@ class ChatSessionService:
         usage_payload: dict[str, int] | None = None,
         timing_payload: dict[str, float] | None = None,
     ) -> Message:
+        self._require_accessible_conversation(conversation_id)
         message = self._message_repository.get(message_id)
         if message is None:
             raise LookupError(f"Message {message_id} was not found")
+        if message.conversation_id != conversation_id:
+            raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
 
         content = partial_text if partial_text else message.content_markdown
         updated = self._message_repository.update_content(message_id, content, status="complete")
@@ -461,6 +473,12 @@ class ChatSessionService:
         if provider_name == "openai":
             self._conversation_service.clear_agent_instance_openai_response_id(agent_instance_id)
         return updated
+
+    def _require_accessible_conversation(self, conversation_id: int) -> Conversation:
+        conversation = self._conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        return conversation
 
     def _build_response_input_for_conversation(
         self,

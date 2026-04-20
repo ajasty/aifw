@@ -18,13 +18,23 @@
       .replace(/'/g, "&#39;");
   }
 
+  function decodeHtmlEntities(text) {
+    const textarea = document.createElement("textarea");
+    textarea.innerHTML = text;
+    return textarea.value;
+  }
+
   function nearBottom() {
-    const remaining = document.documentElement.scrollHeight - window.innerHeight - window.scrollY;
+    const remaining = document.documentElement.scrollHeight -
+      window.innerHeight - window.scrollY;
     return remaining < 120;
   }
 
   function scrollToBottom() {
-    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" });
+    window.scrollTo({
+      top: document.documentElement.scrollHeight,
+      behavior: "smooth",
+    });
   }
 
   function formatRole(role) {
@@ -100,18 +110,25 @@
     }
     const rect = state.minimapTrack.getBoundingClientRect();
     const ratio = clamp((event.clientY - rect.top) / rect.height, 0, 1);
-    const docHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+    const docHeight = Math.max(
+      document.documentElement.scrollHeight,
+      document.body.scrollHeight,
+    );
     const maxScroll = Math.max(0, docHeight - window.innerHeight);
     window.scrollTo({ top: ratio * maxScroll, behavior: "smooth" });
   }
 
   function updateMinimap() {
     ensureMinimapElements();
-    if (!state.minimapTrack || !state.minimapContent || !state.minimapViewport) {
+    if (
+      !state.minimapTrack || !state.minimapContent || !state.minimapViewport
+    ) {
       return;
     }
 
-    const messages = Array.from(state.messageNodes.values()).filter((article) => article.offsetParent !== null);
+    const messages = Array.from(state.messageNodes.values()).filter((article) =>
+      article.offsetParent !== null
+    );
     const docHeight = Math.max(
       document.documentElement.scrollHeight,
       document.body.scrollHeight,
@@ -129,18 +146,32 @@
       const height = rect.height;
       const block = document.createElement("div");
       block.className = `minimap-block ${minimapClassForArticle(article)}`;
-      const blockTop = clamp((top / docHeight) * contentHeight, 0, Math.max(0, contentHeight - 3));
-      const blockHeight = clamp((height / docHeight) * contentHeight, 3, Math.max(3, contentHeight - blockTop));
+      const blockTop = clamp(
+        (top / docHeight) * contentHeight,
+        0,
+        Math.max(0, contentHeight - 3),
+      );
+      const blockHeight = clamp(
+        (height / docHeight) * contentHeight,
+        3,
+        Math.max(3, contentHeight - blockTop),
+      );
       block.style.top = `${blockTop}px`;
       block.style.height = `${blockHeight}px`;
       state.minimapContent.appendChild(block);
     });
 
-    const rawViewportHeight = (viewHeight / docHeight) * Math.max(0, trackHeight - 4);
-    const viewportHeight = Math.min(Math.max(24, rawViewportHeight), Math.max(24, trackHeight - 4));
+    const rawViewportHeight = (viewHeight / docHeight) *
+      Math.max(0, trackHeight - 4);
+    const viewportHeight = Math.min(
+      Math.max(24, rawViewportHeight),
+      Math.max(24, trackHeight - 4),
+    );
     const maxScroll = Math.max(0, docHeight - viewHeight);
     const availableTrack = Math.max(0, trackHeight - 4 - viewportHeight);
-    const viewportTop = maxScroll > 0 ? 2 + (window.scrollY / maxScroll) * availableTrack : 2;
+    const viewportTop = maxScroll > 0
+      ? 2 + (window.scrollY / maxScroll) * availableTrack
+      : 2;
     state.minimapViewport.style.top = `${viewportTop}px`;
     state.minimapViewport.style.height = `${viewportHeight}px`;
     state.minimapTrack.style.opacity = messages.length ? "1" : "0.45";
@@ -188,7 +219,8 @@
     let working = html;
     values.forEach(([pattern, tokenClass]) => {
       working = working.replace(pattern, (match) => {
-        const index = state._tokens.push(`<span class="${tokenClass}">${match}</span>`) - 1;
+        const index =
+          state._tokens.push(`<span class="${tokenClass}">${match}</span>`) - 1;
         return `@@TOKEN${index}@@`;
       });
     });
@@ -206,20 +238,35 @@
         [/(&quot;.*?&quot;|&#39;.*?&#39;)/g, "tok-string"],
         [/\b(\d+(?:\.\d+)?)\b/g, "tok-number"],
       ]);
-      html = html.replace(/\b(def|class|return|if|elif|else|try|except|raise|for|while|with|import|from|as|pass|yield|async|await|None|True|False)\b/g, '<span class="tok-keyword">$1</span>');
-    } else if (lang === "json" || lang === "javascript" || lang === "js" || lang === "typescript" || lang === "ts") {
+      html = html.replace(
+        /\b(def|class|return|if|elif|else|try|except|raise|for|while|with|import|from|as|pass|yield|async|await|None|True|False)\b/g,
+        '<span class="tok-keyword">$1</span>',
+      );
+    } else if (
+      lang === "json" || lang === "javascript" || lang === "js" ||
+      lang === "typescript" || lang === "ts"
+    ) {
       html = stash(html, "js", [
         [/(&quot;.*?&quot;)/g, "tok-string"],
         [/\b(\d+(?:\.\d+)?)\b/g, "tok-number"],
       ]);
-      html = html.replace(/\b(const|let|var|function|return|if|else|true|false|null|undefined)\b/g, '<span class="tok-keyword">$1</span>');
+      html = html.replace(
+        /\b(const|let|var|function|return|if|else|true|false|null|undefined)\b/g,
+        '<span class="tok-keyword">$1</span>',
+      );
     } else if (lang === "bash" || lang === "sh" || lang === "shell") {
       html = stash(html, "bash", [
         [/(#[^\n]*)/g, "tok-comment"],
         [/(&quot;.*?&quot;|&#39;.*?&#39;)/g, "tok-string"],
       ]);
-      html = html.replace(/\b(if|then|else|fi|for|do|done|case|esac|export|function)\b/g, '<span class="tok-keyword">$1</span>');
-      html = html.replace(/\b(cat|grep|rg|sed|awk|curl|python3|git|npm|pip|make)\b/g, '<span class="tok-builtin">$1</span>');
+      html = html.replace(
+        /\b(if|then|else|fi|for|do|done|case|esac|export|function)\b/g,
+        '<span class="tok-keyword">$1</span>',
+      );
+      html = html.replace(
+        /\b(cat|grep|rg|sed|awk|curl|python3|git|npm|pip|make)\b/g,
+        '<span class="tok-builtin">$1</span>',
+      );
     } else {
       html = stash(html, "generic", [[/\b(\d+(?:\.\d+)?)\b/g, "tok-number"]]);
     }
@@ -236,16 +283,20 @@
       const button = block.querySelector(".copy-code-button");
       const code = block.querySelector("code");
       const pre = block.querySelector("pre");
-      const language = (block.dataset.language || pre?.dataset.language || "").toLowerCase();
+      const language = (block.dataset.language || pre?.dataset.language || "")
+        .toLowerCase();
 
       if (code && !code.dataset.highlighted) {
-        code.innerHTML = simpleHighlight(code.textContent || "", language);
+        code.innerHTML = simpleHighlight(
+          decodeHtmlEntities(code.textContent || ""),
+          language,
+        );
         code.dataset.highlighted = "true";
       }
 
       if (button && !button.dataset.bound) {
         button.addEventListener("click", () => {
-          const text = code ? code.textContent || "" : "";
+          const text = code ? decodeHtmlEntities(code.textContent || "") : "";
           if (state.bridge && typeof state.bridge.copyCode === "function") {
             state.bridge.copyCode(text);
           } else if (navigator.clipboard) {
@@ -277,7 +328,8 @@
     const timestamp = article.querySelector(".message-timestamp");
     const body = article.querySelector(".message-body");
 
-    role.textContent = (message.display_role || "").trim() || formatRole(message.role);
+    role.textContent = (message.display_role || "").trim() ||
+      formatRole(message.role);
     status.textContent = message.status || "complete";
     timestamp.textContent = formatMetaLine(message);
     body.innerHTML = message.html || "";
@@ -310,7 +362,10 @@
   function setToolMessagesVisible(visible) {
     state.showToolMessages = Boolean(visible);
     state.messageNodes.forEach((article) => {
-      if (article.classList.contains("tool") || article.classList.contains("tool-message")) {
+      if (
+        article.classList.contains("tool") ||
+        article.classList.contains("tool-message")
+      ) {
         article.classList.toggle("tool-hidden", !state.showToolMessages);
       }
     });
@@ -324,7 +379,9 @@
     }
     event.preventDefault();
     const url = link.getAttribute("href");
-    if (state.bridge && typeof state.bridge.openExternalLink === "function" && url) {
+    if (
+      state.bridge && typeof state.bridge.openExternalLink === "function" && url
+    ) {
       state.bridge.openExternalLink(url);
     } else if (url) {
       window.open(url, "_blank");

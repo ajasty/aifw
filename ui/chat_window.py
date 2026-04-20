@@ -467,7 +467,7 @@ class ChatWindow(QMainWindow):
         self._schedule_geometry_save()
 
     def _load_transcript_shell(self) -> None:
-        render_dir = Path(__file__).resolve().parents[1] / "render"
+        render_dir = Path(__file__).resolve().parent / "render"
         template_path = render_dir / "chat_template.html"
         if not template_path.exists():
             self._transcript_view.setHtml("<html><body><h2>Transcript assets are missing.</h2></body></html>")

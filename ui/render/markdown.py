@@ -76,7 +76,7 @@ def _consume_code_block(lines: list[str], start_index: int, language: str) -> tu
             break
         code_lines.append(lines[index])
         index += 1
-    code = "\n".join(code_lines)
+    code = html.unescape("\n".join(code_lines))
     language_label = html.escape(language.strip() or "text")
     escaped = html.escape(code)
     block = f"""
@@ -186,7 +186,7 @@ def _render_inline(text: str) -> str:
         placeholders.append(raw)
         return f"@@INLINE{len(placeholders) - 1}@@"
 
-    working = INLINE_CODE_RE.sub(lambda match: stash(f"<code>{html.escape(match.group(1))}</code>"), text)
+    working = INLINE_CODE_RE.sub(lambda match: stash(f"<code>{html.escape(html.unescape(match.group(1)))}</code>"), text)
     escaped = html.escape(working)
     escaped = LINK_RE.sub(
         lambda match: (

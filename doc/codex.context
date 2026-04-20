@@ -136,6 +136,11 @@ Project Layout
 Core Data Model
 ---------------
 The DB is now the source of truth for:
+- `users`
+- `access_groups`
+- `access_group_users`
+- `access_group_groups`
+- `access_group_rights`
 - `projects`
 - `tree_nodes`
 - `conversations`
@@ -147,11 +152,29 @@ The DB is now the source of truth for:
 - `tool_requests`
 
 Current table roles:
+- `users`
+  - backend login identities
+  - includes `access_group_ids_json`, a JSON array of direct group IDs reserved
+    for the group-membership rollout
+- `access_groups`
+  - named access-control groups
+  - schema-only groundwork; no runtime permission enforcement yet
+- `access_group_users`
+  - normalized direct user-to-group memberships
+- `access_group_groups`
+  - normalized group-to-group memberships for hierarchical groups
+- `access_group_rights`
+  - rights grants from one group to another target group
+  - supported rights are `visibility`, `browse`, `join`, `write`, `admin`,
+    `moderate`, and `ownership`
 - `projects`
   - per-project defaults and archive state
+  - includes nullable `access_group_id` for future project-level rights
 - `tree_nodes`
   - workspace hierarchy for project/category/conversation nodes
   - category settings still live in `metadata_json`
+  - includes nullable `access_group_id`; category rows use this for future
+    category-level rights
 - `conversations`
   - local conversation identity and base override settings
 - `agents`
@@ -170,6 +193,14 @@ Current table roles:
   - durable remote executor work items
 
 Important model details:
+- Access group schema
+  - added as a persistence foundation only
+  - groups can contain users and other groups
+  - projects and categories can point at a group through nullable
+    `access_group_id`
+  - users also have `access_group_ids_json` as a row-local group array
+  - repositories, serializers, UI, and authorization checks do not yet enforce
+    or expose these rights as a complete feature
 - `Agent`
   - global template with `name`, `description`, `model`,
     `response_profile`, `reasoning_effort`, `instruction_text`,
@@ -868,6 +899,8 @@ Known Practical Limitations
   the service/backend layers
 - some older files and fields remain for compatibility, even if the runtime now
   goes through newer abstractions
+- access groups and rights are schema-only groundwork right now; there is no
+  rights enforcement, management UI, or complete protocol surface yet
 - per-agent-instance override UI is not built yet
 - the roster model currently supports one active speaker at a time; there is no
   autonomous multi-agent roundtable loop built into the visible conversation
@@ -907,6 +940,7 @@ From repo root:
 
 Typical smoke-test targets:
 - old DB migration into the current schema
+- access-group schema creation/migration, including `users.access_group_ids_json`
 - effective config resolution with project/category/conversation/agent layers
 - per-agent OpenAI thread reuse vs forced local rebuild after agent switches
 - conversation snapshot contents, especially `token_usage`

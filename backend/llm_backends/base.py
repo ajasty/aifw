@@ -7,7 +7,7 @@ from typing import Any, Callable, Iterable, Literal, Protocol
 from executors.tool_support import ProviderFunctionTool
 
 
-ProviderKind = Literal["openai", "ollama", "external", "vllm"]
+ProviderKind = Literal["openai", "ollama", "external", "vllm", "claude"]
 
 
 class LLMProviderError(RuntimeError):

@@ -22,6 +22,7 @@ The codebase is now split into clearer internal pieces:
 The backend LLM connector is now modular. It can speak to either:
 
 - OpenAI Responses
+- Claude Messages
 - Ollama `/api/chat`
 - vLLM `/v1/chat/completions`
 
@@ -37,6 +38,7 @@ The desktop app now talks to that backend server by default. On launch it will:
 - `PyQt6`
 - `PyQt6-WebEngine`
 - `openai`
+- `anthropic`
 
 ## Run
 
@@ -86,6 +88,7 @@ provider:
     ollama: true
     external: false
     vllm: false
+    claude: false
   ollama:
     base_url: "http://127.0.0.1:11434"
   external:
@@ -95,13 +98,17 @@ provider:
     base_url: "http://127.0.0.1:8000"
     tool_format: "auto"
     extra_body_json: "{\"top_k\": 40}"
+  claude:
+    api_key: ""
+    max_tokens: 8192
 ```
 
 When multiple providers are enabled, use explicit model names such as
 `openai:gpt-5`, `ollama:qwen3:8b`, or
-`vllm:meta-llama/Llama-3.1-8B-Instruct` for agents or defaults that should
-target a specific backend. Unqualified model names continue to use the
-configured default provider.
+`vllm:meta-llama/Llama-3.1-8B-Instruct`, or
+`claude:claude-sonnet-4-6` for agents or defaults that should target a
+specific backend. Unqualified model names continue to use the configured
+default provider.
 
 For external providers, `provider.external.tool_format` can be set to
 `openai_harmony` to enable Harmony-style tool calling for `gpt-oss`-style
@@ -115,6 +122,10 @@ For vLLM, `provider.vllm.tool_format` accepts `auto`, `native`,
 `provider.vllm.extra_body_json` is merged into each `/v1/chat/completions`
 request so you can pass vLLM-specific options such as guided decoding or
 sampling parameters.
+
+For Claude, set `ANTHROPIC_API_KEY` or `provider.claude.api_key`. The Claude
+provider uses the Messages API, Anthropic's native tool-use blocks for backend
+executor tools, and adaptive/extended thinking for non-tool-loop requests.
 
 ## Run The Backend JSON Server
 
@@ -176,10 +187,27 @@ Protocol notes:
 - hierarchical browse call: `workspace.list` with `{"path": "/"}` or `{"path": "Project / Category"}`
 - event shape: `{"type": "event", "event": "...", "data": {...}}`
 
+## Run The Web UI
+
+The React browser client lives in the `web` submodule and talks directly to the
+same backend JSON server used by Qt and other clients.
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+Open the Vite URL and connect to the backend host and port, usually
+`127.0.0.1:8765`.
+
 Provider notes:
 
 - OpenAI supports remote response threading, response retrieval, web search, and
   org usage metrics.
+- Claude uses the Anthropic Messages API. It supports streaming text, usage
+  metrics, native tool-use calls for backend executor tools, and extended
+  or adaptive thinking, but not OpenAI-style response retrieval.
 - Ollama currently uses full local transcript replay on each send and does not
   support remote response threading or org usage metrics.
 - When `OLLAMA_API_KEY` or `--ollama-api-key` is configured, the Ollama backend
