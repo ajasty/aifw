@@ -1,0 +1,81 @@
+{
+  "name": "aifw-vscode-poc",
+  "displayName": "AIFW VS Code POC",
+  "description": "Proof-of-concept VS Code chat client for the AIFW backend.",
+  "version": "0.0.1",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.88.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:aifw.openChat",
+    "onCommand:aifw.restartBuildExecutor",
+    "onCommand:aifw.stopBuildExecutor"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "aifw.openChat",
+        "title": "AIFW: Open Chat"
+      },
+      {
+        "command": "aifw.restartBuildExecutor",
+        "title": "AIFW: Restart Build Executor"
+      },
+      {
+        "command": "aifw.stopBuildExecutor",
+        "title": "AIFW: Stop Build Executor"
+      }
+    ],
+    "configuration": {
+      "title": "AIFW",
+      "properties": {
+        "aifw.backendHost": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Backend host for the AIFW JSON server."
+        },
+        "aifw.backendPort": {
+          "type": "number",
+          "default": 8765,
+          "description": "Backend port for the AIFW JSON server."
+        },
+        "aifw.preferWebSocket": {
+          "type": "boolean",
+          "default": true,
+          "description": "Try the WebSocket transport before falling back to HTTP long polling."
+        },
+        "aifw.autoStartBuildExecutor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start a build-enabled file executor for the current VS Code workspace folder after joining a chat."
+        },
+        "aifw.executorRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional root directory for the VS Code build executor. Empty means the first open workspace folder."
+        },
+        "aifw.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python executable used to launch the bundled file executor."
+        },
+        "aifw.executorLogin": {
+          "type": "string",
+          "default": "",
+          "description": "Optional backend login name for the build executor connection."
+        },
+        "aifw.executorPassword": {
+          "type": "string",
+          "default": "",
+          "description": "Optional backend password for the build executor connection. This POC stores it in VS Code settings if used."
+        }
+      }
+    }
+  }
+}
