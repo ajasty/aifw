@@ -229,6 +229,13 @@ class RemoteWorkspaceService:
         payload = self._connection.request("workspace.list", {"path": path})
         return workspace_browse_result_from_dict(payload)
 
+    def list_node_children(self, node_id: object) -> list[TreeNode]:
+        payload = self._connection.request("workspace.list_node_children", {"node_id": node_id})
+        return [tree_node_from_dict(item) for item in payload.get("tree_nodes", [])]
+
+    def read_file(self, node_id: object, *, max_bytes: int = 65536) -> dict[str, object]:
+        return self._connection.request("workspace.read_file", {"node_id": node_id, "max_bytes": max_bytes})
+
     def get_state_token(self) -> str:
         payload = self._connection.request("workspace.get_state_token")
         return str(payload.get("token") or "")
@@ -258,6 +265,29 @@ class RemoteWorkspaceService:
         payload = self._connection.request(
             "workspace.create_category",
             {"selected_node_id": selected_node_id, **kwargs},
+        )
+        return tree_node_from_dict(dict(payload["node"]))
+
+    def create_remote_alias(
+        self,
+        parent_node_id: object,
+        *,
+        title: str,
+        host: str,
+        port: int,
+        remote_node_id: str = "/",
+        label: str = "",
+    ) -> TreeNode:
+        payload = self._connection.request(
+            "workspace.create_remote_alias",
+            {
+                "parent_node_id": parent_node_id,
+                "title": title,
+                "host": host,
+                "port": port,
+                "remote_node_id": remote_node_id,
+                "label": label,
+            },
         )
         return tree_node_from_dict(dict(payload["node"]))
 

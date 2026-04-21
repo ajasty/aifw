@@ -189,15 +189,31 @@ Protocol notes:
 
 ## Workspace Tree Model
 
-The visible workspace is a tree of root categories, child categories, and
-conversations. The database still has a `projects` table and the protocol still
-has project-shaped payloads for compatibility, but ordinary clients should treat
-the single hidden `top` project as the workspace root.
+The visible workspace is a tree of root categories, child categories, remote
+aliases, conversations, and files. The database still has a `projects` table and
+the protocol still has project-shaped payloads for compatibility, but ordinary
+clients should treat the single hidden `top` project as the workspace root.
 
-The legacy-named `workspace.create_project` RPC now creates a root category
-under `top` and returns that category as `root_node`. Workspace-wide defaults,
-formerly described as global defaults, are stored on the hidden `top` project
-and inherited by categories and conversations unless they override them.
+Use `workspace.create_category` with `parent`, `parent_node_id`, or
+`selected_node_id` set to `0` to create a root category under `top`. The
+legacy-named `workspace.create_project` RPC remains as a compatibility shim.
+Workspace-wide defaults, formerly described as global defaults, are stored on
+the hidden `top` project and inherited by categories and conversations unless
+they override them.
+
+Remote aliases are read-only graft points to another backend tree. A trivial
+directory connector is available for testing:
+
+```bash
+python3 -m connectors.directory_connector /path/to/folder --port 9100
+```
+
+Create a remote alias node in the UI, or call `workspace.create_remote_alias`
+with host `127.0.0.1`, port `9100`, and remote node `/`. Mounted directories
+load their direct children first; clients can lazily call
+`workspace.list_node_children` as folders are expanded, and `workspace.read_file`
+returns read-only connector file contents for previews. Qt and web expose a
+folder refresh action for mounted remote folders.
 
 ## Run The Web UI
 

@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS tree_nodes (
     project_id INTEGER NOT NULL,
     parent_id INTEGER NULL,
     access_group_id INTEGER NULL,
-    node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation')),
+    node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file')),
     title TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',

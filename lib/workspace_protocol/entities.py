@@ -7,7 +7,7 @@ from typing import Any, Literal
 ToolRequestStatus = Literal["pending", "claimed", "complete", "error", "timed_out", "cancelled"]
 MessageRole = Literal["system", "user", "assistant", "tool"]
 MessageStatus = Literal["complete", "streaming", "error"]
-NodeType = Literal["project", "category", "conversation"]
+NodeType = Literal["project", "category", "conversation", "remote_alias", "file"]
 NodeId = int | str
 UserRole = Literal["admin", "executor", "guest", "user"]
 ConversationSummaryStatus = Literal["complete", "error"]

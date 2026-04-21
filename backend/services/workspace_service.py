@@ -25,7 +25,16 @@ from backend.services.workspace_access import (
     user_owns_personal_project,
 )
 from lib.local_aliases import LOCAL_ALIAS_METADATA_KEY, local_alias_metadata
+from lib.node_refs import (
+    NodeRef,
+    backend_authority,
+    format_node_ref,
+    parse_node_ref,
+    qualify_node_id,
+)
 from lib.remote_aliases import REMOTE_ALIAS_METADATA_KEY, remote_alias_metadata
+from lib.runtime_config import BACKEND_CONNECT_TIMEOUT_SECONDS
+from lib.workspace_protocol.codec import workspace_browse_result_from_dict
 from lib.workspace_protocol.contracts import (
     CategoryDropOptions,
     CategorySummary,
@@ -36,6 +45,10 @@ from lib.workspace_protocol.contracts import (
     WorkspaceSnapshot,
 )
 from lib.workspace_protocol.entities import RemoteAlias
+from lib.workspace_transport.http_common import HTTPWorkspaceClientCore
+
+
+REMOTE_ALIAS_LOAD_TIMEOUT_SECONDS = max(3.0, BACKEND_CONNECT_TIMEOUT_SECONDS * 2)
 
 
 class WorkspaceService:
@@ -63,6 +76,7 @@ class WorkspaceService:
 
     def load_workspace(self) -> WorkspaceSnapshot:
         projects, tree_nodes = self._visible_workspace(ensure_personal_project=True)
+        tree_nodes = self._tree_nodes_with_remote_alias_mounts(tree_nodes)
         active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
@@ -253,7 +267,11 @@ class WorkspaceService:
         can_read_parent_memories: bool = True,
         additional_metadata: dict[str, Any] | None = None,
     ) -> TreeNode:
-        parent_node = self._require_container_node(selected_node_id)
+        parent_node = (
+            self._require_root_category_parent()
+            if self._is_root_parent_id(selected_node_id)
+            else self._require_container_node(selected_node_id)
+        )
         settings = CategorySettings(
             description=description.strip(),
             default_model=default_model,
@@ -271,6 +289,38 @@ class WorkspaceService:
             node_type="category",
             title=title.strip() or "New Category",
             metadata_json=settings.to_metadata_json(),
+        )
+
+    def create_remote_alias(
+        self,
+        parent_node_id: int,
+        *,
+        title: str,
+        host: str,
+        port: int,
+        remote_node_id: str = "/",
+        label: str = "",
+    ) -> TreeNode:
+        parent_node = (
+            self._require_root_category_parent()
+            if self._is_root_parent_id(parent_node_id)
+            else self._require_container_node(parent_node_id)
+        )
+        metadata = {
+            REMOTE_ALIAS_METADATA_KEY: remote_alias_metadata(
+                host,
+                port,
+                remote_node_id,
+                label or title,
+            ),
+            "read_only": True,
+        }
+        return self._tree_repository.create(
+            project_id=parent_node.project_id,
+            parent_id=parent_node.id,
+            node_type="remote_alias",
+            title=title.strip() or label.strip() or f"{host}:{port}",
+            metadata_json=metadata,
         )
 
     def create_local_alias(self, parent_node_id: int, target_node_id: int, *, title: str | None = None) -> TreeNode:
@@ -551,6 +601,7 @@ class WorkspaceService:
     def list_channels(self, path: str | None = None) -> WorkspaceBrowseResult:
         requested_path = str(path or "/").strip() or "/"
         _, tree_nodes = self._visible_workspace(ensure_personal_project=True)
+        tree_nodes = self._tree_nodes_with_remote_alias_mounts(tree_nodes)
         active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
@@ -599,34 +650,225 @@ class WorkspaceService:
             container_label="/",
         )
         for segment in segments[1:]:
-            if current.node_type not in {"project", "category"}:
-                raise LookupError(f"Path '{requested_path}' cannot descend into conversation '{current.title}'.")
+            if current.node_type not in {"project", "category", "remote_alias"}:
+                raise LookupError(f"Path '{requested_path}' cannot descend into '{current.title}'.")
             container_path = self._format_tree_path(self.get_node_path(current.id))
+            if not container_path:
+                container_path = str(current.metadata_json.get("path") or current.title)
+            children = children_by_parent.get(current.id, [])
+            if self._should_fetch_remote_children_for_browse(current, children):
+                children = self.list_node_children(current.id)
+                children_by_parent[current.id] = children
             current = self._resolve_named_child(
                 segment,
-                children_by_parent.get(current.id, []),
+                children,
                 full_path=requested_path,
                 container_label=container_path,
             )
 
         entries: list[WorkspaceBrowseEntry] = []
-        if current.node_type in {"project", "category"}:
+        if current.node_type in {"project", "category", "remote_alias"}:
+            child_nodes = children_by_parent.get(current.id, [])
+            if self._should_fetch_remote_children_for_browse(current, child_nodes):
+                child_nodes = self.list_node_children(current.id)
+                children_by_parent[current.id] = child_nodes
             entries = [
                 self._make_browse_entry(
                     node,
                     child_count=len(children_by_parent.get(node.id, [])),
                     conversation=conversations_by_tree_node.get(node.id),
                 )
-                for node in children_by_parent.get(current.id, [])
+                for node in child_nodes
             ]
 
+        resolved_path = self._format_tree_path(self.get_node_path(current.id))
+        if not resolved_path:
+            resolved_path = str(current.metadata_json.get("path") or current.title)
         return WorkspaceBrowseResult(
             requested_path=requested_path,
-            resolved_path=self._format_tree_path(self.get_node_path(current.id)),
+            resolved_path=resolved_path,
             current_node_id=current.id,
             current_node_type=current.node_type,
             entries=entries,
         )
+
+    @staticmethod
+    def _should_fetch_remote_children_for_browse(node: TreeNode, children: list[TreeNode]) -> bool:
+        if node.remote_alias is not None:
+            return not children
+        if node.node_type != "category":
+            return False
+        if not (node.metadata_json.get("connector") or node.metadata_json.get("remote_authority")):
+            return False
+        try:
+            expected = int(node.metadata_json.get("remote_child_count") or 0)
+        except (TypeError, ValueError):
+            expected = 0
+        return expected > len(children)
+
+    def list_node_children(self, node_id: object) -> list[TreeNode]:
+        local_node = self.get_node(node_id) if isinstance(node_id, int) else None
+        if local_node is not None and local_node.remote_alias is not None:
+            return self._list_remote_alias_children(local_node, local_node.remote_alias)
+        if local_node is not None:
+            _, tree_nodes = self._visible_workspace(ensure_personal_project=False)
+            children = [node for node in tree_nodes if node.parent_id == local_node.id]
+            return sorted(children, key=self._browse_sort_key)
+        ref = parse_node_ref(node_id)
+        mount_node, alias = self._remote_alias_context_for_ref(ref)
+        return self._list_remote_ref_children(mount_node, alias, ref)
+
+    def read_file(self, node_id: object, *, max_bytes: int = 65536) -> dict[str, object]:
+        if isinstance(node_id, int):
+            node = self.get_node(node_id)
+            if node is None:
+                raise LookupError(f"Tree node {node_id} was not found")
+            raise ValueError("Local file nodes do not have a file reader yet.")
+        ref = parse_node_ref(node_id)
+        _mount_node, alias = self._remote_alias_context_for_ref(ref)
+        return self._remote_request(
+            alias,
+            "workspace.read_file",
+            {"node_id": format_node_ref(ref.authority, ref.node_id), "max_bytes": int(max_bytes)},
+        )
+
+    def _tree_nodes_with_remote_alias_mounts(self, tree_nodes: list[TreeNode]) -> list[TreeNode]:
+        nodes = list(tree_nodes)
+        for alias_node in list(tree_nodes):
+            if alias_node.remote_alias is None:
+                continue
+            try:
+                nodes.extend(self._list_remote_alias_children(alias_node, alias_node.remote_alias))
+            except Exception as exc:
+                self._set_remote_alias_error(alias_node, str(exc))
+                continue
+            self._set_remote_alias_error(alias_node, "")
+        return nodes
+
+    def _list_remote_alias_children(self, alias_node: TreeNode, alias: RemoteAlias) -> list[TreeNode]:
+        remote_authority = backend_authority(alias.host, alias.port)
+        params = (
+            {"path": "/"}
+            if alias.path in {"", "/"}
+            else {"node_id": format_node_ref(remote_authority, alias.path), "path": alias.path}
+        )
+        payload = self._remote_request(alias, "workspace.list", params)
+        result = workspace_browse_result_from_dict(payload)
+        return self._remote_browse_entries_to_tree_nodes(
+            alias_node=alias_node,
+            alias=alias,
+            parent_id=alias_node.id,
+            entries=result.entries,
+        )
+
+    def _list_remote_ref_children(self, alias_node: TreeNode, alias: RemoteAlias, ref: NodeRef) -> list[TreeNode]:
+        payload = self._remote_request(
+            alias,
+            "workspace.list",
+            {"node_id": format_node_ref(ref.authority, ref.node_id), "path": ref.node_id},
+        )
+        result = workspace_browse_result_from_dict(payload)
+        return self._remote_browse_entries_to_tree_nodes(
+            alias_node=alias_node,
+            alias=alias,
+            parent_id=format_node_ref(ref.authority, ref.node_id),
+            entries=result.entries,
+        )
+
+    def _remote_browse_entries_to_tree_nodes(
+        self,
+        *,
+        alias_node: TreeNode,
+        alias: RemoteAlias,
+        parent_id: object,
+        entries: list[WorkspaceBrowseEntry],
+    ) -> list[TreeNode]:
+        remote_authority = backend_authority(alias.host, alias.port)
+        nodes: list[TreeNode] = []
+        for index, entry in enumerate(entries):
+            node_id = qualify_node_id(entry.node_id, authority=remote_authority)
+            metadata = {
+                "connector": alias.label or f"{alias.host}:{alias.port}",
+                "read_only": True,
+                "path": entry.path,
+                "remote_child_count": int(entry.child_count or 0),
+                "remote_authority": remote_authority,
+            }
+            nodes.append(
+                TreeNode(
+                    id=node_id,
+                    stable_id=f"remote_{remote_authority}_{entry.node_id}",
+                    project_id=alias_node.project_id,
+                    parent_id=parent_id,
+                    node_type=entry.node_type,
+                    title=entry.title,
+                    sort_order=index,
+                    access_group_id=None,
+                    remote_alias=entry.remote_alias,
+                    local_alias=entry.local_alias,
+                    metadata_json=metadata,
+                    created_at="",
+                    updated_at="",
+                )
+            )
+        return nodes
+
+    def _remote_alias_context_for_ref(self, ref: NodeRef) -> tuple[TreeNode, RemoteAlias]:
+        if not ref.authority:
+            raise ValueError(f"NodeRef '{ref.node_id}' does not include a remote backend authority.")
+        _, tree_nodes = self._visible_workspace(ensure_personal_project=False)
+        for node in tree_nodes:
+            alias = node.remote_alias
+            if alias is None:
+                continue
+            if backend_authority(alias.host, alias.port) != ref.authority:
+                continue
+            if self._remote_ref_is_under_alias(ref, alias):
+                return node, alias
+        raise PermissionError(f"Remote node '{format_node_ref(ref.authority, ref.node_id)}' is not mounted here.")
+
+    @staticmethod
+    def _remote_ref_is_under_alias(ref: NodeRef, alias: RemoteAlias) -> bool:
+        mount_path = str(alias.path or "/").strip().lstrip("/")
+        if not mount_path:
+            return True
+        node_path = ref.node_id.strip().lstrip("/")
+        return node_path == mount_path or node_path.startswith(f"{mount_path.rstrip('/')}/")
+
+    def _remote_request(
+        self,
+        alias: RemoteAlias,
+        method: str,
+        params: dict[str, object],
+    ) -> dict[str, object]:
+        client = HTTPWorkspaceClientCore(host=alias.host, port=alias.port)
+        try:
+            return client.request(method, params, timeout=REMOTE_ALIAS_LOAD_TIMEOUT_SECONDS)
+        except RuntimeError as exc:
+            message = str(exc)
+            if "Unknown method: workspace.read_file" in message:
+                raise RuntimeError(
+                    "The connector does not support file previews yet. Restart the directory_connector process "
+                    "so it picks up workspace.read_file."
+                ) from exc
+            raise
+        finally:
+            client.close_session()
+
+    def _set_remote_alias_error(self, node: TreeNode, message: str) -> None:
+        metadata = dict(node.metadata_json)
+        normalized_message = str(message or "").strip()
+        if normalized_message:
+            if metadata.get("remote_alias_error") == normalized_message:
+                return
+            metadata["remote_alias_error"] = normalized_message
+        else:
+            if "remote_alias_error" not in metadata:
+                return
+            metadata.pop("remote_alias_error", None)
+        updated = self._tree_repository.update_metadata(node.id, metadata)
+        node.metadata_json = dict(updated.metadata_json)
+        node.updated_at = updated.updated_at
 
     def get_project_summary(self, project_id: int) -> ProjectSummary:
         project = self.get_project(project_id)
@@ -683,7 +925,7 @@ class WorkspaceService:
         return self._tree_repository.update_metadata(node.id, metadata)
 
     def resolve_remote_alias(self, node_id: int) -> RemoteAlias:
-        node = self._require_personal_node(node_id)
+        node = self._require_node_right(node_id, "browse")
         if node.remote_alias is None:
             raise LookupError(f"Node {node_id} is not a remote alias.")
         return node.remote_alias
@@ -1020,6 +1262,8 @@ class WorkspaceService:
         return tree_node, conversation
 
     def _require_container_node(self, selected_node_id: int, *, resolve_alias: bool = True) -> TreeNode:
+        if self._is_root_parent_id(selected_node_id):
+            return self._require_root_category_parent()
         selected = self.get_node(selected_node_id)
         if selected is None:
             raise LookupError(f"Tree node {selected_node_id} was not found")
@@ -1035,8 +1279,22 @@ class WorkspaceService:
                 parent = self._resolve_local_alias_target(parent)
             self._require_node_right(parent.id, "write")
             return parent
+        if selected.node_type not in {"project", "category"}:
+            raise ValueError("Nodes can only be created under the workspace root or a category.")
         self._require_node_right(selected.id, "write")
         return selected
+
+    def _require_root_category_parent(self) -> TreeNode:
+        _project, top_root = self._ensure_top_project()
+        self._require_node_right(top_root.id, "write")
+        return top_root
+
+    @staticmethod
+    def _is_root_parent_id(value: object) -> bool:
+        try:
+            return int(str(value).strip()) == 0
+        except (TypeError, ValueError):
+            return False
 
     def _resolve_local_alias_target(self, node: TreeNode) -> TreeNode:
         if node.local_alias is None:
@@ -1152,14 +1410,22 @@ class WorkspaceService:
         child_count: int,
         conversation: Conversation | None,
     ) -> WorkspaceBrowseEntry:
+        path = self._format_tree_path(self.get_node_path(node.id))
+        if not path:
+            path = str(node.metadata_json.get("path") or node.title)
+        effective_child_count = child_count
+        try:
+            effective_child_count = max(effective_child_count, int(node.metadata_json.get("remote_child_count") or 0))
+        except (TypeError, ValueError):
+            pass
         return WorkspaceBrowseEntry(
             node_id=node.id,
             project_id=node.project_id,
             node_type=node.node_type,
             title=node.title,
-            path=self._format_tree_path(self.get_node_path(node.id)),
-            is_container=node.node_type in {"project", "category"},
-            child_count=child_count if node.node_type in {"project", "category"} else 0,
+            path=path,
+            is_container=node.node_type in {"project", "category", "remote_alias"},
+            child_count=effective_child_count if node.node_type in {"project", "category", "remote_alias"} else 0,
             conversation_id=conversation.id if conversation is not None else None,
             remote_alias=node.remote_alias,
             local_alias=node.local_alias,
@@ -1176,8 +1442,8 @@ class WorkspaceService:
         return " / ".join(node.title for node in path)
 
     @staticmethod
-    def _browse_sort_key(node: TreeNode) -> tuple[int, int, str]:
-        return (int(node.sort_order), int(node.id), node.title.casefold())
+    def _browse_sort_key(node: TreeNode) -> tuple[int, str, str]:
+        return (int(node.sort_order), str(node.id), node.title.casefold())
 
     @staticmethod
     def _resolve_named_child(

@@ -207,6 +207,17 @@ class WorkspaceJSONServer:
             raise ValueError(f"Missing required node parameter: {name}")
         return local_sql_node_id(value, expected_authority=self.node_authority)
 
+    def _node_or_ref_param(self, params: dict[str, object], name: str) -> object:
+        value = params.get(name)
+        if value is None:
+            raise ValueError(f"Missing required node parameter: {name}")
+        try:
+            return local_sql_node_id(value, expected_authority=self.node_authority)
+        except ValueError as exc:
+            if "/" in str(value):
+                return value
+            raise exc
+
     def _optional_node_param(self, value: object) -> int | None:
         return maybe_local_sql_node_id(value, expected_authority=self.node_authority)
 
@@ -931,6 +942,21 @@ class WorkspaceJSONServer:
                     self.backend.workspace_service.list_channels(str(params.get("path") or "/")),
                     node_authority=self.node_authority,
                 )
+            if method == "workspace.list_node_children":
+                children = self.backend.workspace_service.list_node_children(
+                    self._node_or_ref_param(params, "node_id")
+                )
+                return {
+                    "tree_nodes": [
+                        serialize_tree_node(node, node_authority=self.node_authority)
+                        for node in children
+                    ]
+                }
+            if method == "workspace.read_file":
+                return self.backend.workspace_service.read_file(
+                    self._node_or_ref_param(params, "node_id"),
+                    max_bytes=int(params.get("max_bytes") or 65536),
+                )
             if method == "workspace.get_state_token":
                 return {"token": self.backend.workspace_service.get_state_token()}
             if method == "workspace.get_node":
@@ -1012,6 +1038,8 @@ class WorkspaceJSONServer:
                 return self._workspace_update_project(params)
             if method == "workspace.create_category":
                 return self._workspace_create_category(params)
+            if method == "workspace.create_remote_alias":
+                return self._workspace_create_remote_alias(params)
             if method == "workspace.create_local_alias":
                 return self._workspace_create_local_alias(params)
             if method == "workspace.update_category_settings":
@@ -1382,8 +1410,13 @@ class WorkspaceJSONServer:
         }
 
     def _workspace_create_category(self, params: dict[str, object]) -> dict[str, object]:
+        selected_node_id = (
+            params.get("selected_node_id")
+            if params.get("selected_node_id") is not None
+            else params.get("parent_node_id", params.get("parent", 0))
+        )
         node = self.backend.workspace_service.create_category(
-            self._node_param(params, "selected_node_id"),
+            local_sql_node_id(selected_node_id, expected_authority=self.node_authority),
             title=_require_str(params, "title"),
             description=str(params.get("description") or ""),
             default_model=_optional_str(params.get("default_model")),
@@ -1395,6 +1428,26 @@ class WorkspaceJSONServer:
             can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
         )
         self.broadcast_event("workspace.changed", {"reason": "category_created", "project_id": node.project_id, "node_id": node.id})
+        return {"node": self._serialize_node(node)}
+
+    def _workspace_create_remote_alias(self, params: dict[str, object]) -> dict[str, object]:
+        parent_node_id = (
+            params.get("parent_node_id")
+            if params.get("parent_node_id") is not None
+            else params.get("selected_node_id", params.get("parent", 0))
+        )
+        node = self.backend.workspace_service.create_remote_alias(
+            local_sql_node_id(parent_node_id, expected_authority=self.node_authority),
+            title=_require_str(params, "title"),
+            host=_require_str(params, "host"),
+            port=_require_int(params, "port"),
+            remote_node_id=str(params.get("remote_node_id") or params.get("path") or "/"),
+            label=str(params.get("label") or ""),
+        )
+        self.broadcast_event(
+            "workspace.changed",
+            {"reason": "remote_alias_created", "project_id": node.project_id, "node_id": node.id},
+        )
         return {"node": self._serialize_node(node)}
 
     def _workspace_update_category(self, params: dict[str, object]) -> dict[str, object]:

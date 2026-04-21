@@ -54,9 +54,15 @@ Current implementation note:
   `TreeNode` protocol payload.
 - Existing integer `tree_nodes.id` values remain the local database/RPC IDs
   until the rest of the hierarchy model is implemented.
-- Lazy remote aliases currently live in `tree_nodes.metadata_json` under
-  `remote_alias`; resolving one returns the remote backend host, port, and path
-  for the UI to mount on demand.
+- Remote aliases are first-class `tree_nodes` with `node_type = 'remote_alias'`
+  and endpoint metadata under `metadata_json["remote_alias"]`; resolving one
+  returns the remote backend host, port, and path for the UI to mount on demand.
+  Mount failures can be recorded in `remote_alias_error`, `last_error`, or
+  `error` metadata for clients to show in the alias preview.
+- Connector backends can also produce read-only `file` nodes.
+  The local backend proxies mounted connector browsing and file previews through
+  `workspace.list_node_children` and `workspace.read_file`; those remote nodes
+  are not persisted in local SQL.
 
 ### `graph_actors`
 

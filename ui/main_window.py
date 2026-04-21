@@ -29,6 +29,7 @@ from ui.dialogs.category_settings_dialog import CategorySettingsDialog
 from ui.dialogs.conversation_settings_dialog import ConversationSettingsDialog
 from ui.dialogs.move_node_dialog import MoveNodeDialog
 from ui.dialogs.project_dialog import ProjectDialog
+from ui.dialogs.remote_alias_dialog import RemoteAliasDialog
 from ui.dialogs.settings_dialog import SettingsDialog
 from ui.tree_model import WorkspaceTreeModel
 
@@ -66,7 +67,7 @@ class MainWindow(QMainWindow):
         self._tree_view.doubleClicked.connect(self._open_conversation_from_index)
         self._tree_view.customContextMenuRequested.connect(self._open_tree_context_menu)
         self._tree_view.selectionModel().selectionChanged.connect(lambda *_: self._on_selection_changed())
-        self._tree_view.expanded.connect(lambda _: self._save_tree_state())
+        self._tree_view.expanded.connect(self._on_tree_expanded)
         self._tree_view.collapsed.connect(lambda _: self._save_tree_state())
         self._tree_model.categoryDropped.connect(self._handle_category_drop)
 
@@ -86,6 +87,10 @@ class MainWindow(QMainWindow):
         self._preview_category_settings_button.clicked.connect(self._open_category_settings)
         self._preview_new_category_button = QPushButton("New Category")
         self._preview_new_category_button.clicked.connect(self._create_category)
+        self._preview_new_remote_alias_button = QPushButton("New Remote Alias")
+        self._preview_new_remote_alias_button.clicked.connect(self._create_remote_alias)
+        self._preview_refresh_folder_button = QPushButton("Refresh Folder")
+        self._preview_refresh_folder_button.clicked.connect(self._refresh_selected_remote_folder)
         self._preview_move_button = QPushButton("Move")
         self._preview_move_button.clicked.connect(self._move_selected)
         self._preview_open_chat_button = QPushButton("Open Chat")
@@ -101,6 +106,8 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self._preview_project_settings_button)
         action_row.addWidget(self._preview_category_settings_button)
         action_row.addWidget(self._preview_new_category_button)
+        action_row.addWidget(self._preview_new_remote_alias_button)
+        action_row.addWidget(self._preview_refresh_folder_button)
         action_row.addWidget(self._preview_move_button)
         action_row.addWidget(self._preview_open_chat_button)
         action_row.addWidget(self._preview_conversation_settings_button)
@@ -203,7 +210,7 @@ class MainWindow(QMainWindow):
                 )
                 self._tree_view.setCurrentIndex(index)
                 self._tree_view.scrollTo(index)
-                self._show_preview(selected_node_id)
+                self._show_preview(selected_node_id, fallback_node=self._tree_model.node_from_index(index))
                 self._sync_action_state()
                 return
         self._preview.setHtml(self._welcome_html())
@@ -215,6 +222,12 @@ class MainWindow(QMainWindow):
 
         self._new_category_action = QAction("New Category", self)
         self._new_category_action.triggered.connect(self._create_category)
+
+        self._new_remote_alias_action = QAction("New Remote Alias", self)
+        self._new_remote_alias_action.triggered.connect(self._create_remote_alias)
+
+        self._refresh_folder_action = QAction("Refresh Folder", self)
+        self._refresh_folder_action.triggered.connect(self._refresh_selected_remote_folder)
 
         self._new_conversation_action = QAction("New Conversation", self)
         self._new_conversation_action.triggered.connect(self._create_conversation)
@@ -267,7 +280,9 @@ class MainWindow(QMainWindow):
         self._workspace_toolbar.setObjectName("workspace_toolbar")
         self._workspace_toolbar.addAction(self._new_project_action)
         self._workspace_toolbar.addAction(self._new_category_action)
+        self._workspace_toolbar.addAction(self._new_remote_alias_action)
         self._workspace_toolbar.addAction(self._new_conversation_action)
+        self._workspace_toolbar.addAction(self._refresh_folder_action)
         self._workspace_toolbar.addSeparator()
         self._workspace_toolbar.addAction(self._project_settings_action)
         self._workspace_toolbar.addAction(self._category_settings_action)
@@ -305,9 +320,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Root Category Name Required", "Enter a root category name.")
             return
         try:
-            _, root_node = self._services.workspace_service.create_project(
-                dialog.name(),
-                dialog.description(),
+            root_node = self._services.workspace_service.create_category(
+                0,
+                title=dialog.name(),
+                description=dialog.description(),
                 default_model=dialog.default_model(),
                 default_response_profile=dialog.default_response_profile(),
                 default_reasoning_effort=dialog.default_reasoning_effort(),
@@ -359,6 +375,32 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Unable to Create Category", str(exc))
             return
         self.refresh_workspace(selected_node_id=category.id)
+
+    def _create_remote_alias(self) -> None:
+        node = self._current_node()
+        parent_node_id = 0 if node is None else node.id
+        dialog = RemoteAliasDialog(parent=self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        if not dialog.alias_title():
+            QMessageBox.warning(self, "Remote Alias Title Required", "Enter a title for the remote alias.")
+            return
+        if not dialog.host():
+            QMessageBox.warning(self, "Remote Host Required", "Enter the remote backend host.")
+            return
+        try:
+            alias = self._services.workspace_service.create_remote_alias(
+                parent_node_id,
+                title=dialog.alias_title(),
+                host=dialog.host(),
+                port=dialog.port(),
+                remote_node_id=dialog.remote_node_id(),
+                label=dialog.label(),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Create Remote Alias", str(exc))
+            return
+        self.refresh_workspace(selected_node_id=alias.id)
 
     def _create_conversation(self) -> None:
         node = self._current_node()
@@ -582,6 +624,12 @@ class MainWindow(QMainWindow):
             return
         if node.node_type == "conversation":
             self._open_conversation_settings()
+            return
+        if node.node_type == "remote_alias":
+            QMessageBox.information(self, "Remote Alias Selected", "Remote alias editing is not available yet.")
+            return
+        if node.node_type == "file":
+            QMessageBox.information(self, "File Selected", "File nodes are read-only.")
             return
         if node.local_alias is not None:
             QMessageBox.information(self, "Alias Selected", "Aliases use the target category settings.")
@@ -813,13 +861,44 @@ class MainWindow(QMainWindow):
         node = self._current_node()
         self._services.window_state_service.set_selected_tree_node_id(node.id if node else None)
         if node is not None:
-            self._show_preview(node.id)
+            self._show_preview(node.id, fallback_node=node)
         else:
             self._preview.setHtml(self._welcome_html())
         self._sync_action_state()
 
-    def _show_preview(self, node_id: object) -> None:
+    def _on_tree_expanded(self, index) -> None:
+        self._save_tree_state()
+        if not index.isValid() or not self._tree_model.should_fetch_children(index):
+            return
+        node = self._tree_model.node_from_index(index)
+        if node is None:
+            return
+        self._refresh_remote_folder(node, expand=True)
+
+    def _refresh_selected_remote_folder(self) -> None:
+        node = self._current_node()
+        if node is None:
+            return
+        self._refresh_remote_folder(node, expand=True)
+
+    def _refresh_remote_folder(self, node: "TreeNode", *, expand: bool) -> None:
+        try:
+            children = self._services.workspace_service.list_node_children(node.id)
+        except Exception as exc:
+            self._preview.setHtml(f"<p>{html.escape(str(exc))}</p>")
+            return
+        self._tree_model.replace_children(node.id, children)
+        index = self._tree_model.index_for_node_id(node.id)
+        if expand and index.isValid():
+            self._tree_view.expand(index)
+        if self._current_node() is not None and self._current_node().id == node.id:
+            self._show_preview(node.id, fallback_node=self._tree_model.node_from_index(index))
+        self._save_tree_state()
+
+    def _show_preview(self, node_id: object, *, fallback_node: "TreeNode | None" = None) -> None:
         node = self._services.workspace_service.get_node(node_id)
+        if node is None and fallback_node is not None and str(fallback_node.id) == str(node_id):
+            node = fallback_node
         if node is None:
             self._preview.setHtml(self._welcome_html())
             self._sync_action_state()
@@ -834,6 +913,12 @@ class MainWindow(QMainWindow):
                     raise LookupError(f"Conversation for node {node.id} was not found")
                 snapshot = self._services.conversation_service.get_snapshot(conversation.id)
                 self._preview.setHtml(self._conversation_summary_html(snapshot))
+            elif node.node_type == "remote_alias":
+                self._preview.setHtml(self._remote_alias_summary_html(node))
+            elif node.node_type == "file":
+                self._preview.setHtml(self._file_summary_html(node))
+            elif node.node_type == "category" and self._is_remote_tree_node(node):
+                self._preview.setHtml(self._connector_category_summary_html(node))
             elif node.local_alias is not None:
                 self._preview.setHtml(self._local_alias_summary_html(node))
             else:
@@ -849,18 +934,32 @@ class MainWindow(QMainWindow):
         is_project = bool(node and node.node_type == "project")
         is_category = bool(node and node.node_type == "category")
         is_conversation = bool(node and node.node_type == "conversation")
+        is_file = bool(node and node.node_type == "file")
         is_alias = bool(node and node.local_alias is not None)
-        can_contain_children = bool(node and node.node_type in {"project", "category"})
-        can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"})
-        can_move = bool(node and node.node_type in {"category", "conversation"})
+        is_read_only = bool(node and (self._is_remote_tree_node(node) or node.metadata_json.get("read_only")))
+        can_refresh_folder = bool(
+            node
+            and (
+                node.node_type == "remote_alias"
+                or (node.node_type == "category" and self._is_remote_tree_node(node))
+            )
+        )
+        can_contain_children = bool(node and node.node_type in {"project", "category"} and not is_read_only)
+        can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"} and not is_read_only)
+        can_create_remote_alias = node is None or bool(
+            node and node.node_type in {"project", "category", "conversation"} and not is_read_only
+        )
+        can_move = bool(node and node.node_type in {"category", "conversation", "remote_alias", "file"} and not self._is_remote_tree_node(node))
 
         self._new_project_action.setEnabled(True)
         self._new_category_action.setEnabled(can_contain_children or is_conversation)
+        self._new_remote_alias_action.setEnabled(can_create_remote_alias)
+        self._refresh_folder_action.setEnabled(can_refresh_folder)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
         self._category_settings_action.setEnabled(is_category and not is_alias)
         self._conversation_settings_action.setEnabled(is_conversation)
-        self._rename_action.setEnabled(has_node and not is_alias)
+        self._rename_action.setEnabled(has_node and not is_alias and not is_file)
         self._move_action.setEnabled(can_move)
         self._delete_action.setEnabled(has_node and not is_project)
         self._open_action.setEnabled(is_conversation)
@@ -870,6 +969,8 @@ class MainWindow(QMainWindow):
         self._preview_project_settings_button.setVisible(is_project)
         self._preview_category_settings_button.setVisible(is_category and not is_alias)
         self._preview_new_category_button.setVisible(bool(node and node.node_type in {"project", "category"}))
+        self._preview_new_remote_alias_button.setVisible(can_create_remote_alias)
+        self._preview_refresh_folder_button.setVisible(can_refresh_folder)
         self._preview_move_button.setVisible(can_move)
         self._preview_open_chat_button.setVisible(is_conversation)
         self._preview_conversation_settings_button.setVisible(is_conversation)
@@ -882,6 +983,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         if node is None:
             menu.addAction(self._new_project_action)
+            menu.addAction(self._new_remote_alias_action)
             menu.addSeparator()
             menu.addAction(self._show_workspace_toolbar_action)
             menu.addAction(self._agent_editor_action)
@@ -890,15 +992,21 @@ class MainWindow(QMainWindow):
             return
         if node.node_type in {"project", "category"}:
             menu.addAction(self._new_category_action)
+            menu.addAction(self._new_remote_alias_action)
             menu.addAction(self._new_conversation_action)
+            if self._refresh_folder_action.isEnabled():
+                menu.addAction(self._refresh_folder_action)
         elif node.node_type == "conversation":
             menu.addAction(self._open_action)
             menu.addAction(self._conversation_settings_action)
+            menu.addAction(self._new_remote_alias_action)
+        elif self._refresh_folder_action.isEnabled():
+            menu.addAction(self._refresh_folder_action)
         if node.node_type == "project":
             menu.addAction(self._project_settings_action)
         if node.node_type == "category" and node.local_alias is None:
             menu.addAction(self._category_settings_action)
-        if node.node_type in {"category", "conversation"}:
+        if node.node_type in {"category", "conversation", "remote_alias", "file"}:
             menu.addAction(self._move_action)
         menu.addSeparator()
         menu.addAction(self._rename_action)
@@ -912,6 +1020,9 @@ class MainWindow(QMainWindow):
     def _open_preview_context_menu(self, position: QPoint) -> None:
         menu = QMenu(self)
         menu.addAction(self._new_project_action)
+        menu.addAction(self._new_remote_alias_action)
+        if self._refresh_folder_action.isEnabled():
+            menu.addAction(self._refresh_folder_action)
         menu.addSeparator()
         menu.addAction(self._show_workspace_toolbar_action)
         menu.addAction(self._agent_editor_action)
@@ -1270,6 +1381,80 @@ class MainWindow(QMainWindow):
             f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
         )
 
+    def _remote_alias_summary_html(self, node: "TreeNode") -> str:
+        path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(node.id))
+        alias = node.remote_alias
+        if alias is None:
+            return (
+                f"<h2>{html.escape(node.title)}</h2>"
+                f"<p>{self._badge_html('Remote Alias', accent='#0f766e')}</p>"
+                "<p><strong>Status:</strong> Missing remote alias metadata.</p>"
+            )
+        target = f"{alias.host}:{alias.port}{alias.path}"
+        label = alias.label or "Remote backend"
+        error_detail = (
+            node.metadata_json.get("remote_alias_error")
+            or node.metadata_json.get("last_error")
+            or node.metadata_json.get("error")
+            or ""
+        )
+        error_html = ""
+        if str(error_detail).strip():
+            error_html = f"<p><strong>Remote error:</strong> {html.escape(str(error_detail).strip())}</p>"
+        return (
+            f"<h2>{html.escape(node.title)}</h2>"
+            f"<p>{self._badge_html('Remote Alias', accent='#0f766e')} "
+            f"{self._badge_html('Read-only', accent='#6b7280')}</p>"
+            f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+            f"<p><strong>Remote:</strong> {html.escape(target)}</p>"
+            f"<p><strong>Label:</strong> {html.escape(label)}</p>"
+            f"{error_html}"
+            "<p><strong>Permissions:</strong> Local permissions control this graft point. "
+            "The remote backend controls access below it.</p>"
+        )
+
+    def _file_summary_html(self, node: "TreeNode") -> str:
+        if self._is_remote_tree_node(node):
+            path = str(node.metadata_json.get("path") or node.title)
+        else:
+            path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(node.id))
+            if not path:
+                path = str(node.metadata_json.get("path") or node.title)
+        description = str(node.metadata_json.get("description") or "Read-only file node").strip()
+        content_html = ""
+        try:
+            preview = self._services.workspace_service.read_file(node.id, max_bytes=1024 * 1024)
+            content = str(preview.get("content") or "")
+            truncated = bool(preview.get("truncated"))
+            truncated_html = "<p><strong>Preview:</strong> truncated</p>" if truncated else "<p><strong>Preview:</strong></p>"
+            content_html = (
+                f"{truncated_html}"
+                "<pre style='white-space: pre-wrap; font-family: monospace; "
+                "font-size: 12px; line-height: 1.45;'>"
+                f"{html.escape(content)}</pre>"
+            )
+        except Exception as exc:
+            content_html = f"<p><strong>Preview error:</strong> {html.escape(str(exc))}</p>"
+        return (
+            f"<h2>{html.escape(node.title)}</h2>"
+            f"<p>{self._badge_html('File', accent='#64748b')} "
+            f"{self._badge_html('Read-only', accent='#6b7280')}</p>"
+            f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+            f"<p><strong>Status:</strong> {html.escape(description)}</p>"
+            f"{content_html}"
+        )
+
+    def _connector_category_summary_html(self, node: "TreeNode") -> str:
+        path = str(node.metadata_json.get("path") or node.title)
+        connector = str(node.metadata_json.get("connector") or "remote").strip() or "remote"
+        return (
+            f"<h2>{html.escape(node.title)}</h2>"
+            f"<p>{self._badge_html('Category', accent='#0f766e')} "
+            f"{self._badge_html('Read-only', accent='#6b7280')}</p>"
+            f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+            f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"
+        )
+
     def _local_alias_summary_html(self, node: "TreeNode") -> str:
         alias = node.local_alias
         if alias is None:
@@ -1290,6 +1475,10 @@ class MainWindow(QMainWindow):
             f"<p><strong>Copied from:</strong> {html.escape(copied_from)}</p>"
             f"<p><strong>Alias location:</strong> {html.escape(alias_path)}</p>"
         )
+
+    @staticmethod
+    def _is_remote_tree_node(node: "TreeNode") -> bool:
+        return bool(node.metadata_json.get("connector") or node.metadata_json.get("remote_authority"))
 
 
 def _format_preview_duration(value: object) -> str:

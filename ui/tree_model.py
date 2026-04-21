@@ -112,6 +112,17 @@ class WorkspaceTreeModel(QAbstractItemModel):
         item = self._item_from_index(parent)
         return len(item.children)
 
+    def hasChildren(self, parent: QModelIndex = QModelIndex()) -> bool:
+        item = self._item_from_index(parent)
+        if item.children:
+            return True
+        node = item.node
+        if node is None:
+            return bool(self._root.children)
+        if node.remote_alias is not None:
+            return True
+        return self._remote_child_count(node) > 0
+
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
         if not self.hasIndex(row, column, parent):
             return QModelIndex()
@@ -148,6 +159,9 @@ class WorkspaceTreeModel(QAbstractItemModel):
         if role == self.CONVERSATION_ID_ROLE and item.conversation is not None:
             return item.conversation.id
         if role == Qt.ItemDataRole.ToolTipRole:
+            if node.remote_alias is not None:
+                alias = node.remote_alias
+                return f"{item.title} (remote {alias.host}:{alias.port}{alias.path})"
             if node.local_alias is not None:
                 return f"{item.title} (alias)"
             return item.title
@@ -160,9 +174,10 @@ class WorkspaceTreeModel(QAbstractItemModel):
         node = self._item_from_index(index).node
         if node is None:
             return flags
-        if node.node_type == "category" and node.local_alias is None:
+        is_read_only = bool(node.metadata_json.get("read_only"))
+        if node.node_type == "category" and node.local_alias is None and not is_read_only:
             flags |= Qt.ItemFlag.ItemIsDragEnabled
-        if node.node_type in {"project", "category"}:
+        if node.node_type in {"project", "category"} and not is_read_only:
             flags |= Qt.ItemFlag.ItemIsDropEnabled
         return flags
 
@@ -205,6 +220,8 @@ class WorkspaceTreeModel(QAbstractItemModel):
         source_node_id = self._node_id_from_mime(data)
         target_node = self.node_from_index(parent)
         if source_node_id is None or target_node is None:
+            return False
+        if bool(target_node.metadata_json.get("read_only")):
             return False
         return target_node.node_type in {"project", "category"} and source_node_id != target_node.id
 
@@ -249,12 +266,69 @@ class WorkspaceTreeModel(QAbstractItemModel):
     def all_node_ids(self) -> list[object]:
         return list(self._node_lookup)
 
+    def should_fetch_children(self, index: QModelIndex) -> bool:
+        item = self._item_from_index(index)
+        node = item.node
+        if node is None:
+            return False
+        if node.remote_alias is not None:
+            return not item.children
+        expected = self._remote_child_count(node)
+        return expected > len(item.children)
+
+    def replace_children(
+        self,
+        parent_node_id: object,
+        tree_nodes: list[TreeNode],
+        conversations_by_tree_node: dict[object, Conversation] | None = None,
+    ) -> None:
+        parent_item = self._node_lookup.get(str(parent_node_id))
+        if parent_item is None:
+            return
+        if parent_item.children:
+            self.beginRemoveRows(self.index_for_node_id(parent_node_id), 0, len(parent_item.children) - 1)
+            for child in list(parent_item.children):
+                self._remove_lookup_recursive(child)
+            parent_item.children.clear()
+            self.endRemoveRows()
+        if not tree_nodes:
+            return
+
+        parent_index = self.index_for_node_id(parent_node_id)
+        conversations = conversations_by_tree_node or {}
+        sorted_nodes = sorted(tree_nodes, key=lambda node: (node.sort_order, str(node.id), node.title.lower()))
+        self.beginInsertRows(parent_index, 0, len(sorted_nodes) - 1)
+        for node in sorted_nodes:
+            node_key = str(node.id)
+            item = TreeItem(
+                node=node,
+                project=self._projects.get(node.project_id),
+                conversation=conversations.get(node.id) or conversations.get(node_key),
+                parent=parent_item,
+            )
+            parent_item.children.append(item)
+            self._node_lookup[node_key] = item
+        self.endInsertRows()
+
     def _item_from_index(self, index: QModelIndex) -> TreeItem:
         if index.isValid():
             item = index.internalPointer()
             if isinstance(item, TreeItem):
                 return item
         return self._root
+
+    def _remove_lookup_recursive(self, item: TreeItem) -> None:
+        if item.node is not None:
+            self._node_lookup.pop(str(item.node.id), None)
+        for child in item.children:
+            self._remove_lookup_recursive(child)
+
+    @staticmethod
+    def _remote_child_count(node: TreeNode) -> int:
+        try:
+            return int(node.metadata_json.get("remote_child_count") or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def _attach_local_alias_children(
         self,
@@ -411,4 +485,6 @@ class WorkspaceTreeModel(QAbstractItemModel):
             "project": style.standardIcon(QStyle.StandardPixmap.SP_DriveHDIcon),
             "category": style.standardIcon(QStyle.StandardPixmap.SP_DirClosedIcon),
             "conversation": style.standardIcon(QStyle.StandardPixmap.SP_FileIcon),
+            "remote_alias": style.standardIcon(QStyle.StandardPixmap.SP_DriveNetIcon),
+            "file": style.standardIcon(QStyle.StandardPixmap.SP_FileIcon),
         }

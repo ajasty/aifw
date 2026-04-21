@@ -24,6 +24,7 @@ High-Level Runtime Model
 - The desktop client auto-starts or connects to the shared backend server.
 - The backend process owns:
   - workspace/category/conversation persistence
+  - remote alias graft points to connector backends
   - global reusable agent definitions
   - per-conversation agent-instance state
   - effective config resolution
@@ -173,7 +174,7 @@ Current table roles:
   - legacy project rows are folded into root categories by schema migration
   - includes nullable `access_group_id` for future project-level rights
 - `tree_nodes`
-  - workspace hierarchy for category/conversation nodes, plus hidden project roots
+  - workspace hierarchy for category/conversation/remote_alias/file nodes, plus hidden project roots
   - category settings still live in `metadata_json`
   - includes nullable `access_group_id`; category rows use this for future
     category-level rights
@@ -195,6 +196,18 @@ Current table roles:
   - durable remote executor work items
 - `schema_version`
   - current database schema version used by startup migrations
+
+Connectors
+----------
+- connectors are out-of-process backend trees grafted through `remote_alias`
+  nodes
+- local permissions control visibility of the graft point
+- the remote backend controls access below the graft
+- `connectors/directory_connector.py` is the first trivial read-only connector:
+  directories are `category` nodes and files are `file` nodes
+- mounted connector trees load direct children first; expand folders with
+  `workspace.list_node_children`, and preview files with `workspace.read_file`
+- create root SQL categories with `workspace.create_category` and parent `0`
 
 Important model details:
 - Access group schema

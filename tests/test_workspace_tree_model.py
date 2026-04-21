@@ -57,6 +57,44 @@ class WorkspaceTreeModelTests(unittest.TestCase):
             self.assertTrue(copied_alias_c_index.isValid())
             self.assertEqual(_child_titles(model, copied_alias_c_index), ["C Child"])
 
+    def test_remote_directory_can_lazy_replace_children(self) -> None:
+        model = WorkspaceTreeModel()
+        model.load(
+            projects=[_project()],
+            tree_nodes=[
+                _node(1, "project", "Project", None),
+                _node(2, "remote_alias", "Files", 1, metadata={"read_only": True}),
+                _node(
+                    "127.0.0.1:9100/src",
+                    "category",
+                    "src",
+                    2,
+                    metadata={"connector": "directory", "read_only": True, "remote_child_count": 1},
+                ),
+            ],
+            conversations_by_tree_node={},
+        )
+
+        src_index = model.index_for_node_id("127.0.0.1:9100/src")
+        self.assertTrue(model.hasChildren(src_index))
+        self.assertTrue(model.should_fetch_children(src_index))
+
+        model.replace_children(
+            "127.0.0.1:9100/src",
+            [
+                _node(
+                    "127.0.0.1:9100/src/app.py",
+                    "file",
+                    "app.py",
+                    "127.0.0.1:9100/src",
+                    metadata={"connector": "directory", "read_only": True},
+                )
+            ],
+        )
+
+        self.assertEqual(_child_titles(model, src_index), ["app.py"])
+        self.assertFalse(model.should_fetch_children(src_index))
+
 
 def _project() -> Project:
     return Project(
@@ -76,12 +114,13 @@ def _project() -> Project:
 
 
 def _node(
-    node_id: int,
+    node_id: object,
     node_type: str,
     title: str,
-    parent_id: int | None,
+    parent_id: object | None,
     *,
     target_node_id: int | None = None,
+    metadata: dict[str, object] | None = None,
 ) -> TreeNode:
     return TreeNode(
         id=node_id,
@@ -90,9 +129,9 @@ def _node(
         parent_id=parent_id,
         node_type=node_type,
         title=title,
-        sort_order=node_id,
+        sort_order=int(node_id) if isinstance(node_id, int) else 0,
         local_alias=LocalAlias(target_node_id=target_node_id) if target_node_id is not None else None,
-        metadata_json={},
+        metadata_json=metadata or {},
         created_at="",
         updated_at="",
     )

@@ -6,7 +6,7 @@ import json
 from lib.stable_ids import generate_stable_id
 
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 TOP_PROJECT_NAME = "top"
 CATEGORY_SETTINGS_KEY = "category_settings"
 
@@ -29,6 +29,10 @@ def run_schema_migrations(conn: object, *, backend: str) -> None:
             _upgrade_1_to_2(conn, backend=backend)
             version = 2
             continue
+        if version == 2:
+            _upgrade_2_to_3(conn, backend=backend)
+            version = 3
+            continue
         raise RuntimeError(f"No migration path from schema version {version}.")
 
 
@@ -43,6 +47,30 @@ def _upgrade_1_to_2(conn: object, *, backend: str) -> None:
     top_root_id = _ensure_top_root_node(conn, project_id=top_project_id)
     _fold_existing_project_roots_into_top(conn, top_project_id=top_project_id, top_root_id=top_root_id)
     _set_schema_version(conn, 2)
+
+
+def _upgrade_2_to_3(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        _relax_sqlite_tree_node_type_check(conn)
+    _set_schema_version(conn, 3)
+
+
+def _relax_sqlite_tree_node_type_check(conn: object) -> None:
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(
+        """
+        UPDATE sqlite_schema
+        SET sql = replace(
+            sql,
+            "CHECK(node_type IN ('project', 'category', 'conversation'))",
+            "CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file'))"
+        )
+        WHERE type = 'table'
+          AND name = 'tree_nodes'
+          AND sql LIKE "%CHECK(node_type IN ('project', 'category', 'conversation'))%"
+        """
+    )
+    conn.execute("PRAGMA writable_schema = OFF")
 
 
 def _ensure_schema_version_table(conn: object, *, backend: str) -> None:

@@ -47,10 +47,17 @@ conversations. For compatibility, the database and protocol still expose a
 Clients should treat the single hidden project named `top` as the workspace
 root, not as a visible tree item.
 
-`workspace.create_project` creates a root category under `top` and returns that
-category as `root_node`. Workspace-wide defaults, historically called global
-defaults in parts of the protocol, are stored on the hidden `top` project and
-then inherited through categories and conversations.
+`workspace.create_category` with `parent`, `parent_node_id`, or
+`selected_node_id` set to `0` creates a root category under `top`. The
+legacy-named `workspace.create_project` method remains as a compatibility shim.
+Workspace-wide defaults, historically called global defaults in parts of the
+protocol, are stored on the hidden `top` project and then inherited through
+categories and conversations.
+
+Connectors are out-of-process backends that speak the same tree protocol. A
+local `remote_alias` node is a read-only graft point to a connector or another
+backend; local permissions control visibility of the graft point, and the remote
+backend controls access below it.
 
 Executor-advertised tools are conversation-scoped and automatic. Known executor
 tools are exposed whenever at least one matching executor is currently
@@ -480,6 +487,14 @@ shortcut to another category in the same workspace.
 - `project`
 - `category`
 - `conversation`
+- `remote_alias`
+- `file`
+
+`remote_alias` nodes are local graft points with `remote_alias` metadata. `file`
+nodes are read-only leaves produced by connector backends.
+If a connector mount fails, clients should surface the failure on the preview
+for the alias node; the Qt client renders error text from `remote_alias_error`,
+`last_error`, or `error` in node metadata.
 
 ### `RemoteAlias`
 
@@ -1466,13 +1481,62 @@ Result:
 }
 ```
 
-The backend only returns the remote endpoint. It does not proxy, authenticate
-against, or prefetch the remote tree.
+The backend returns the remote endpoint. Local clients may also ask the main
+backend to browse or read mounted remote nodes through `workspace.list_node_children`
+and `workspace.read_file`; those methods route by NodeRef authority.
+
+### `workspace.list_node_children`
+
+Returns direct children for a local container or mounted remote container.
+Remote children keep their remote `host:port/node_id` identity and are not
+written into the local SQL database. Clients can call this repeatedly to refresh
+a mounted folder.
+
+Params:
+
+```json
+{"node_id": "127.0.0.1:9100/src"}
+```
+
+Result:
+
+```json
+{
+  "tree_nodes": [TreeNode]
+}
+```
+
+### `workspace.read_file`
+
+Reads a read-only `file` node produced by a connector. The main backend routes
+absolute remote NodeRefs to the mounted connector after checking that the
+remote node is under a visible `remote_alias`.
+
+Params:
+
+```json
+{
+  "node_id": "127.0.0.1:9100/src/app.py",
+  "max_bytes": 1048576
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "127.0.0.1:9100/src/app.py",
+  "path": "src / app.py",
+  "content": "print('hello')\n",
+  "truncated": false,
+  "read_only": true
+}
+```
 
 ### `workspace.set_remote_alias`
 
 Admin-oriented method for attaching a remote alias to an existing project or
-category node.
+category node. Prefer `workspace.create_remote_alias` for new graft points.
 
 Params:
 
@@ -1491,6 +1555,36 @@ Result:
 ```json
 {"node": TreeNode}
 ```
+
+### `workspace.create_remote_alias`
+
+Creates a read-only local graft node whose `node_type` is `remote_alias`.
+
+Params:
+
+```json
+{
+  "parent": 0,
+  "title": "Files",
+  "host": "127.0.0.1",
+  "port": 9100,
+  "remote_node_id": "/",
+  "label": "Repo files"
+}
+```
+
+`parent`, `parent_node_id`, or `selected_node_id` may be used for the parent.
+Use `0` to create the remote alias at the root-category level.
+
+Result:
+
+```json
+{"node": TreeNode}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "remote_alias_created"`
 
 ### `workspace.clear_remote_alias`
 
@@ -1565,9 +1659,11 @@ Notes:
 
 ### `workspace.create_project`
 
-Legacy name kept for compatibility. This creates a visible root category under
-the hidden `top` project. The returned `project` is the hidden `top` backing
-project; the returned `root_node` is the category clients should display.
+Legacy name kept for compatibility. New clients should use
+`workspace.create_category` with parent `0`. This method creates a visible root
+category under the hidden `top` project. The returned `project` is the hidden
+`top` backing project; the returned `root_node` is the category clients should
+display.
 
 Params:
 
@@ -1644,7 +1740,7 @@ Params:
 
 ```json
 {
-  "selected_node_id": 5,
+  "parent": 0,
   "title": "Research",
   "description": "",
   "default_model": null,
@@ -1656,7 +1752,9 @@ Params:
 }
 ```
 
-`selected_node_id` may point at a project, category, or conversation. If it is a
+`parent`, `parent_node_id`, or `selected_node_id` may be used. A value of `0`
+creates a root category under the hidden `top` workspace root. Otherwise the
+parent may point at a project, category, or conversation. If it is a
 conversation, the backend creates the new category under that conversation's
 parent container.
 

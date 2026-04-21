@@ -40,7 +40,8 @@ Important fields:
 - `tree_nodes.parent_id`: parent tree node, or `NULL` for backing project
   roots. The visible workspace roots are categories under the hidden `top`
   project root.
-- `tree_nodes.node_type`: `project`, `category`, or `conversation`.
+- `tree_nodes.node_type`: `project`, `category`, `conversation`,
+  `remote_alias`, or `file`.
 - `tree_nodes.title`: display segment used in human paths.
 - `tree_nodes.metadata_json`: category settings and temporary alias metadata.
 - `tree_nodes.access_group_id`: optional access group for node grants.
@@ -259,7 +260,8 @@ Current admin event behavior:
 There are two related ideas:
 
 1. The intended graph model has mounts/aliases as first-class policy objects.
-2. The current implementation has lazy remote aliases stored on `tree_nodes`.
+2. The current implementation has `remote_alias` nodes and legacy lazy remote
+   alias metadata stored on `tree_nodes`.
 
 ### Intended Mount Rule
 
@@ -276,7 +278,8 @@ Accessing a mounted target still requires rights on the target.
 
 ### Current Remote Alias Rule
 
-Current remote aliases live in:
+Current remote aliases are preferably stored as `tree_nodes` rows with
+`node_type = "remote_alias"`. The endpoint still lives in:
 
 ```text
 tree_nodes.metadata_json["remote_alias"]
@@ -293,9 +296,10 @@ Shape:
 }
 ```
 
-Remote aliases can be placed on `project` or `category` nodes. A remote alias is
-lazy: resolving it tells the UI/backend which host and port to connect to. It
-does not copy the remote subtree locally.
+Remote alias nodes can be placed under the workspace root or a category. A
+remote alias is lazy: resolving it tells the UI/backend which host and port to
+connect to. It does not copy the remote subtree locally. Local permissions
+control the graft point; the remote backend controls access below it.
 
 CLI examples:
 
