@@ -23,6 +23,7 @@ class ProjectRepository:
         default_temperature: float | None,
         inherit_by_default: bool,
         archived: bool = False,
+        instruction_mode: str = "inherit",
     ) -> Project:
         timestamp = utc_now()
         with self._database.connection() as conn:
@@ -30,9 +31,9 @@ class ProjectRepository:
                 """
                 INSERT INTO projects (
                     name, description, created_by_user_id, default_model, default_response_profile, default_reasoning_effort,
-                    instruction_text, default_temperature, inherit_by_default, archived, created_at, updated_at
+                    instruction_text, instruction_mode, default_temperature, inherit_by_default, archived, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -42,6 +43,7 @@ class ProjectRepository:
                     _clean_optional_text(default_response_profile),
                     _clean_optional_text(default_reasoning_effort),
                     instruction_text.strip(),
+                    _normalize_instruction_mode(instruction_mode),
                     default_temperature,
                     1 if inherit_by_default else 0,
                     1 if archived else 0,
@@ -83,6 +85,7 @@ class ProjectRepository:
         default_temperature: float | None,
         inherit_by_default: bool,
         archived: bool,
+        instruction_mode: str = "inherit",
     ) -> Project:
         timestamp = utc_now()
         with self._database.connection() as conn:
@@ -90,7 +93,7 @@ class ProjectRepository:
                 """
                 UPDATE projects
                 SET name = ?, description = ?, default_model = ?, default_response_profile = ?,
-                    default_reasoning_effort = ?, instruction_text = ?, default_temperature = ?,
+                    default_reasoning_effort = ?, instruction_text = ?, instruction_mode = ?, default_temperature = ?,
                     inherit_by_default = ?, archived = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -101,6 +104,7 @@ class ProjectRepository:
                     _clean_optional_text(default_response_profile),
                     _clean_optional_text(default_reasoning_effort),
                     instruction_text.strip(),
+                    _normalize_instruction_mode(instruction_mode),
                     default_temperature,
                     1 if inherit_by_default else 0,
                     1 if archived else 0,
@@ -142,11 +146,21 @@ class ProjectRepository:
             default_response_profile=_clean_optional_text(row["default_response_profile"]),
             default_reasoning_effort=_clean_optional_text(row["default_reasoning_effort"]),
             instruction_text=str(row["instruction_text"] or ""),
+            instruction_mode=(
+                _normalize_instruction_mode(row["instruction_mode"])
+                if _row_has_key(row, "instruction_mode")
+                else "inherit"
+            ),
             default_temperature=float(row["default_temperature"]) if row["default_temperature"] is not None else None,
             inherit_by_default=bool(row["inherit_by_default"]),
             archived=bool(row["archived"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            access_group_id=(
+                int(row["access_group_id"])
+                if _row_has_key(row, "access_group_id") and row["access_group_id"] is not None
+                else None
+            ),
         )
 
 
@@ -155,3 +169,17 @@ def _clean_optional_text(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _normalize_instruction_mode(value: object) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized == "overwrite":
+        normalized = "override"
+    return normalized if normalized in {"inherit", "override", "append"} else "inherit"
+
+
+def _row_has_key(row: sqlite3.Row, key: str) -> bool:
+    try:
+        return key in row.keys()
+    except AttributeError:
+        return key in row

@@ -5,7 +5,10 @@ import sqlite3
 from typing import Any
 
 from backend.data.db import Database, utc_now
+from lib.local_aliases import LOCAL_ALIAS_METADATA_KEY, normalize_local_alias
+from lib.remote_aliases import REMOTE_ALIAS_METADATA_KEY, normalize_remote_alias
 from backend.models.tree_node import TreeNode
+from lib.stable_ids import generate_stable_id
 
 
 class TreeRepository:
@@ -64,11 +67,12 @@ class TreeRepository:
             cursor = conn.execute(
                 """
                 INSERT INTO tree_nodes (
-                    project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
+                    stable_id, project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    self._next_stable_id(conn),
                     project_id,
                     parent_id,
                     node_type,
@@ -143,6 +147,13 @@ class TreeRepository:
         max_sort = int(row["max_sort"]) if row and row["max_sort"] is not None else -1
         return max_sort + 1
 
+    def _next_stable_id(self, conn: object) -> str:
+        while True:
+            stable_id = generate_stable_id("node")
+            row = conn.execute("SELECT id FROM tree_nodes WHERE stable_id = ? LIMIT 1", (stable_id,)).fetchone()
+            if row is None:
+                return stable_id
+
     def get_state_summary(self, *, include_archived_conversations: bool = False) -> tuple[int, str]:
         query = """
             SELECT COUNT(*) AS item_count, COALESCE(MAX(tn.updated_at), '') AS max_updated_at
@@ -161,14 +172,39 @@ class TreeRepository:
     @staticmethod
     def _row_to_node(row: sqlite3.Row) -> TreeNode:
         metadata = json.loads(row["metadata_json"] or "{}")
+        stable_id = str(row["stable_id"] or "") if _row_has_key(row, "stable_id") else ""
+        node_id = int(row["id"])
         return TreeNode(
-            id=int(row["id"]),
+            id=node_id,
+            stable_id=stable_id,
             project_id=int(row["project_id"]),
             parent_id=int(row["parent_id"]) if row["parent_id"] is not None else None,
+            access_group_id=(
+                int(row["access_group_id"])
+                if _row_has_key(row, "access_group_id") and row["access_group_id"] is not None
+                else None
+            ),
             node_type=str(row["node_type"]),
             title=str(row["title"]),
             sort_order=int(row["sort_order"]),
+            remote_alias=normalize_remote_alias(
+                metadata.get(REMOTE_ALIAS_METADATA_KEY),
+                mount_node_id=node_id,
+                mount_stable_id=stable_id,
+            ),
+            local_alias=normalize_local_alias(
+                metadata.get(LOCAL_ALIAS_METADATA_KEY),
+                mount_node_id=node_id,
+                mount_stable_id=stable_id,
+            ),
             metadata_json=metadata,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
+
+
+def _row_has_key(row: sqlite3.Row, key: str) -> bool:
+    try:
+        return key in row.keys()
+    except AttributeError:
+        return key in row

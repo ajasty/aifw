@@ -6,9 +6,18 @@ import unittest
 from pathlib import Path
 
 from backend.data.db import Database
+from backend.data import schema
 
 
 class SchemaAccessGroupTests(unittest.TestCase):
+    def test_mysql_unique_index_parser_finds_columns(self) -> None:
+        table_name, column_names = schema._parse_mysql_index_create_statement(
+            "CREATE UNIQUE INDEX uq_tree_nodes_stable_id ON tree_nodes(stable_id)"
+        )
+
+        self.assertEqual(table_name, "tree_nodes")
+        self.assertEqual(column_names, ["stable_id"])
+
     def test_sqlite_schema_creates_access_group_tables_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "workspace.sqlite3"
@@ -28,6 +37,7 @@ class SchemaAccessGroupTests(unittest.TestCase):
                 self.assertIn("access_group_ids_json", _column_names(conn, "users"))
                 self.assertIn("access_group_id", _column_names(conn, "projects"))
                 self.assertIn("access_group_id", _column_names(conn, "tree_nodes"))
+                self.assertIn("stable_id", _column_names(conn, "tree_nodes"))
 
                 conn.execute(
                     """
@@ -110,6 +120,18 @@ class SchemaAccessGroupTests(unittest.TestCase):
 
                     INSERT INTO users (login_name, display_name, password_hash, role, disabled, created_at, updated_at)
                     VALUES ('legacy', 'Legacy', 'hash', 'user', 0, 'then', 'then');
+
+                    INSERT INTO projects (
+                        name, description, created_by_user_id, default_model, default_response_profile,
+                        default_reasoning_effort, instruction_text, default_temperature, inherit_by_default,
+                        archived, created_at, updated_at
+                    )
+                    VALUES ('Legacy Project', '', 1, NULL, NULL, NULL, '', NULL, 1, 0, 'then', 'then');
+
+                    INSERT INTO tree_nodes (
+                        project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
+                    )
+                    VALUES (1, NULL, 'project', 'Legacy Project', 0, '{}', 'then', 'then');
                     """
                 )
                 conn.commit()
@@ -123,9 +145,12 @@ class SchemaAccessGroupTests(unittest.TestCase):
                 self.assertIn("access_group_ids_json", _column_names(conn, "users"))
                 self.assertIn("access_group_id", _column_names(conn, "projects"))
                 self.assertIn("access_group_id", _column_names(conn, "tree_nodes"))
+                self.assertIn("stable_id", _column_names(conn, "tree_nodes"))
                 self.assertIn("access_groups", _table_names(conn))
                 row = conn.execute("SELECT access_group_ids_json FROM users WHERE login_name = 'legacy'").fetchone()
                 self.assertEqual(row[0], "[]")
+                row = conn.execute("SELECT stable_id FROM tree_nodes WHERE id = 1").fetchone()
+                self.assertTrue(str(row[0]).startswith("node_"))
             finally:
                 conn.close()
 

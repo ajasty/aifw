@@ -398,6 +398,20 @@ class OllamaProvider:
                     _tool_call_from_canonical(tool_name, arguments, tool_name_map=tool_name_map)
                     for tool_name, arguments in harmony_calls
                 )
+        if not tool_calls and available_tools:
+            json_calls = _extract_json_tool_calls_from_content(
+                content_text,
+                available_tools,
+                tool_name_map=tool_name_map,
+            )
+            if json_calls:
+                LOGGER.info(
+                    "tool_call_parsed_from_json_content model=%s count=%s source=content",
+                    request.model,
+                    len(json_calls),
+                )
+                content_text = ""
+                tool_calls.extend(json_calls)
 
         return _OllamaRoundResult(
             response_id=response_id,
@@ -528,7 +542,19 @@ class OllamaProvider:
                     "role": "system",
                     "content": (
                         "If web_search or web_fetch tools are available, use them for current or web-dependent "
-                        "questions. When you use web information, include relevant source URLs in the answer."
+                        "questions. When you use web information, include relevant source URLs in the answer unless "
+                        "a stricter output format forbids extra text."
+                    ),
+                }
+            )
+        if request.backend_tools and any(tool.name == "web_image_search" for tool in request.backend_tools):
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "For meme, reaction image, GIF, and image-only requests, use web_image_search. "
+                        "Do not write JSON tool-call objects as your final answer. "
+                        "After web_image_search returns, use its best_url field for any media-only final response."
                     ),
                 }
             )
@@ -699,6 +725,81 @@ def _tool_call_from_canonical(
             "arguments": dict(arguments),
         },
     }
+
+
+def _extract_json_tool_calls_from_content(
+    content: str,
+    available_tools: list[ProviderFunctionTool],
+    *,
+    tool_name_map: _OllamaToolNameMap,
+) -> list[dict[str, Any]]:
+    text = _strip_json_tool_call_fence(content)
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    available_names = {tool.name for tool in available_tools}
+
+    raw_calls: list[object]
+    if isinstance(parsed, list):
+        raw_calls = list(parsed)
+    elif isinstance(parsed, dict) and isinstance(parsed.get("tool_calls"), list):
+        raw_calls = list(parsed.get("tool_calls") or [])
+    elif isinstance(parsed, dict):
+        raw_calls = [parsed]
+    else:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    for raw_call in raw_calls:
+        if not isinstance(raw_call, dict):
+            continue
+        extracted = _extract_json_tool_call_parts(raw_call)
+        if extracted is None:
+            continue
+        raw_name, arguments = extracted
+        canonical_name = tool_name_map.canonical_name(_normalize_json_tool_name(raw_name))
+        if canonical_name not in available_names:
+            continue
+        calls.append(_tool_call_from_canonical(canonical_name, arguments, tool_name_map=tool_name_map))
+    return calls
+
+
+def _strip_json_tool_call_fence(content: str) -> str:
+    text = str(content or "").strip()
+    if not text.startswith("```"):
+        return text
+    lines = text.splitlines()
+    if len(lines) >= 3 and lines[0].strip().startswith("```") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return text
+
+
+def _extract_json_tool_call_parts(raw_call: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    function = raw_call.get("function")
+    if isinstance(function, dict):
+        name = str(function.get("name") or "").strip()
+        arguments = _parse_tool_arguments(function.get("arguments", raw_call.get("arguments")))
+        return (name, arguments) if name else None
+
+    name = str(
+        raw_call.get("name")
+        or raw_call.get("tool")
+        or raw_call.get("tool_name")
+        or ""
+    ).strip()
+    if not name:
+        return None
+    return name, _parse_tool_arguments(raw_call.get("arguments", raw_call.get("args")))
+
+
+def _normalize_json_tool_name(tool_name: str) -> str:
+    normalized = str(tool_name or "").strip()
+    if normalized.startswith("functions."):
+        normalized = normalized.removeprefix("functions.")
+    return normalized
 
 
 def _parse_tool_arguments(value: object) -> dict[str, Any]:

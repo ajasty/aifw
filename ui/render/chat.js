@@ -313,6 +313,80 @@
     });
   }
 
+  function isDirectMediaUrl(source) {
+    try {
+      const url = new URL(source, window.location.href);
+      return /^https?:$/i.test(url.protocol) &&
+        /\.(?:gif|jpe?g|png|webp|avif)$/i.test(url.pathname);
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  function decorateImages(container) {
+    container.querySelectorAll("img").forEach((image) => {
+      if (image.dataset.imageDebugBound === "true") {
+        return;
+      }
+      const originalSrc = image.getAttribute("src") || "";
+      const shell = document.createElement("span");
+      shell.className = "message-image-shell image-loading";
+      const placeholder = document.createElement("span");
+      placeholder.className = "message-image-placeholder";
+      placeholder.textContent = `Loading image: ${originalSrc}`;
+      image.parentNode.insertBefore(shell, image);
+      shell.appendChild(image);
+      shell.appendChild(placeholder);
+
+      const setPlaceholder = (message, url) => {
+        placeholder.textContent = "";
+        placeholder.appendChild(document.createTextNode(message));
+        if (url) {
+          const link = document.createElement("a");
+          link.href = url;
+          link.target = "_blank";
+          link.rel = "noreferrer";
+          link.textContent = "Open URL";
+          placeholder.appendChild(document.createTextNode(" "));
+          placeholder.appendChild(link);
+        }
+      };
+      const markLoaded = () => {
+        shell.classList.remove("image-loading", "image-error");
+        shell.classList.add("image-loaded");
+        placeholder.textContent = "Image loaded";
+        scheduleMinimapUpdate();
+      };
+      const markError = (message) => {
+        shell.classList.remove("image-loading", "image-loaded");
+        shell.classList.add("image-error");
+        const url = image.currentSrc || image.src || originalSrc;
+        setPlaceholder(message || `Image could not be displayed inline: ${url}`, url);
+        scheduleMinimapUpdate();
+      };
+      image.addEventListener("load", markLoaded);
+      image.addEventListener("error", () => markError());
+      image.dataset.imageDebugBound = "true";
+      if (!isDirectMediaUrl(originalSrc)) {
+        markError(`Image URL is not direct media: ${originalSrc}`);
+        return;
+      }
+      setTimeout(() => {
+        if (!image.dataset.imageDebugBound || shell.classList.contains("image-loaded") || shell.classList.contains("image-error")) {
+          return;
+        }
+        if (!image.complete) {
+          return;
+        }
+        if (image.naturalWidth > 0 || image.naturalHeight > 0) {
+          markLoaded();
+        } else {
+          markError();
+        }
+      }, 250);
+    });
+  }
+
   function applyMessage(message) {
     const stickToBottom = nearBottom();
     const article = ensureMessageElement(message);
@@ -333,6 +407,7 @@
     status.textContent = message.status || "complete";
     timestamp.textContent = formatMetaLine(message);
     body.innerHTML = message.html || "";
+    decorateImages(body);
     decorateCodeBlocks(body);
     scheduleMinimapUpdate();
 

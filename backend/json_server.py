@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 from contextlib import suppress
 from dataclasses import asdict, replace
 from dataclasses import field
 import json
+import mimetypes
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -32,6 +36,7 @@ from executors.tool_support import (
     EMAIL_TOOL_NAMES,
     FILE_READ_RANGE_ARGUMENT_KEYS,
     FILE_READ_RANGE_REJECTION,
+    WEB_IMAGE_SEARCH_TOOL,
     canonical_executor_tool_name,
     executor_tool_equivalent_names,
     preferred_tool_format_for_model,
@@ -45,12 +50,13 @@ from backend.llm_backends.base import (
     format_tool_error_result,
 )
 from backend.models.category_settings import CategorySettings
+from backend.models.tree_node import TreeNode
 from backend.models.tool_request import ExecutorRegistration, ToolRequest
 from backend.models.user import User
 from backend.llm_backends.factory import ProviderConfig
 from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
-from backend.services.workspace_access import user_owns_personal_project
+from backend.services.workspace_access import WorkspaceAccessPolicy
 from lib.workspace_protocol.version import (
     PROTOCOL_VERSION_FIELD,
     PROTOCOL_VERSION_HEADER,
@@ -58,6 +64,8 @@ from lib.workspace_protocol.version import (
     protocol_version_payload,
 )
 from backend.config import load_workspace_backend_config
+from backend.web_image_search import WebImageSearchClient, format_web_image_search_result
+from lib.workspace_paths import get_app_paths
 
 from .serializers import (
     serialize_agent,
@@ -85,6 +93,25 @@ DEFAULT_TOOL_LEASE_SECONDS = 30
 REMOTE_TOOL_WAIT_TIMEOUT_SECONDS = 180.0
 CLIENT_SESSION_IDLE_SECONDS = 45.0
 MAX_EVENT_POLL_SECONDS = 25.0
+VISIBILITY_CHANGED_EVENT = "workspace.visibility_changed"
+DIRECT_MEDIA_URL_RE = re.compile(
+    r"https?://[^\s<>()\"']+\.(?:gif|jpe?g|png|webp|avif)(?:\?[^\s<>()\"']*)?",
+    re.IGNORECASE,
+)
+IMAGE_CACHE_KEY_RE = re.compile(r"^[a-f0-9]{64}\.(?:gif|jpe?g|png|webp|avif)$", re.IGNORECASE)
+IMAGE_CACHE_MAX_STORE_BYTES = 16 * 1024 * 1024
+VISIBILITY_INVALIDATION_REASONS = frozenset(
+    {
+        "permission_added",
+        "permission_removed",
+        "permission_changed",
+        "access_groups_changed",
+        "user_created",
+        "user_role_changed",
+        "user_enabled",
+        "user_disabled",
+    }
+)
 
 _EXECUTOR_FUNCTION_TOOLS = (
     *BUILTIN_EXECUTOR_TOOL_DEFINITIONS,
@@ -131,6 +158,8 @@ class WorkspaceJSONServer:
         self.server_address = (server_address[0], int(server_address[1]))
         self.backend = backend_services
         self._llm_provider = backend_services.llm_provider
+        self._web_image_search_client = WebImageSearchClient()
+        self._image_cache_dir = get_app_paths().base_dir / "image-cache"
         self._managed_token = (managed_token or "").strip() or None
         self._server_id = uuid.uuid4().hex
         self._clients: dict[str, Callable[[dict[str, object]], None]] = {}
@@ -158,6 +187,7 @@ class WorkspaceJSONServer:
         self._app.router.add_get("/events", self._handle_events)
         self._app.router.add_get("/healthz", self._handle_health)
         self._app.router.add_get("/ws", self._handle_websocket)
+        self._app.router.add_get("/image-cache/{cache_key}", self._handle_image_cache_get)
         self._app.router.add_route("OPTIONS", "/{tail:.*}", self._handle_options)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -359,6 +389,23 @@ class WorkspaceJSONServer:
         del request
         return self._json_response(self.health_payload())
 
+    async def _handle_image_cache_get(self, request: web.Request) -> web.StreamResponse:
+        cache_key = str(request.match_info.get("cache_key") or "").strip()
+        if not IMAGE_CACHE_KEY_RE.match(cache_key):
+            raise web.HTTPNotFound()
+        root = self._image_cache_dir.resolve(strict=False)
+        path = (root / cache_key).resolve(strict=False)
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise web.HTTPNotFound()
+        if not path.exists() or not path.is_file():
+            raise web.HTTPNotFound()
+        content_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        response = web.FileResponse(path, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+        response.content_type = content_type
+        return response
+
     async def _handle_session_open(self, request: web.Request) -> web.Response:
         try:
             payload = await self._decode_request_payload(request)
@@ -529,10 +576,11 @@ class WorkspaceJSONServer:
         return response
 
     def broadcast_event(self, event: str, data: dict[str, object], *, persist: bool = True) -> None:
-        self._broadcast_event_local(event, data)
         if not persist:
+            self._broadcast_event_local(event, data)
             return
-        self._record_change_event(event, data)
+        event_id = self._record_change_event(event, data)
+        self._broadcast_event_local(event, self._with_change_event_id(data, event_id))
 
     def _broadcast_event_local(self, event: str, data: dict[str, object]) -> None:
         with self._clients_lock:
@@ -557,9 +605,56 @@ class WorkspaceJSONServer:
                 return {"settings": self._settings_snapshot()}
             finally:
                 reset_current_user(token)
+        if self._is_visibility_invalidation_event(event, data):
+            return self._visibility_invalidation_payload_for_session(data, session)
         if not self._event_targets_visible_to_session(event, data, session):
             return None
         return data
+
+    def _is_visibility_invalidation_event(self, event: str, data: dict[str, object]) -> bool:
+        if event == VISIBILITY_CHANGED_EVENT:
+            return True
+        if event != "workspace.changed":
+            return False
+        return str(data.get("reason") or "").strip() in VISIBILITY_INVALIDATION_REASONS
+
+    def _visibility_invalidation_payload_for_session(
+        self,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> dict[str, object] | None:
+        if session is None or session.user is None:
+            return None
+        affected_user_ids = self._event_user_ids(data)
+        if affected_user_ids and session.user.id not in affected_user_ids:
+            return None
+        reason = str(data.get("reason") or "visibility_changed")
+        if reason == "user_disabled":
+            session.user = None
+            return self._visibility_invalidation_payload(data, reason=reason, requires_auth_refresh=True)
+        user = self._refresh_session_user(session)
+        if user is None:
+            return None
+        return self._visibility_invalidation_payload(data, reason=reason)
+
+    @staticmethod
+    def _visibility_invalidation_payload(
+        data: dict[str, object],
+        *,
+        reason: str,
+        requires_auth_refresh: bool = False,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "reason": reason,
+            "scope": "visibility",
+            "requires_workspace_reload": True,
+        }
+        if requires_auth_refresh:
+            payload["requires_auth_refresh"] = True
+        change_event_id = _coerce_int(data.get("change_event_id"))
+        if change_event_id is not None:
+            payload["change_event_id"] = change_event_id
+        return payload
 
     def _event_targets_visible_to_session(
         self,
@@ -606,28 +701,77 @@ class WorkspaceJSONServer:
     def _event_project_id(data: dict[str, object]) -> int | None:
         return _coerce_int(data.get("project_id"))
 
+    @staticmethod
+    def _event_user_ids(data: dict[str, object]) -> set[int]:
+        ids: set[int] = set()
+        raw_values = data.get("affected_user_ids")
+        if isinstance(raw_values, (list, tuple, set)):
+            for raw_value in raw_values:
+                user_id = _coerce_int(raw_value)
+                if user_id is not None:
+                    ids.add(user_id)
+        for key in ("affected_user_id",):
+            user_id = _coerce_int(data.get(key))
+            if user_id is not None:
+                ids.add(user_id)
+        return ids
+
     def _session_can_access_conversation(self, session: ClientSession | None, conversation_id: int) -> bool:
         conversation = self.backend.conversation_repository.get(conversation_id)
         if conversation is None:
             return False
-        return self._session_can_access_project(session, conversation.project_id)
+        user = self._refresh_session_user(session) if session is not None else None
+        project = self.backend.project_repository.get(conversation.project_id)
+        if project is None:
+            return False
+        path = self._build_raw_node_path(conversation.tree_node_id)
+        return WorkspaceAccessPolicy(self.backend.database).user_can_access_node_path(
+            user,
+            project,
+            path,
+            right="browse",
+        )
 
     def _session_can_access_node(self, session: ClientSession | None, node_id: int) -> bool:
         node = self.backend.tree_repository.get(node_id)
         if node is None:
             return False
-        return self._session_can_access_project(session, node.project_id)
+        user = self._refresh_session_user(session) if session is not None else None
+        project = self.backend.project_repository.get(node.project_id)
+        if project is None:
+            return False
+        path = self._build_raw_node_path(node.id)
+        return WorkspaceAccessPolicy(self.backend.database).user_can_access_node_path(
+            user,
+            project,
+            path,
+            right="visibility",
+        )
 
     def _session_can_access_project(self, session: ClientSession | None, project_id: int) -> bool:
         user = self._refresh_session_user(session) if session is not None else None
-        if user is None:
-            return False
         project = self.backend.project_repository.get(project_id)
         if project is None:
             return False
-        return user_owns_personal_project(project, user.id)
+        root_node = self.backend.tree_repository.get_project_root(project_id)
+        return WorkspaceAccessPolicy(self.backend.database).user_can_access_project(
+            user,
+            project,
+            root_node=root_node,
+            right="visibility",
+        )
 
-    def _record_change_event(self, event: str, data: dict[str, object]) -> None:
+    def _build_raw_node_path(self, node_id: int) -> list[TreeNode]:
+        path: list[TreeNode] = []
+        current = self.backend.tree_repository.get(node_id)
+        while current is not None:
+            path.append(current)
+            if current.parent_id is None:
+                break
+            current = self.backend.tree_repository.get(current.parent_id)
+        return list(reversed(path))
+
+    def _record_change_event(self, event: str, data: dict[str, object]) -> int:
         event_id = self._change_event_repository.append(
             origin_server_id=self._server_id,
             event_name=event,
@@ -639,6 +783,13 @@ class WorkspaceJSONServer:
                 self._change_event_repository.prune_older_than_id(event_id - 5000)
             except Exception:
                 pass
+        return event_id
+
+    @staticmethod
+    def _with_change_event_id(data: dict[str, object], event_id: int) -> dict[str, object]:
+        payload = dict(data)
+        payload["change_event_id"] = event_id
+        return payload
 
     def _poll_change_events(self) -> None:
         while not self._change_poller_stop.wait(0.35):
@@ -652,7 +803,7 @@ class WorkspaceJSONServer:
                 self._last_seen_change_event_id = max(self._last_seen_change_event_id, event.id)
                 if event.origin_server_id == self._server_id:
                     continue
-                self._broadcast_event_local(event.event_name, event.payload)
+                self._broadcast_event_local(event.event_name, self._with_change_event_id(event.payload, event.id))
 
     def server_close(self) -> None:
         change_poller_stop = getattr(self, "_change_poller_stop", None)
@@ -781,15 +932,33 @@ class WorkspaceJSONServer:
             if method == "workspace.get_category_summary":
                 node_id = _require_int(params, "node_id")
                 return serialize_category_summary(self.backend.workspace_service.get_category_summary(node_id))
+            if method == "workspace.resolve_remote_alias":
+                remote_alias = self.backend.workspace_service.resolve_remote_alias(_require_int(params, "node_id"))
+                return {"remote_alias": serialize_dataclass(remote_alias)}
+            if method == "workspace.set_remote_alias":
+                return self._workspace_set_remote_alias(params)
+            if method == "workspace.clear_remote_alias":
+                return self._workspace_clear_remote_alias(params)
             if method == "workspace.list_move_targets":
                 node_id = _require_int(params, "node_id")
                 return {"targets": serialize_move_targets(self.backend.workspace_service.list_move_targets(node_id))}
+            if method == "workspace.get_category_drop_options":
+                return {
+                    "options": serialize_dataclass(
+                        self.backend.workspace_service.get_category_drop_options(
+                            _require_int(params, "node_id"),
+                            _require_int(params, "target_parent_id"),
+                        )
+                    )
+                }
             if method == "workspace.create_project":
                 return self._workspace_create_project(params)
             if method == "workspace.update_project_settings":
                 return self._workspace_update_project(params)
             if method == "workspace.create_category":
                 return self._workspace_create_category(params)
+            if method == "workspace.create_local_alias":
+                return self._workspace_create_local_alias(params)
             if method == "workspace.update_category_settings":
                 return self._workspace_update_category(params)
             if method == "workspace.create_conversation":
@@ -1118,6 +1287,7 @@ class WorkspaceJSONServer:
             default_response_profile=_optional_str(params.get("default_response_profile")),
             default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
             instruction_text=str(params.get("instruction_text") or ""),
+            instruction_mode=_optional_str(params.get("instruction_mode")) or "inherit",
             default_temperature=_optional_float(params.get("default_temperature")),
             inherit_by_default=_optional_bool(params.get("inherit_by_default")),
             archived=bool(params.get("archived", False)),
@@ -1131,6 +1301,9 @@ class WorkspaceJSONServer:
 
     def _workspace_update_project(self, params: dict[str, object]) -> dict[str, object]:
         project_id = _require_int(params, "project_id")
+        current_project = self.backend.workspace_service.get_project(project_id)
+        if current_project is None:
+            raise LookupError(f"Project {project_id} was not found")
         project, root_node = self.backend.workspace_service.update_project_settings(
             project_id,
             name=_require_str(params, "name"),
@@ -1139,6 +1312,7 @@ class WorkspaceJSONServer:
             default_response_profile=_optional_str(params.get("default_response_profile")),
             default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
             instruction_text=str(params.get("instruction_text") or ""),
+            instruction_mode=_optional_str(params.get("instruction_mode")) or current_project.instruction_mode,
             default_temperature=_optional_float(params.get("default_temperature")),
             inherit_by_default=_require_bool(params, "inherit_by_default"),
             archived=bool(params.get("archived", False)),
@@ -1158,7 +1332,7 @@ class WorkspaceJSONServer:
             default_response_profile=_optional_str(params.get("default_response_profile")),
             default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
             instruction_text=str(params.get("instruction_text") or ""),
-            instruction_mode=_optional_str(params.get("instruction_mode")) or "override",
+            instruction_mode=_optional_str(params.get("instruction_mode")) or "inherit",
             default_temperature=_optional_float(params.get("default_temperature")),
             can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
         )
@@ -1166,19 +1340,46 @@ class WorkspaceJSONServer:
         return {"node": serialize_dataclass(node)}
 
     def _workspace_update_category(self, params: dict[str, object]) -> dict[str, object]:
+        node_id = _require_int(params, "node_id")
+        current_settings = self.backend.workspace_service.get_category_settings(node_id)
         node = self.backend.workspace_service.update_category_settings(
-            _require_int(params, "node_id"),
+            node_id,
             title=_require_str(params, "title"),
             description=str(params.get("description") or ""),
             default_model=_optional_str(params.get("default_model")),
             default_response_profile=_optional_str(params.get("default_response_profile")),
             default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
             instruction_text=str(params.get("instruction_text") or ""),
-            instruction_mode=_optional_str(params.get("instruction_mode")) or "override",
+            instruction_mode=_optional_str(params.get("instruction_mode")) or current_settings.instruction_mode,
             default_temperature=_optional_float(params.get("default_temperature")),
             can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
         )
         self.broadcast_event("workspace.changed", {"reason": "category_updated", "project_id": node.project_id, "node_id": node.id})
+        return {"node": serialize_dataclass(node)}
+
+    def _workspace_set_remote_alias(self, params: dict[str, object]) -> dict[str, object]:
+        node = self.backend.workspace_service.set_remote_alias(
+            _require_int(params, "node_id"),
+            host=_require_str(params, "host"),
+            port=_require_int(params, "port"),
+            path=str(params.get("path") or "/"),
+            label=str(params.get("label") or ""),
+        )
+        self.broadcast_event("workspace.changed", {"reason": "remote_alias_updated", "project_id": node.project_id, "node_id": node.id})
+        return {"node": serialize_dataclass(node)}
+
+    def _workspace_clear_remote_alias(self, params: dict[str, object]) -> dict[str, object]:
+        node = self.backend.workspace_service.clear_remote_alias(_require_int(params, "node_id"))
+        self.broadcast_event("workspace.changed", {"reason": "remote_alias_cleared", "project_id": node.project_id, "node_id": node.id})
+        return {"node": serialize_dataclass(node)}
+
+    def _workspace_create_local_alias(self, params: dict[str, object]) -> dict[str, object]:
+        node = self.backend.workspace_service.create_local_alias(
+            _require_int(params, "parent_node_id"),
+            _require_int(params, "target_node_id"),
+            title=_optional_str(params.get("title")),
+        )
+        self.broadcast_event("workspace.changed", {"reason": "local_alias_created", "project_id": node.project_id, "node_id": node.id})
         return {"node": serialize_dataclass(node)}
 
     def _workspace_create_conversation(self, params: dict[str, object]) -> dict[str, object]:
@@ -1427,11 +1628,17 @@ class WorkspaceJSONServer:
         return {"tool_request": serialize_tool_request(tool_request)}
 
     def _tool_submit_result(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
-        self._require_executor_registration(client_id)
-        tool_request = self.backend.tool_request_service.submit_result(
-            tool_request_id=_require_int(params, "tool_request_id"),
-            client_id=client_id,
+        registration = self._require_executor_registration(client_id)
+        tool_request_id = _require_int(params, "tool_request_id")
+        result_json = self._prepare_executor_result_for_storage(
+            tool_request_id=tool_request_id,
             result_json=_require_dict(params, "result"),
+            registration=registration,
+        )
+        tool_request = self.backend.tool_request_service.submit_result(
+            tool_request_id=tool_request_id,
+            client_id=client_id,
+            result_json=result_json,
         )
         self._broadcast_tool_state("tool.completed", tool_request)
         return {"tool_request": serialize_tool_request(tool_request)}
@@ -1446,14 +1653,103 @@ class WorkspaceJSONServer:
         self._broadcast_tool_state("tool.failed", tool_request)
         return {"tool_request": serialize_tool_request(tool_request)}
 
+    def _prepare_executor_result_for_storage(
+        self,
+        *,
+        tool_request_id: int,
+        result_json: dict[str, object],
+        registration: ExecutorRegistration,
+    ) -> dict[str, object]:
+        tool_request = self.backend.tool_request_service.get_request(tool_request_id)
+        if tool_request is None or tool_request.tool_name != "cache_image":
+            return result_json
+        return self._store_cached_image_result(result_json, registration=registration)
+
+    def _store_cached_image_result(
+        self,
+        result_json: dict[str, object],
+        *,
+        registration: ExecutorRegistration | None = None,
+    ) -> dict[str, object]:
+        encoded = str(result_json.get("content_base64") or "").strip()
+        sha256 = str(result_json.get("sha256") or "").strip().lower()
+        extension = _normalize_image_cache_extension(result_json.get("extension"))
+        if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+            raise ValueError("cache_image result requires a valid sha256.")
+        data = (
+            _decode_cached_image_base64(encoded)
+            if encoded
+            else self._read_executor_cached_image_file(result_json, registration=registration)
+        )
+        if not data:
+            raise ValueError("cache_image result contained no image bytes.")
+        if len(data) > IMAGE_CACHE_MAX_STORE_BYTES:
+            raise ValueError(f"cache_image result exceeds backend cache limit of {IMAGE_CACHE_MAX_STORE_BYTES} bytes.")
+        actual_sha256 = _sha256_hex(data)
+        if actual_sha256 != sha256:
+            raise ValueError("cache_image result sha256 did not match content.")
+        cache_key = f"{sha256}{extension}"
+        self._image_cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = self._image_cache_dir / cache_key
+        if not cache_path.exists():
+            cache_path.write_bytes(data)
+        cached_url = self._image_cache_url(cache_key)
+        stored = dict(result_json)
+        stored.pop("content_base64", None)
+        stored.pop("cache_file_path", None)
+        stored.update(
+            {
+                "cache_key": cache_key,
+                "cached_url": cached_url,
+                "backend_cached": True,
+                "size_bytes": len(data),
+            }
+        )
+        return stored
+
+    def _read_executor_cached_image_file(
+        self,
+        result_json: dict[str, object],
+        *,
+        registration: ExecutorRegistration | None,
+    ) -> bytes:
+        if registration is None:
+            raise ValueError("cache_image file result requires executor registration.")
+        raw_path = str(result_json.get("cache_file_path") or "").strip()
+        if not raw_path:
+            raise ValueError("cache_image result requires cache_file_path or content_base64.")
+        path = Path(raw_path).expanduser().resolve(strict=False)
+        if not registration.unsafe_full_access:
+            allowed = [Path(root).expanduser().resolve(strict=False) for root in registration.allowed_roots]
+            if not any(_path_is_relative_to(path, root) for root in allowed):
+                raise ValueError("cache_image cache_file_path is outside the executor allowed roots.")
+        if not path.exists() or not path.is_file():
+            raise ValueError("cache_image cache_file_path does not exist.")
+        size = path.stat().st_size
+        if size > IMAGE_CACHE_MAX_STORE_BYTES:
+            raise ValueError(f"cache_image file exceeds backend cache limit of {IMAGE_CACHE_MAX_STORE_BYTES} bytes.")
+        return path.read_bytes()
+
+    def _image_cache_url(self, cache_key: str) -> str:
+        host, port = self.server_address
+        if host in {"0.0.0.0", "::"}:
+            host = "127.0.0.1"
+        return f"http://{host}:{int(port)}/image-cache/{cache_key}"
+
     def _chat_send(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
         titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
         prepared = self.backend.chat_session_service.prepare_send(conversation_id, text)
+        expose_web_image_search = self._should_expose_web_image_search(
+            instructions=prepared.instructions,
+            agent_name=prepared.active_agent.name,
+            latest_user_text=prepared.latest_user_text,
+        )
         backend_tools = self._build_backend_function_tools(
             conversation_id=conversation_id,
             caller_agent_instance_id=prepared.active_agent_instance.id,
+            include_web_image_search=expose_web_image_search,
         )
         resolved_provider = resolve_provider_for_model(self._llm_provider, prepared.effective_config.model)
         request = ProviderStreamRequest(
@@ -1473,7 +1769,7 @@ class WorkspaceJSONServer:
             previous_response_id=prepared.previous_response_id,
             conversation_id=conversation_id,
             assistant_message_id=prepared.assistant_message.id,
-            allow_web_tools=True,
+            allow_web_tools=not expose_web_image_search,
             backend_tools=backend_tools,
             backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
                 requested_by_client_id=client_id,
@@ -1670,10 +1966,19 @@ class WorkspaceJSONServer:
             response_mode=response_mode,
         )
         expose_backend_tools = response_mode != "summary"
+        expose_web_image_search = (
+            expose_backend_tools
+            and self._should_expose_web_image_search(
+                instructions=prepared.instructions,
+                agent_name=prepared.target_agent.name,
+                latest_user_text=prepared.latest_user_text,
+            )
+        )
         backend_tools = (
             self._build_backend_function_tools(
                 conversation_id=conversation_id,
                 caller_agent_instance_id=prepared.target_agent_instance.id,
+                include_web_image_search=expose_web_image_search,
             )
             if expose_backend_tools
             else []
@@ -1700,7 +2005,7 @@ class WorkspaceJSONServer:
             previous_response_id=prepared.previous_response_id,
             conversation_id=conversation_id,
             assistant_message_id=prepared.assistant_message.id,
-            allow_web_tools=expose_backend_tools,
+            allow_web_tools=expose_backend_tools and not expose_web_image_search,
             backend_tools=backend_tools,
             backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
                 requested_by_client_id=client_id,
@@ -2120,6 +2425,7 @@ class WorkspaceJSONServer:
         *,
         conversation_id: int,
         caller_agent_instance_id: int,
+        include_web_image_search: bool = False,
     ) -> list[ProviderFunctionTool]:
         tools: list[ProviderFunctionTool] = []
         snapshot = self.backend.conversation_service.get_snapshot(conversation_id)
@@ -2234,8 +2540,39 @@ class WorkspaceJSONServer:
                     },
                 )
             )
+        if include_web_image_search:
+            tools.append(WEB_IMAGE_SEARCH_TOOL)
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
         return tools
+
+    @staticmethod
+    def _should_expose_web_image_search(
+        *,
+        instructions: str,
+        agent_name: str,
+        latest_user_text: str,
+    ) -> bool:
+        text = f"{agent_name}\n{instructions}\n{latest_user_text}".lower()
+        image_markers = [
+            "meme",
+            "memography",
+            "reaction image",
+            "reaction gif",
+            "direct image",
+            "direct media",
+            "media-only",
+            "image url",
+            "gif/jpg",
+            ".gif",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            ".avif",
+            "picture",
+            "photo",
+        ]
+        return any(marker in text for marker in image_markers)
 
     def _augment_instructions_with_backend_tools(
         self,
@@ -2265,6 +2602,28 @@ class WorkspaceJSONServer:
                     "A cross-conversation agent handoff tool is available.",
                     "Use `agent.address` when the human asks you to tell a named agent in a different conversation to do something.",
                     "Pass the destination chat as its workspace path or conversation id, and the target agent by exact name when unique.",
+                ]
+            )
+        if any(tool.name == "web_image_search" for tool in backend_tools):
+            has_cache_image = any(tool.name == "cache_image" for tool in backend_tools)
+            lines.extend(
+                [
+                    "A direct image search tool is available.",
+                    "Use `web_image_search` for meme, reaction image, GIF, or image-only requests; prefer it over ordinary web search for those tasks.",
+                    "Do not call or write `web_fetch` or `web_search` for image-only requests.",
+                    (
+                        "The tool returns ranked direct media URLs. If `cache_image` is available, call `cache_image` "
+                        "with the `best_url`, then return `cache_image`'s `cached_url` exactly and no other text."
+                        if has_cache_image
+                        else "The tool returns ranked direct media URLs. If your required final output is image-only, return the tool result's `best_url` exactly and no other text."
+                    ),
+                ]
+            )
+        elif any(tool.name == "cache_image" for tool in backend_tools):
+            lines.extend(
+                [
+                    "A connected image-cache executor is available.",
+                    "Use `cache_image` to turn direct remote image URLs into backend-local cached URLs before returning image-only answers.",
                 ]
             )
         instruct_tool = next((tool for tool in backend_tools if tool.name == "agent.instruct"), None)
@@ -2447,6 +2806,14 @@ class WorkspaceJSONServer:
                 arguments=arguments,
                 stop_requested=stop_requested,
             )
+        if tool_name == "web_image_search":
+            return self._execute_web_image_search_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
         remote_tool_name = canonical_executor_tool_name(tool_name)
         if remote_tool_name == "file.read" and any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
             self._persist_inline_tool_message(
@@ -2470,6 +2837,76 @@ class WorkspaceJSONServer:
                 stop_requested=stop_requested,
             )
         return format_tool_error_result(tool_name, f"Unknown backend tool: {tool_name}", status="unknown_tool")
+
+    def _execute_web_image_search_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        if stop_requested and stop_requested():
+            return format_tool_error_result(
+                "web_image_search",
+                "Tool web_image_search cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
+        query = _optional_str(arguments.get("query")) or ""
+        if not query.strip():
+            return format_tool_error_result(
+                "web_image_search",
+                "Tool web_image_search requires a non-empty query.",
+                status="invalid_tool_arguments",
+            )
+        max_results = _optional_int(arguments.get("max_results")) or 5
+        try:
+            result = self._web_image_search_client.search(query, max_results=max_results)
+            result_text = format_web_image_search_result(result)
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="web_image_search",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=result_text,
+                arguments=arguments,
+                structured_json={
+                    "kind": "web_image_search",
+                    "query": query,
+                    "best_url": str(result.get("best_url") or ""),
+                    "result_count": len(result.get("results") or []) if isinstance(result.get("results"), list) else 0,
+                },
+            )
+            return result_text
+        except Exception as exc:
+            error_text = format_tool_error_result("web_image_search", exc)
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="web_image_search",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=error_text,
+                arguments=arguments,
+                structured_json={
+                    "kind": "web_image_search",
+                    "query": query,
+                    "error": str(exc),
+                },
+            )
+            return error_text
+
+    @staticmethod
+    def _normalize_media_only_final_text(request: ProviderStreamRequest, text: str) -> str:
+        stripped = str(text or "").strip()
+        if not stripped or not _request_uses_web_image_search(request):
+            return stripped
+        urls = [match.group(0).rstrip(".,;!") for match in DIRECT_MEDIA_URL_RE.finditer(stripped)]
+        if urls:
+            return next((url for url in urls if "/image-cache/" in url), urls[0])
+        if "NO_VALID_IMAGE_URL" in stripped:
+            return "NO_VALID_IMAGE_URL"
+        return stripped
 
     def _execute_agent_consult_tool(
         self,
@@ -3204,6 +3641,13 @@ class WorkspaceJSONServer:
                 if finalized_status == "incomplete":
                     reason = finalized_response.incomplete_reason or "unknown_reason"
                     raise LLMProviderError(f"Response incomplete: {reason}")
+            if not full_text.strip():
+                if stream.thinking_feedback.strip():
+                    raise LLMProviderError(
+                        "Response completed without final output text after producing thinking feedback."
+                    )
+                raise LLMProviderError("Response completed without final output text.")
+            full_text = self._normalize_media_only_final_text(request, full_text)
 
             message = self.backend.chat_session_service.complete_assistant_message(
                 stream.conversation_id,
@@ -3804,6 +4248,42 @@ def _classify_progress_phase(*, event_type: object, item: object | None = None, 
     if normalized.endswith(".completed") or normalized.endswith(".done"):
         return "finalizing"
     return "thinking"
+
+
+def _request_uses_web_image_search(request: ProviderStreamRequest) -> bool:
+    return any(tool.name == "web_image_search" for tool in request.backend_tools)
+
+
+def _normalize_image_cache_extension(value: object) -> str:
+    extension = str(value or "").strip().lower()
+    if not extension.startswith("."):
+        extension = "." + extension
+    if extension == ".jpeg":
+        extension = ".jpg"
+    if extension not in {".gif", ".jpg", ".png", ".webp", ".avif"}:
+        raise ValueError("cache_image result extension must be gif, jpg, jpeg, png, webp, or avif.")
+    return extension
+
+
+def _decode_cached_image_base64(encoded: str) -> bytes:
+    try:
+        return base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as exc:
+        raise ValueError("cache_image result content_base64 is invalid.") from exc
+
+
+def _path_is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _sha256_hex(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
 
 
 def _executor_scope_sort_order(scope: object) -> int:

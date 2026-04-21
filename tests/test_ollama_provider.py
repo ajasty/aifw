@@ -211,6 +211,58 @@ class OllamaProviderTests(unittest.TestCase):
         tool_messages = [message for message in replay_messages if message.get("role") == "tool"]
         self.assertEqual(tool_messages[-1]["tool_name"], "file_read")
 
+    def test_stream_response_executes_json_tool_call_emitted_as_content(self) -> None:
+        provider = OllamaProvider(OllamaProviderConfig())
+        tool = ProviderFunctionTool(
+            name="web_image_search",
+            description="Search images.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["query"],
+                "properties": {"query": {"type": "string"}},
+            },
+        )
+        callback_calls: list[tuple[str, dict[str, object]]] = []
+        request = ProviderStreamRequest(
+            model="qwen2.5",
+            messages=[{"role": "user", "content": "same picture meme"}],
+            latest_user_text="same picture meme",
+            backend_tools=[tool],
+            backend_tool_callback=lambda name, arguments, _stop=None: (
+                callback_calls.append((name, dict(arguments)))
+                or '{"best_url":"https://i.kym-cdn.com/photos/images/newsfeed/001/480/271/851.png"}'
+            ),
+            allow_web_tools=False,
+        )
+        request_bodies: list[dict[str, object]] = []
+        responses = [
+            _FakeHTTPResponse(
+                lines=[
+                    '{"message":{"content":"{\\"name\\":\\"web_image_search\\",\\"arguments\\":{\\"query\\":\\"same picture meme\\"}}"},"done":false}\n',
+                    '{"done":true}\n',
+                ]
+            ),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"message":{"content":"https://i.kym-cdn.com/photos/images/newsfeed/001/480/271/851.png"},"done":false}\n',
+                    '{"done":true}\n',
+                ]
+            ),
+        ]
+
+        def fake_urlopen(request_object, timeout=None):
+            request_bodies.append(json.loads(request_object.data.decode("utf-8")))
+            return responses.pop(0)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(callback_calls, [("web_image_search", {"query": "same picture meme"})])
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "https://i.kym-cdn.com/photos/images/newsfeed/001/480/271/851.png")
+        tool_messages = [message for message in request_bodies[1]["messages"] if message.get("role") == "tool"]
+        self.assertEqual(tool_messages[-1]["tool_name"], "web_image_search")
+
     def test_stream_response_replays_tool_rounds_without_compaction(self) -> None:
         provider = OllamaProvider(OllamaProviderConfig())
         tool = ProviderFunctionTool(

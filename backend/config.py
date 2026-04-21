@@ -238,8 +238,12 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
 
 def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Path) -> WorkspaceBackendConfig:
     server_payload = _as_mapping(payload.get("server"))
-    database_payload = _as_mapping(payload.get("database"))
+    database_payload = _as_mapping(payload.get("database")) or _as_mapping(payload.get("db"))
+    if not database_payload and _looks_like_database_payload(payload):
+        database_payload = _as_mapping(payload)
     mysql_payload = _as_mapping(database_payload.get("mysql"))
+    if not mysql_payload and _normalize_database_backend(database_payload.get("backend")) == "mysql":
+        mysql_payload = database_payload
     provider_payload = _as_mapping(payload.get("provider"))
     provider_enabled_payload = _as_mapping(provider_payload.get("enabled"))
     ollama_payload = _as_mapping(provider_payload.get("ollama"))
@@ -427,6 +431,10 @@ def _parse_yaml_scalar(value: str) -> object:
 
 def _as_mapping(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, dict) else {}
+
+
+def _looks_like_database_payload(value: dict[str, object]) -> bool:
+    return any(key in value for key in ("backend", "sqlite_path", "mysql"))
 
 
 def _as_text(value: object, default: str) -> str:

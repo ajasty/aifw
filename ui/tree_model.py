@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from PyQt6.QtCore import QAbstractItemModel, QModelIndex, Qt
+from PyQt6.QtCore import QAbstractItemModel, QMimeData, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QStyle
 
@@ -39,6 +39,9 @@ class WorkspaceTreeModel(QAbstractItemModel):
     NODE_TYPE_ROLE = Qt.ItemDataRole.UserRole + 2
     PROJECT_ID_ROLE = Qt.ItemDataRole.UserRole + 3
     CONVERSATION_ID_ROLE = Qt.ItemDataRole.UserRole + 4
+    MIME_NODE_ID = "application/x-aifw-tree-node-id"
+
+    categoryDropped = pyqtSignal(int, int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -88,6 +91,9 @@ class WorkspaceTreeModel(QAbstractItemModel):
         self._root.children.sort(key=lambda item: (item.node.sort_order if item.node else 0, item.title.lower()))
         for item in list(items_by_id.values()):
             item.children.sort(key=lambda child: (child.node.sort_order if child.node else 0, child.title.lower()))
+        alias_overlay_children_by_target_id = self._alias_overlay_children_by_target_id(items_by_id)
+        self._attach_alias_overlay_children(items_by_id, alias_overlay_children_by_target_id)
+        self._attach_local_alias_children(items_by_id, alias_overlay_children_by_target_id)
         self.endResetModel()
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
@@ -133,13 +139,82 @@ class WorkspaceTreeModel(QAbstractItemModel):
         if role == self.CONVERSATION_ID_ROLE and item.conversation is not None:
             return item.conversation.id
         if role == Qt.ItemDataRole.ToolTipRole:
+            if node.local_alias is not None:
+                return f"{item.title} (alias)"
             return item.title
         return None
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        node = self._item_from_index(index).node
+        if node is None:
+            return flags
+        if node.node_type == "category" and node.local_alias is None:
+            flags |= Qt.ItemFlag.ItemIsDragEnabled
+        if node.node_type in {"project", "category"}:
+            flags |= Qt.ItemFlag.ItemIsDropEnabled
+        return flags
+
+    def supportedDragActions(self) -> Qt.DropAction:
+        return Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+
+    def supportedDropActions(self) -> Qt.DropAction:
+        return Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+
+    def mimeTypes(self) -> list[str]:
+        return [self.MIME_NODE_ID]
+
+    def mimeData(self, indexes: list[QModelIndex]) -> QMimeData:
+        mime_data = QMimeData()
+        for index in indexes:
+            if not index.isValid() or index.column() != 0:
+                continue
+            node = self.node_from_index(index)
+            if node is None or node.node_type != "category" or node.local_alias is not None:
+                continue
+            mime_data.setData(self.MIME_NODE_ID, str(node.id).encode("ascii"))
+            break
+        return mime_data
+
+    def canDropMimeData(
+        self,
+        data: QMimeData,
+        action: Qt.DropAction,
+        row: int,
+        column: int,
+        parent: QModelIndex,
+    ) -> bool:
+        del row
+        if column > 0 or action not in {
+            Qt.DropAction.IgnoreAction,
+            Qt.DropAction.CopyAction,
+            Qt.DropAction.MoveAction,
+        }:
+            return False
+        source_node_id = self._node_id_from_mime(data)
+        target_node = self.node_from_index(parent)
+        if source_node_id is None or target_node is None:
+            return False
+        return target_node.node_type in {"project", "category"} and source_node_id != target_node.id
+
+    def dropMimeData(
+        self,
+        data: QMimeData,
+        action: Qt.DropAction,
+        row: int,
+        column: int,
+        parent: QModelIndex,
+    ) -> bool:
+        if action == Qt.DropAction.IgnoreAction or not self.canDropMimeData(data, action, row, column, parent):
+            return False
+        source_node_id = self._node_id_from_mime(data)
+        target_node = self.node_from_index(parent)
+        if source_node_id is None or target_node is None:
+            return False
+        self.categoryDropped.emit(source_node_id, target_node.id)
+        return True
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole and section == 0:
@@ -171,6 +246,152 @@ class WorkspaceTreeModel(QAbstractItemModel):
             if isinstance(item, TreeItem):
                 return item
         return self._root
+
+    def _attach_local_alias_children(
+        self,
+        items_by_id: dict[int, TreeItem],
+        alias_overlay_children_by_target_id: dict[int, list[TreeItem]],
+    ) -> None:
+        for item in list(items_by_id.values()):
+            node = item.node
+            if node is None or node.local_alias is None:
+                continue
+            target = items_by_id.get(node.local_alias.target_node_id)
+            if target is None:
+                continue
+            existing_child_ids = {child.node.id for child in item.children if child.node is not None}
+            self._clone_children(
+                source=target,
+                parent=item,
+                items_by_id=items_by_id,
+                alias_overlay_children_by_target_id=alias_overlay_children_by_target_id,
+                seen_node_ids={node.id, target.node.id if target.node else 0, *existing_child_ids},
+            )
+            item.children.sort(key=lambda child: (child.node.sort_order if child.node else 0, child.title.lower()))
+
+    def _clone_children(
+        self,
+        *,
+        source: TreeItem,
+        parent: TreeItem,
+        items_by_id: dict[int, TreeItem],
+        alias_overlay_children_by_target_id: dict[int, list[TreeItem]],
+        seen_node_ids: set[int],
+    ) -> None:
+        for child in self._effective_children(source, items_by_id, alias_overlay_children_by_target_id):
+            if child.node is None:
+                continue
+            if child.node.id in seen_node_ids:
+                continue
+            clone = TreeItem(
+                node=child.node,
+                project=child.project,
+                conversation=child.conversation,
+                parent=parent,
+            )
+            parent.children.append(clone)
+            child_source = self._projection_source_for(child, items_by_id)
+            next_seen = {*seen_node_ids, child.node.id}
+            if child_source.node is not None and child_source.node.id in next_seen:
+                if child_source is not child:
+                    continue
+            self._clone_children(
+                source=child_source,
+                parent=clone,
+                items_by_id=items_by_id,
+                alias_overlay_children_by_target_id=alias_overlay_children_by_target_id,
+                seen_node_ids=next_seen | ({child_source.node.id} if child_source.node is not None else set()),
+            )
+
+    def _attach_alias_overlay_children(
+        self,
+        items_by_id: dict[int, TreeItem],
+        alias_overlay_children_by_target_id: dict[int, list[TreeItem]],
+    ) -> None:
+        for target_id, overlay_children in alias_overlay_children_by_target_id.items():
+            parent = items_by_id.get(target_id)
+            if parent is None:
+                continue
+            existing_child_ids = {child.node.id for child in parent.children if child.node is not None}
+            for child in overlay_children:
+                if child.node is None or child.node.id in existing_child_ids:
+                    continue
+                clone = TreeItem(
+                    node=child.node,
+                    project=child.project,
+                    conversation=child.conversation,
+                    parent=parent,
+                )
+                parent.children.append(clone)
+                child_source = self._projection_source_for(child, items_by_id)
+                next_seen = {target_id, child.node.id}
+                self._clone_children(
+                    source=child_source,
+                    parent=clone,
+                    items_by_id=items_by_id,
+                    alias_overlay_children_by_target_id=alias_overlay_children_by_target_id,
+                    seen_node_ids=next_seen | ({child_source.node.id} if child_source.node is not None else set()),
+                )
+                existing_child_ids.add(child.node.id)
+            parent.children.sort(key=lambda item: (item.node.sort_order if item.node else 0, item.title.lower()))
+
+    @staticmethod
+    def _alias_overlay_children_by_target_id(items_by_id: dict[int, TreeItem]) -> dict[int, list[TreeItem]]:
+        overlay_children_by_target_id: dict[int, list[TreeItem]] = {}
+        for item in items_by_id.values():
+            node = item.node
+            if node is None or node.local_alias is None:
+                continue
+            alias_children = [
+                child
+                for child in item.children
+                if child.node is not None and child.node.local_alias is not None
+            ]
+            if alias_children:
+                overlay_children_by_target_id.setdefault(node.local_alias.target_node_id, []).extend(alias_children)
+        return overlay_children_by_target_id
+
+    @staticmethod
+    def _projected_children(
+        source: TreeItem,
+        alias_overlay_children_by_target_id: dict[int, list[TreeItem]],
+    ) -> list[TreeItem]:
+        children = list(source.children)
+        node = source.node
+        if node is None:
+            return children
+        seen_child_ids = {child.node.id for child in children if child.node is not None}
+        for child in alias_overlay_children_by_target_id.get(node.id, []):
+            if child.node is None or child.node.id in seen_child_ids:
+                continue
+            children.append(child)
+            seen_child_ids.add(child.node.id)
+        return children
+
+    def _effective_children(
+        self,
+        source: TreeItem,
+        items_by_id: dict[int, TreeItem],
+        alias_overlay_children_by_target_id: dict[int, list[TreeItem]],
+    ) -> list[TreeItem]:
+        projected_source = self._projection_source_for(source, items_by_id)
+        return self._projected_children(projected_source, alias_overlay_children_by_target_id)
+
+    @staticmethod
+    def _projection_source_for(item: TreeItem, items_by_id: dict[int, TreeItem]) -> TreeItem:
+        node = item.node
+        if node is None or node.local_alias is None:
+            return item
+        return items_by_id.get(node.local_alias.target_node_id) or item
+
+    def _node_id_from_mime(self, data: QMimeData) -> int | None:
+        if not data.hasFormat(self.MIME_NODE_ID):
+            return None
+        try:
+            node_id = int(bytes(data.data(self.MIME_NODE_ID)).decode("ascii"))
+        except (TypeError, ValueError, UnicodeDecodeError):
+            return None
+        return node_id if node_id > 0 else None
 
     @staticmethod
     def _build_icons() -> dict[str, QIcon]:

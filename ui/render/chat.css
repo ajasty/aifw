@@ -261,6 +261,60 @@ body {
   text-decoration: underline;
 }
 
+.message-body img {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  width: auto;
+  height: auto;
+  margin: 10px 0 14px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.message-image-shell {
+  display: block;
+  max-width: 100%;
+  margin: 10px 0 14px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.message-image-shell img {
+  margin: 0;
+  border-radius: 0;
+}
+
+.message-image-placeholder {
+  display: block;
+  padding: 9px 11px;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.message-image-shell.image-loaded .message-image-placeholder {
+  display: none;
+}
+
+.message-image-shell.image-error {
+  border-color: rgba(255, 115, 115, 0.45);
+}
+
+.message-image-shell.image-error img {
+  display: none;
+}
+
+.message-image-shell.image-error .message-image-placeholder {
+  color: #ffd6d6;
+  background: rgba(255, 115, 115, 0.12);
+}
+
 .message-body code {
   font-family: var(--font-mono);
 }

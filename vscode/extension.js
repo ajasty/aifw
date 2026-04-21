@@ -607,7 +607,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
       const vscode = acquireVsCodeApi();
       const INITIAL_CONFIG = __INITIAL_CONFIG__;
       const INITIAL_EXECUTOR_STATUS = __INITIAL_EXECUTOR_STATUS__;
-      const PROTOCOL_VERSION = 6;
+      const PROTOCOL_VERSION = 9;
       const CLIENT_ID_HEADER = "X-Workspace-Client-ID";
       const PROTOCOL_VERSION_FIELD = "protocol_version";
       const PROTOCOL_VERSION_HEADER = "X-Workspace-Protocol-Version";
@@ -1141,7 +1141,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
         if (event.event === "server.ready") {
           return;
         }
-        if (event.event === "workspace.changed") {
+        if (event.event === "workspace.changed" || event.event === "workspace.visibility_changed") {
           loadWorkspace();
           return;
         }

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from backend.container import build_backend_services
+from backend.services.chat_session_service import ChatSessionService
 
 
 class ChatSessionServiceTests(unittest.TestCase):
@@ -174,6 +175,20 @@ class ChatSessionServiceTests(unittest.TestCase):
 
             self.assertEqual(prepared.target_agent.id, deep_agent.id)
             self.assertEqual(prepared.effective_config.context_window, 32768)
+
+    def test_prepare_manual_agent_response_reinforces_strict_agent_output_format(self) -> None:
+        instructions = ChatSessionService._compose_manual_response_instructions(
+            base_instructions="Return exactly one direct media URL or markdown image. Do not add prose.",
+            human_name="Bill",
+            active_agent_name="Memography",
+        )
+
+        self.assertIn("Return exactly one direct media URL", instructions)
+        self.assertIn("exact output format", instructions)
+        self.assertIn("media-only URL or image response", instructions)
+        self.assertIn("meme-generator pages", instructions)
+        self.assertIn(".webp", instructions)
+        self.assertNotIn("Continue the conversation naturally", instructions)
 
     def test_prepare_agent_summary_response_uses_summary_mode_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

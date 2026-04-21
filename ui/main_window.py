@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from PyQt6.QtCore import QItemSelectionModel, QPoint, QTimer, Qt
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QHBoxLayout,
     QMainWindow,
@@ -57,11 +58,17 @@ class MainWindow(QMainWindow):
         self._tree_view.setHeaderHidden(False)
         self._tree_view.setUniformRowHeights(True)
         self._tree_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._tree_view.setDragEnabled(True)
+        self._tree_view.setAcceptDrops(True)
+        self._tree_view.setDropIndicatorShown(True)
+        self._tree_view.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self._tree_view.setDefaultDropAction(Qt.DropAction.MoveAction)
         self._tree_view.doubleClicked.connect(self._open_conversation_from_index)
         self._tree_view.customContextMenuRequested.connect(self._open_tree_context_menu)
         self._tree_view.selectionModel().selectionChanged.connect(lambda *_: self._on_selection_changed())
         self._tree_view.expanded.connect(lambda _: self._save_tree_state())
         self._tree_view.collapsed.connect(lambda _: self._save_tree_state())
+        self._tree_model.categoryDropped.connect(self._handle_category_drop)
 
         self._preview = QTextBrowser()
         self._preview.setOpenExternalLinks(True)
@@ -282,7 +289,8 @@ class MainWindow(QMainWindow):
             default_model=global_settings.default_model,
             default_response_profile=global_settings.default_response_profile,
             default_reasoning_effort=global_settings.default_reasoning_effort,
-            instruction_text=global_settings.default_instruction_text,
+            instruction_text="",
+            instruction_mode="inherit",
             default_temperature=global_settings.default_temperature,
             inherit_by_default=global_settings.new_conversation_inherits_project_settings,
             recent_models=self._services.settings_service.get_recent_models(),
@@ -301,6 +309,7 @@ class MainWindow(QMainWindow):
                 default_response_profile=dialog.default_response_profile(),
                 default_reasoning_effort=dialog.default_reasoning_effort(),
                 instruction_text=dialog.instruction_text(),
+                instruction_mode=dialog.instruction_mode(),
                 default_temperature=dialog.default_temperature(),
                 inherit_by_default=dialog.inherit_by_default(),
             )
@@ -380,6 +389,7 @@ class MainWindow(QMainWindow):
             default_response_profile=project.default_response_profile,
             default_reasoning_effort=project.default_reasoning_effort,
             instruction_text=project.instruction_text,
+            instruction_mode=project.instruction_mode,
             default_temperature=project.default_temperature,
             inherit_by_default=project.inherit_by_default,
             archived=project.archived,
@@ -401,6 +411,7 @@ class MainWindow(QMainWindow):
                 default_response_profile=dialog.default_response_profile(),
                 default_reasoning_effort=dialog.default_reasoning_effort(),
                 instruction_text=dialog.instruction_text(),
+                instruction_mode=dialog.instruction_mode(),
                 default_temperature=dialog.default_temperature(),
                 inherit_by_default=dialog.inherit_by_default(),
                 archived=dialog.archived(),
@@ -424,6 +435,9 @@ class MainWindow(QMainWindow):
         node = self._current_node()
         if node is None or node.node_type != "category":
             QMessageBox.information(self, "Select a Category", "Select a category to edit its settings.")
+            return
+        if node.local_alias is not None:
+            QMessageBox.information(self, "Alias Selected", "Aliases use the target category settings.")
             return
         self._edit_category_settings(node.id)
 
@@ -566,7 +580,85 @@ class MainWindow(QMainWindow):
         if node.node_type == "conversation":
             self._open_conversation_settings()
             return
+        if node.local_alias is not None:
+            QMessageBox.information(self, "Alias Selected", "Aliases use the target category settings.")
+            return
         self._open_category_settings()
+
+    def _handle_category_drop(self, source_node_id: int, target_parent_id: int) -> None:
+        source = self._services.workspace_service.get_node(source_node_id)
+        target = self._services.workspace_service.get_node(target_parent_id)
+        if source is None or target is None:
+            QMessageBox.warning(self, "Unable to Drop Category", "The category or destination is no longer available.")
+            return
+        try:
+            options = self._services.workspace_service.get_category_drop_options(source_node_id, target_parent_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Drop Category", str(exc))
+            return
+
+        action = self._choose_category_drop_action(source.title, target.title, options.can_move, options.can_alias)
+        if action is None:
+            return
+        try:
+            if action == "move":
+                moved = self._services.workspace_service.move_node(source_node_id, target_parent_id)
+                self.refresh_workspace(selected_node_id=moved.id)
+                self._refresh_open_chat_windows()
+                return
+            alias = self._services.workspace_service.create_local_alias(
+                target_parent_id,
+                source_node_id,
+                title=source.title,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Drop Category", str(exc))
+            return
+        self.refresh_workspace(selected_node_id=alias.id)
+
+    def _choose_category_drop_action(
+        self,
+        source_title: str,
+        target_title: str,
+        can_move: bool,
+        can_alias: bool,
+    ) -> str | None:
+        if can_move and can_alias:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Move or Create Alias")
+            box.setText(f"Drop '{source_title}' into '{target_title}'?")
+            box.setInformativeText("Move/Rename changes the category location. Create Alias adds a shortcut here.")
+            move_button = box.addButton("Move/Rename", QMessageBox.ButtonRole.AcceptRole)
+            alias_button = box.addButton("Create Alias", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == move_button:
+                return "move"
+            if clicked == alias_button:
+                return "alias"
+            return None
+        if can_alias:
+            result = QMessageBox.question(
+                self,
+                "Create Alias",
+                f"Create an alias to '{source_title}' in '{target_title}'?",
+            )
+            return "alias" if result == QMessageBox.StandardButton.Yes else None
+        if can_move:
+            result = QMessageBox.question(
+                self,
+                "Move Category",
+                f"Move '{source_title}' into '{target_title}'?",
+            )
+            return "move" if result == QMessageBox.StandardButton.Yes else None
+        QMessageBox.information(
+            self,
+            "Drop Not Available",
+            "You can create an alias only where you have write access, and move only where you can write both categories.",
+        )
+        return None
 
     def _move_selected(self) -> None:
         node = self._current_node()
@@ -739,6 +831,8 @@ class MainWindow(QMainWindow):
                     raise LookupError(f"Conversation for node {node.id} was not found")
                 snapshot = self._services.conversation_service.get_snapshot(conversation.id)
                 self._preview.setHtml(self._conversation_summary_html(snapshot))
+            elif node.local_alias is not None:
+                self._preview.setHtml(self._local_alias_summary_html(node))
             else:
                 summary = self._services.workspace_service.get_category_summary(node.id)
                 self._preview.setHtml(self._category_summary_html(summary))
@@ -752,6 +846,7 @@ class MainWindow(QMainWindow):
         is_project = bool(node and node.node_type == "project")
         is_category = bool(node and node.node_type == "category")
         is_conversation = bool(node and node.node_type == "conversation")
+        is_alias = bool(node and node.local_alias is not None)
         can_contain_children = bool(node and node.node_type in {"project", "category"})
         can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"})
         can_move = bool(node and node.node_type in {"category", "conversation"})
@@ -760,16 +855,16 @@ class MainWindow(QMainWindow):
         self._new_category_action.setEnabled(can_contain_children or is_conversation)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
-        self._category_settings_action.setEnabled(is_category)
+        self._category_settings_action.setEnabled(is_category and not is_alias)
         self._conversation_settings_action.setEnabled(is_conversation)
-        self._rename_action.setEnabled(has_node)
+        self._rename_action.setEnabled(has_node and not is_alias)
         self._move_action.setEnabled(can_move)
         self._delete_action.setEnabled(has_node and not is_project)
         self._open_action.setEnabled(is_conversation)
 
         self._preview_new_conversation_button.setVisible(can_spawn_conversation)
         self._preview_project_settings_button.setVisible(is_project)
-        self._preview_category_settings_button.setVisible(is_category)
+        self._preview_category_settings_button.setVisible(is_category and not is_alias)
         self._preview_new_category_button.setVisible(bool(node and node.node_type in {"project", "category"}))
         self._preview_move_button.setVisible(can_move)
         self._preview_open_chat_button.setVisible(is_conversation)
@@ -795,7 +890,7 @@ class MainWindow(QMainWindow):
             menu.addAction(self._conversation_settings_action)
         if node.node_type == "project":
             menu.addAction(self._project_settings_action)
-        if node.node_type == "category":
+        if node.node_type == "category" and node.local_alias is None:
             menu.addAction(self._category_settings_action)
         if node.node_type in {"category", "conversation"}:
             menu.addAction(self._move_action)
@@ -874,6 +969,11 @@ class MainWindow(QMainWindow):
             self._schedule_selected_preview_refresh(conversation_id=conversation_id, node_id=node_id)
             return
 
+        if event_name == "workspace.visibility_changed":
+            selected_node_id = self._services.window_state_service.get_selected_tree_node_id()
+            QTimer.singleShot(0, lambda: self.refresh_workspace(selected_node_id=selected_node_id))
+            return
+
         if event_name != "workspace.changed":
             return
 
@@ -932,6 +1032,15 @@ class MainWindow(QMainWindow):
             f"{html.escape(text)}</span>"
         )
 
+    @staticmethod
+    def _instruction_mode_label(mode: str, *, inherit_label: str) -> str:
+        normalized = str(mode or "").strip().lower()
+        if normalized == "append":
+            return "Append to inherited instructions"
+        if normalized in {"override", "overwrite"}:
+            return "Overwrite inherited instructions"
+        return inherit_label
+
     def _project_summary_html(self, summary) -> str:
         project = summary.project
         global_settings = self._services.settings_service.get_global_settings()
@@ -949,6 +1058,10 @@ class MainWindow(QMainWindow):
         if not self._services.conversation_service.model_supports_reasoning_effort(model):
             effective_reasoning = "not supported" if effective_reasoning or project.default_response_profile else "model default"
         inherit_label = "New chats inherit project defaults" if project.inherit_by_default else "New chats start with standalone overrides"
+        instruction_mode_label = self._instruction_mode_label(
+            project.instruction_mode,
+            inherit_label="Inherit global instructions",
+        )
         instruction_preview = html.escape(summary.instruction_preview)
         description = html.escape(project.description) if project.description else "No description"
         return (
@@ -959,6 +1072,7 @@ class MainWindow(QMainWindow):
             f"<p><strong>Response profile:</strong> {html.escape(response_profile)}</p>"
             f"<p><strong>Thinking level:</strong> {html.escape(effective_reasoning or 'Model default')}</p>"
             f"<p><strong>Conversation behavior:</strong> {html.escape(inherit_label)}</p>"
+            f"<p><strong>Instruction mode:</strong> {html.escape(instruction_mode_label)}</p>"
             f"<p><strong>Categories:</strong> {summary.category_count} &nbsp; "
             f"<strong>Conversations:</strong> {summary.conversation_count}</p>"
             f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
@@ -1127,7 +1241,10 @@ class MainWindow(QMainWindow):
             if effective_reasoning
             else ("Inherit from project" if not settings.default_reasoning_effort else "Model default")
         )
-        mode_label = "Append to inherited instructions" if settings.instruction_mode == "append" else "Override inherited instructions"
+        mode_label = self._instruction_mode_label(
+            settings.instruction_mode,
+            inherit_label="Inherit from project or parent category",
+        )
         memory_label = "Enabled" if settings.can_read_parent_memories else "Disabled"
         return (
             f"<h2>{html.escape(summary.node.title)}</h2>"
@@ -1143,6 +1260,27 @@ class MainWindow(QMainWindow):
             f"<p><strong>Descendant categories:</strong> {summary.child_category_count} &nbsp; "
             f"<strong>Descendant conversations:</strong> {summary.child_conversation_count}</p>"
             f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
+        )
+
+    def _local_alias_summary_html(self, node: "TreeNode") -> str:
+        alias = node.local_alias
+        if alias is None:
+            return f"<h2>{html.escape(node.title)}</h2><p>{self._badge_html('Category', accent='#8b5cf6')}</p>"
+        alias_path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(node.id))
+        target = self._services.workspace_service.get_node(alias.target_node_id)
+        if target is None:
+            target_label = f"Node {alias.target_node_id}"
+            copied_from = "Target is no longer visible"
+        else:
+            target_label = target.title
+            copied_from = " / ".join(item.title for item in self._services.workspace_service.get_node_path(target.id))
+        return (
+            f"<h2>{html.escape(node.title)}</h2>"
+            f"<p>{self._badge_html('Alias', accent='#0f766e')}</p>"
+            f"<p><strong>This category is an alias.</strong></p>"
+            f"<p><strong>Target:</strong> {html.escape(target_label)}</p>"
+            f"<p><strong>Copied from:</strong> {html.escape(copied_from)}</p>"
+            f"<p><strong>Alias location:</strong> {html.escape(alias_path)}</p>"
         )
 
 

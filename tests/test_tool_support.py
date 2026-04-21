@@ -155,6 +155,18 @@ class ToolSupportTests(unittest.TestCase):
         self.assertEqual(command_schema["required"], ["cmd"])
         self.assertIn("workdir", command_schema["properties"])
 
+    def test_admin_executor_aliases_are_available(self) -> None:
+        self.assertIn("admin_set_remote_alias", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("admin_list_nodes", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("admin_dump_node", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("admin_add_perm", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("admin_disable_user", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertEqual(canonical_executor_tool_name("admin_set_remote_alias"), "admin.set_remote_alias")
+        self.assertEqual(canonical_executor_tool_name("admin_list_nodes"), "admin.list_nodes")
+        self.assertEqual(canonical_executor_tool_name("admin_dump_node"), "admin.dump_node")
+        self.assertEqual(canonical_executor_tool_name("admin_add_perm"), "admin.add_perm")
+        self.assertEqual(canonical_executor_tool_name("admin_disable_user"), "admin.disable_user")
+
     def test_remote_file_read_schema_discourages_line_ranges(self) -> None:
         read_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.read")
 

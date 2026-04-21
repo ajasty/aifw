@@ -53,6 +53,19 @@ class _ThinkingStubProvider(_StubProvider):
         yield ProviderStreamEvent(type="response.completed", response_id="stub-response", text="Stubbed agent reply.")
 
 
+class _ThinkingOnlyStubProvider(_StubProvider):
+    def stream_response(self, request: ProviderStreamRequest, *, stop_requested=None):
+        del stop_requested
+        self.requests.append(request)
+        yield ProviderStreamEvent(type="response.created", response_id="stub-response")
+        yield ProviderStreamEvent(
+            type="response.thinking.done",
+            response_id="stub-response",
+            text="I know what to send, but I forgot to send it.",
+        )
+        yield ProviderStreamEvent(type="response.completed", response_id="stub-response", text="")
+
+
 class BackendAgentInstructTests(unittest.TestCase):
     def test_backend_tools_include_agent_instruct_for_other_participants(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -207,6 +220,51 @@ class BackendAgentInstructTests(unittest.TestCase):
             )
             visible_ids = backend.conversation_service.latest_iteration_tool_message_ids(messages)
             self.assertIn(thinking_messages[0].id, visible_ids)
+
+    def test_thinking_only_response_marks_assistant_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _ThinkingOnlyStubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+            project_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.create_project",
+                    "params": {"name": "Me", "description": ""},
+                },
+            )
+            conversation_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.create_conversation",
+                    "params": {
+                        "selected_node_id": project_payload["root_node"]["id"],
+                        "title": "memes",
+                    },
+                },
+            )
+            conversation_id = int(conversation_payload["conversation"]["id"])
+
+            result = server.dispatch(
+                client_id,
+                {
+                    "method": "chat.send",
+                    "params": {"conversation_id": conversation_id, "text": "itsthesamepicture.jpg"},
+                },
+            )
+            _wait_for_server_streams(server)
+
+            message = backend.message_repository.get(int(result["assistant_message_id"]))
+            self.assertIsNotNone(message)
+            assert message is not None
+            self.assertEqual(message.status, "error")
+            self.assertIn("without final output text", message.content_markdown)
 
     def test_agent_summary_rpc_uses_summary_mode_without_backend_tools(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

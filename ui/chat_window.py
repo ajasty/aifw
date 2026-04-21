@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QSize, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QFontMetrics, QKeySequence
+from PyQt6.QtWebEngineCore import QWebEngineSettings
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
@@ -225,6 +226,10 @@ class ChatWindow(QMainWindow):
         header_widget.setLayout(header_layout)
 
         self._transcript_view = QWebEngineView()
+        self._transcript_view.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
+            True,
+        )
         self._transcript_view.page().setWebChannel(self._channel)
 
         self._composer = ComposerTextEdit()
@@ -1445,7 +1450,11 @@ class ChatWindow(QMainWindow):
         if not isinstance(data, dict):
             return
         conversation_id = int(data.get("conversation_id") or 0) if data.get("conversation_id") is not None else None
-        if conversation_id != self._conversation_id and event_name not in {"workspace.changed", "conversation.changed"}:
+        if conversation_id != self._conversation_id and event_name not in {
+            "workspace.changed",
+            "workspace.visibility_changed",
+            "conversation.changed",
+        }:
             return
 
         if event_name == "chat.delta":
@@ -1475,6 +1484,9 @@ class ChatWindow(QMainWindow):
             self._remember_finished_stream(data)
             self._handle_remote_message_update(data, status_text="Stopped", finished=True, phase="stopped")
             self._services.api_metrics_service.refresh_now()
+            return
+        if event_name == "workspace.visibility_changed":
+            self.refresh_from_database(force_full=False)
             return
         if event_name == "workspace.changed":
             reason = str(data.get("reason") or "")

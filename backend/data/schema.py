@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 import re
+
+from lib.stable_ids import generate_stable_id
 
 
 SQLITE_SCHEMA_SQL = """
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS projects (
     default_response_profile TEXT NULL,
     default_reasoning_effort TEXT NULL,
     instruction_text TEXT NOT NULL DEFAULT '',
+    instruction_mode TEXT NOT NULL DEFAULT 'inherit',
     default_temperature REAL NULL,
     inherit_by_default INTEGER NOT NULL DEFAULT 1,
     archived INTEGER NOT NULL DEFAULT 0,
@@ -82,6 +86,7 @@ CREATE TABLE IF NOT EXISTS projects (
 
 CREATE TABLE IF NOT EXISTS tree_nodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stable_id TEXT NOT NULL,
     project_id INTEGER NOT NULL,
     parent_id INTEGER NULL,
     access_group_id INTEGER NULL,
@@ -258,6 +263,9 @@ ON access_group_rights(grantee_group_id, right_name, target_group_id);
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_project_parent_order
 ON tree_nodes(project_id, parent_id, sort_order, id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tree_nodes_stable_id
+ON tree_nodes(stable_id);
+
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_type
 ON tree_nodes(node_type);
 
@@ -387,6 +395,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         default_response_profile VARCHAR(64) NULL,
         default_reasoning_effort VARCHAR(64) NULL,
         instruction_text LONGTEXT NULL,
+        instruction_mode VARCHAR(32) NOT NULL DEFAULT 'inherit',
         default_temperature DOUBLE NULL,
         inherit_by_default TINYINT(1) NOT NULL DEFAULT 1,
         archived TINYINT(1) NOT NULL DEFAULT 0,
@@ -401,6 +410,7 @@ MYSQL_SCHEMA_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS tree_nodes (
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        stable_id VARCHAR(96) NOT NULL,
         project_id BIGINT NOT NULL,
         parent_id BIGINT NULL,
         access_group_id BIGINT NULL,
@@ -584,6 +594,7 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_projects_created_by_user": "CREATE INDEX idx_projects_created_by_user ON projects(created_by_user_id)",
     "idx_projects_access_group": "CREATE INDEX idx_projects_access_group ON projects(access_group_id)",
     "idx_tree_nodes_project_parent_order": "CREATE INDEX idx_tree_nodes_project_parent_order ON tree_nodes(project_id, parent_id, sort_order, id)",
+    "uq_tree_nodes_stable_id": "CREATE UNIQUE INDEX uq_tree_nodes_stable_id ON tree_nodes(stable_id)",
     "idx_tree_nodes_type": "CREATE INDEX idx_tree_nodes_type ON tree_nodes(node_type)",
     "idx_tree_nodes_access_group": "CREATE INDEX idx_tree_nodes_access_group ON tree_nodes(access_group_id)",
     "idx_projects_archived": "CREATE INDEX idx_projects_archived ON projects(archived, updated_at)",
@@ -626,12 +637,19 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "projects", "default_model", "TEXT NULL")
         _ensure_sqlite_column(conn, "projects", "default_response_profile", "TEXT NULL")
         _ensure_sqlite_column(conn, "projects", "default_reasoning_effort", "TEXT NULL")
+        had_project_instruction_mode = "instruction_mode" in _table_columns(conn, "projects", backend="sqlite")
         _ensure_sqlite_column(conn, "projects", "instruction_text", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "projects", "instruction_mode", "TEXT NOT NULL DEFAULT 'inherit'")
+        if not had_project_instruction_mode:
+            _backfill_project_instruction_modes(conn)
         _ensure_sqlite_column(conn, "projects", "default_temperature", "REAL NULL")
         _ensure_sqlite_column(conn, "projects", "inherit_by_default", "INTEGER NOT NULL DEFAULT 1")
         _ensure_sqlite_column(conn, "projects", "archived", "INTEGER NOT NULL DEFAULT 0")
 
         _ensure_sqlite_column(conn, "tree_nodes", "access_group_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "tree_nodes", "stable_id", "TEXT NULL")
+        ensure_tree_node_stable_ids(conn)
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_tree_nodes_stable_id ON tree_nodes(stable_id)")
 
         _ensure_sqlite_column(conn, "conversations", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "conversations", "model", "TEXT NOT NULL DEFAULT ''")
@@ -707,12 +725,18 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "projects", "default_model", "VARCHAR(255) NULL")
         _ensure_mysql_column(conn, "projects", "default_response_profile", "VARCHAR(64) NULL")
         _ensure_mysql_column(conn, "projects", "default_reasoning_effort", "VARCHAR(64) NULL")
+        had_project_instruction_mode = "instruction_mode" in _table_columns(conn, "projects", backend="mysql")
         _ensure_mysql_column(conn, "projects", "instruction_text", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "projects", "instruction_mode", "VARCHAR(32) NOT NULL DEFAULT 'inherit'")
+        if not had_project_instruction_mode:
+            _backfill_project_instruction_modes(conn)
         _ensure_mysql_column(conn, "projects", "default_temperature", "DOUBLE NULL")
         _ensure_mysql_column(conn, "projects", "inherit_by_default", "TINYINT(1) NOT NULL DEFAULT 1")
         _ensure_mysql_column(conn, "projects", "archived", "TINYINT(1) NOT NULL DEFAULT 0")
 
         _ensure_mysql_column(conn, "tree_nodes", "access_group_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "tree_nodes", "stable_id", "VARCHAR(96) NULL")
+        ensure_tree_node_stable_ids(conn)
 
         _ensure_mysql_column(conn, "conversations", "created_by_user_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "conversations", "model", "VARCHAR(255) NOT NULL DEFAULT ''")
@@ -784,6 +808,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             "idx_projects_created_by_user",
             "idx_projects_access_group",
             "idx_tree_nodes_access_group",
+            "uq_tree_nodes_stable_id",
             "idx_change_events_created",
             "idx_conversations_created_by_user",
             "idx_agents_archived",
@@ -844,6 +869,85 @@ def migrate_schema(conn: object, *, backend: str) -> None:
 
     default_agent_id = _ensure_builtin_default_agent(conn)
     _ensure_agent_instances(conn, default_agent_id=default_agent_id)
+
+
+def ensure_tree_node_stable_ids(conn: object) -> int:
+    if "stable_id" not in _table_columns(conn, "tree_nodes", backend=_infer_backend_for_connection(conn)):
+        return 0
+
+    rows = conn.execute(
+        """
+        SELECT id, stable_id
+        FROM tree_nodes
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    seen: set[str] = set()
+    updates: list[tuple[str, int]] = []
+    for row in rows:
+        current = _clean_optional_text(row["stable_id"])
+        if current is not None and current not in seen:
+            seen.add(current)
+            continue
+        stable_id = _generate_unique_stable_id(seen)
+        updates.append((stable_id, int(row["id"])))
+
+    timestamp = _migration_timestamp()
+    for stable_id, node_id in updates:
+        conn.execute(
+            """
+            UPDATE tree_nodes
+            SET stable_id = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (stable_id, timestamp, node_id),
+        )
+    return len(updates)
+
+
+def _backfill_project_instruction_modes(conn: object) -> None:
+    default_instruction_text = _app_setting_text(conn, "backend/default_instruction_text")
+    if default_instruction_text:
+        conn.execute(
+            """
+            UPDATE projects
+            SET instruction_mode = 'override'
+            WHERE TRIM(COALESCE(instruction_text, '')) <> ''
+              AND COALESCE(instruction_text, '') <> ?
+            """,
+            (default_instruction_text,),
+        )
+        conn.execute(
+            """
+            UPDATE projects
+            SET instruction_mode = 'inherit'
+            WHERE TRIM(COALESCE(instruction_text, '')) = ''
+               OR COALESCE(instruction_text, '') = ?
+            """,
+            (default_instruction_text,),
+        )
+        return
+    conn.execute(
+        """
+        UPDATE projects
+        SET instruction_mode = 'override'
+        WHERE TRIM(COALESCE(instruction_text, '')) <> ''
+        """
+    )
+
+
+def _app_setting_text(conn: object, key: str) -> str:
+    try:
+        row = conn.execute("SELECT value_json FROM app_settings WHERE `key` = ?", (key,)).fetchone()
+    except Exception:
+        return ""
+    if row is None:
+        return ""
+    try:
+        value = json.loads(str(row["value_json"]))
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return ""
+    return str(value or "").strip()
 
 
 def _ensure_sqlite_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
@@ -1050,6 +1154,18 @@ def _migration_timestamp() -> str:
     return datetime.now(tz=UTC).isoformat(timespec="milliseconds")
 
 
+def _generate_unique_stable_id(seen: set[str]) -> str:
+    while True:
+        stable_id = generate_stable_id("node")
+        if stable_id not in seen:
+            seen.add(stable_id)
+            return stable_id
+
+
+def _infer_backend_for_connection(conn: object) -> str:
+    return str(getattr(conn, "_backend", "") or "sqlite").strip().lower()
+
+
 def _clean_optional_text(value: object) -> str | None:
     if value is None:
         return None
@@ -1080,7 +1196,7 @@ def _quote_mysql_identifier(value: str) -> str:
 def _parse_mysql_index_create_statement(statement: str) -> tuple[str | None, list[str]]:
     normalized = " ".join(str(statement or "").split())
     match = re.search(
-        r"CREATE\s+INDEX\s+[`\"]?[\w]+[`\"]?\s+ON\s+[`\"]?([\w]+)[`\"]?\s*\(([^)]+)\)",
+        r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+[`\"]?[\w]+[`\"]?\s+ON\s+[`\"]?([\w]+)[`\"]?\s*\(([^)]+)\)",
         normalized,
         flags=re.IGNORECASE,
     )

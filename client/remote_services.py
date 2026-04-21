@@ -13,10 +13,12 @@ from backend.models.conversation_summary import ConversationSummary
 from backend.models.message import Message
 from backend.models.project import Project
 from backend.models.tree_node import TreeNode
+from lib.workspace_protocol.entities import RemoteAlias
 from ui.services.message_payloads import build_message_payload as build_rendered_message_payload
 from lib.workspace_protocol.contracts import (
     AgentAddressResult,
     AgentConsultResult,
+    CategoryDropOptions,
     CategorySummary,
     ConversationSnapshot,
     EffectiveConversationConfig,
@@ -42,6 +44,7 @@ from .model_codec import (
     move_targets_from_dict,
     project_from_dict,
     project_summary_from_dict,
+    remote_alias_from_dict,
     tree_node_from_dict,
     workspace_browse_result_from_dict,
     workspace_snapshot_from_dict,
@@ -230,6 +233,13 @@ class RemoteWorkspaceService:
         payload = self._connection.request("workspace.get_state_token")
         return str(payload.get("token") or "")
 
+    def resolve_remote_alias(self, node_id: int) -> RemoteAlias:
+        payload = self._connection.request("workspace.resolve_remote_alias", {"node_id": node_id})
+        remote_alias = remote_alias_from_dict(payload.get("remote_alias"))
+        if remote_alias is None:
+            raise LookupError(f"Node {node_id} is not a remote alias")
+        return remote_alias
+
     def create_project(self, name: str, description: str, **kwargs: object) -> tuple[Project, TreeNode]:
         payload = self._connection.request(
             "workspace.create_project",
@@ -248,6 +258,13 @@ class RemoteWorkspaceService:
         payload = self._connection.request(
             "workspace.create_category",
             {"selected_node_id": selected_node_id, **kwargs},
+        )
+        return tree_node_from_dict(dict(payload["node"]))
+
+    def create_local_alias(self, parent_node_id: int, target_node_id: int, *, title: str | None = None) -> TreeNode:
+        payload = self._connection.request(
+            "workspace.create_local_alias",
+            {"parent_node_id": parent_node_id, "target_node_id": target_node_id, "title": title},
         )
         return tree_node_from_dict(dict(payload["node"]))
 
@@ -275,6 +292,19 @@ class RemoteWorkspaceService:
     def list_move_targets(self, node_id: int) -> list[MoveTarget]:
         payload = self._connection.request("workspace.list_move_targets", {"node_id": node_id})
         return move_targets_from_dict(list(payload.get("targets", [])))
+
+    def get_category_drop_options(self, node_id: int, target_parent_id: int) -> CategoryDropOptions:
+        payload = self._connection.request(
+            "workspace.get_category_drop_options",
+            {"node_id": node_id, "target_parent_id": target_parent_id},
+        )
+        data = dict(payload.get("options") or {})
+        return CategoryDropOptions(
+            source_node_id=int(data.get("source_node_id") or node_id),
+            target_parent_id=int(data.get("target_parent_id") or target_parent_id),
+            can_move=bool(data.get("can_move", False)),
+            can_alias=bool(data.get("can_alias", False)),
+        )
 
     def delete_or_archive_node(self, node_id: int) -> None:
         self._connection.request("workspace.delete_node", {"node_id": node_id})
@@ -512,7 +542,11 @@ class RemoteConversationService:
         model = project.default_model or global_settings.default_model
         response_profile = project.default_response_profile or global_settings.default_response_profile
         explicit_reasoning_effort = project.default_reasoning_effort or global_settings.default_reasoning_effort
-        instruction_text = project.instruction_text or global_settings.default_instruction_text
+        instruction_text = self._merge_instruction_text(
+            global_settings.default_instruction_text,
+            project.instruction_text,
+            project.instruction_mode,
+        )
         temperature = project.default_temperature if project.default_temperature is not None else global_settings.default_temperature
 
         applied_category_titles: list[str] = []
@@ -533,7 +567,7 @@ class RemoteConversationService:
             if settings.default_temperature is not None:
                 temperature = settings.default_temperature
                 applied = True
-            if settings.instruction_text.strip():
+            if settings.instruction_mode != "inherit":
                 instruction_text = self._merge_instruction_text(instruction_text, settings.instruction_text, settings.instruction_mode)
                 applied = True
             if applied:
@@ -807,11 +841,18 @@ class RemoteConversationService:
 
     @staticmethod
     def _merge_instruction_text(base_text: str, extra_text: str, mode: str) -> str:
+        normalized_mode = mode.strip().lower()
+        if normalized_mode == "overwrite":
+            normalized_mode = "override"
+        if normalized_mode == "inherit":
+            return base_text.strip()
         extra = extra_text.strip()
-        if not extra:
-            return base_text
-        if mode.strip().lower() == "append":
+        if normalized_mode == "append":
             base = base_text.strip()
+            if not extra:
+                return base
+            if base == extra:
+                return base
             if not base:
                 return extra
             return f"{base}\n\n{extra}"

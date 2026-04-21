@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
+from backend.auth import reset_current_user, set_current_user
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
+from backend.llm_backends.base import ProviderStreamRequest
 from backend.models.tool_request import ExecutorRegistration
 from executors.tool_support import ProviderFunctionTool
 
@@ -13,52 +16,139 @@ from executors.tool_support import ProviderFunctionTool
 class BackendToolInstructionTests(unittest.TestCase):
     def test_email_tools_are_not_exposed_without_email_executor(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
-            _, root_node = backend.workspace_service.create_project("Mail", "")
-            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="Inbox")
-            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
-            snapshot = backend.conversation_service.get_snapshot(conversation.id)
-            caller_agent_instance_id = snapshot.agent_instances[0].id
-            server._executors["file-client"] = ExecutorRegistration(
-                client_id="file-client",
-                name="Files",
-                allowed_roots=[temp_dir],
-                scope="conversation",
-                target_node_id=conversation.tree_node_id,
-                supported_tools=["read_text_file"],
-            )
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Inbox")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+                server._executors["file-client"] = ExecutorRegistration(
+                    client_id="file-client",
+                    name="Files",
+                    allowed_roots=[temp_dir],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    supported_tools=["read_text_file"],
+                )
 
-            tools = server._build_backend_function_tools(
-                conversation_id=conversation.id,
-                caller_agent_instance_id=caller_agent_instance_id,
-            )
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                )
             tool_names = {tool.name for tool in tools}
 
             self.assertIn("read_text_file", tool_names)
             self.assertNotIn("file.read", tool_names)
             self.assertFalse(any(name.startswith("email.") for name in tool_names))
+            self.assertNotIn("web_image_search", tool_names)
+
+    def test_web_image_search_tool_is_exposed_for_image_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Memes")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                    include_web_image_search=True,
+                )
+            tool_names = {tool.name for tool in tools}
+
+            self.assertIn("web_image_search", tool_names)
+
+    def test_cache_image_executor_tool_is_exposed_when_registered(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Memes")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+                server._executors["image-cache-client"] = ExecutorRegistration(
+                    client_id="image-cache-client",
+                    name="Image Cache",
+                    allowed_roots=[],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    executor_key="image-cache",
+                    supported_tools=["cache_image"],
+                )
+
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                    include_web_image_search=True,
+                )
+            tool_names = {tool.name for tool in tools}
+
+            self.assertIn("web_image_search", tool_names)
+            self.assertIn("cache_image", tool_names)
+
+    def test_web_image_search_instructions_tell_image_agents_to_use_best_url(self) -> None:
+        server = WorkspaceJSONServer.__new__(WorkspaceJSONServer)
+
+        instructions = server._augment_instructions_with_backend_tools(
+            "Return exactly one direct media URL.",
+            backend_tools=[
+                ProviderFunctionTool(
+                    name="web_image_search",
+                    description="Search images.",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                ),
+                ProviderFunctionTool(
+                    name="cache_image",
+                    description="Cache images.",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                )
+            ],
+            model="gpt-5.4",
+        )
+
+        self.assertIn("web_image_search", instructions)
+        self.assertIn("best_url", instructions)
+        self.assertIn("cache_image", instructions)
+        self.assertIn("cached_url", instructions)
+        self.assertIn("Do not call or write `web_fetch`", instructions)
+        self.assertIn("no other text", instructions)
+
+    def test_media_only_response_is_normalized_to_direct_image_url(self) -> None:
+        request = ProviderStreamRequest(
+            model="gpt-5.4",
+            messages=[],
+            latest_user_text="same picture",
+            backend_tools=[
+                ProviderFunctionTool(
+                    name="web_image_search",
+                    description="Search images.",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                )
+            ],
+        )
+
+        text = WorkspaceJSONServer._normalize_media_only_final_text(
+            request,
+            "The best image URL is:\nhttps://uploads.dailydot.com/2024/06/theyre-the-same-picture-2.png",
+        )
+
+        self.assertEqual(text, "https://uploads.dailydot.com/2024/06/theyre-the-same-picture-2.png")
 
     def test_file_executor_prefers_repo_memory_read_file_and_gpt_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
-            _, root_node = backend.workspace_service.create_project("Files", "")
-            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="Code")
-            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
-            snapshot = backend.conversation_service.get_snapshot(conversation.id)
-            caller_agent_instance_id = snapshot.agent_instances[0].id
-            server._executors["file-client"] = ExecutorRegistration(
-                client_id="file-client",
-                name="Files",
-                allowed_roots=[temp_dir],
-                scope="conversation",
-                target_node_id=conversation.tree_node_id,
-                supported_tools=["write_file", "list_files", "read_file"],
-            )
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Code")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+                server._executors["file-client"] = ExecutorRegistration(
+                    client_id="file-client",
+                    name="Files",
+                    allowed_roots=[temp_dir],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    supported_tools=["write_file", "list_files", "read_file"],
+                )
 
-            tools = server._build_backend_function_tools(
-                conversation_id=conversation.id,
-                caller_agent_instance_id=caller_agent_instance_id,
-            )
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                )
             tool_names = {tool.name for tool in tools}
 
             self.assertIn("read_file", tool_names)
@@ -69,32 +159,62 @@ class BackendToolInstructionTests(unittest.TestCase):
 
     def test_email_tools_are_exposed_when_email_executor_is_attached(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
-            _, root_node = backend.workspace_service.create_project("Mail", "")
-            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="Inbox")
-            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
-            snapshot = backend.conversation_service.get_snapshot(conversation.id)
-            caller_agent_instance_id = snapshot.agent_instances[0].id
-            server._executors["email-client"] = ExecutorRegistration(
-                client_id="email-client",
-                name="Email",
-                allowed_roots=[],
-                scope="conversation",
-                target_node_id=conversation.tree_node_id,
-                executor_key="email",
-                supported_tools=["list_email_messages", "read_email_message"],
-            )
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Inbox")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+                server._executors["email-client"] = ExecutorRegistration(
+                    client_id="email-client",
+                    name="Email",
+                    allowed_roots=[],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    executor_key="email",
+                    supported_tools=["list_email_messages", "read_email_message"],
+                )
 
-            tools = server._build_backend_function_tools(
-                conversation_id=conversation.id,
-                caller_agent_instance_id=caller_agent_instance_id,
-            )
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                )
             tool_names = {tool.name for tool in tools}
 
             self.assertIn("list_email_messages", tool_names)
             self.assertIn("read_email_message", tool_names)
             self.assertNotIn("send_email", tool_names)
             self.assertFalse(any(name.startswith("email.") for name in tool_names))
+
+    def _build_noauth_conversation(self, temp_dir: str, *, title: str):
+        backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+        server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+        client_id = server.open_client_session()
+        project_payload = server.dispatch(
+            client_id,
+            {
+                "method": "workspace.create_project",
+                "params": {"name": "Me", "description": ""},
+            },
+        )
+        conversation_payload = server.dispatch(
+            client_id,
+            {
+                "method": "workspace.create_conversation",
+                "params": {"selected_node_id": project_payload["root_node"]["id"], "title": title},
+            },
+        )
+        conversation = backend.conversation_repository.get(int(conversation_payload["conversation"]["id"]))
+        self.assertIsNotNone(conversation)
+        return backend, server, client_id, conversation
+
+    @contextmanager
+    def _session_identity(self, server: WorkspaceJSONServer, client_id: str):
+        session = server._get_client_session(client_id)
+        self.assertIsNotNone(session)
+        token = set_current_user(session.user if session is not None else None)
+        try:
+            yield
+        finally:
+            reset_current_user(token)
 
     def test_file_read_line_range_is_rejected_before_remote_executor(self) -> None:
         server = WorkspaceJSONServer.__new__(WorkspaceJSONServer)

@@ -7,6 +7,8 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     tiktoken = None
 
+from backend.auth import get_current_user
+from backend.data.db import Database
 from lib.workspace_defaults import PROFILE_TO_REASONING_EFFORT, ollama_model_supports_thinking
 from backend.data.repositories.agent_instance_repository import AgentInstanceRepository
 from backend.data.repositories.agent_repository import AgentRepository
@@ -26,7 +28,7 @@ from backend.models.project import Project
 from backend.models.tool_request import ExecutorRegistration
 from backend.models.tree_node import TreeNode
 from backend.shared_settings import BackendSettingsService
-from backend.services.workspace_access import user_owns_personal_project
+from backend.services.workspace_access import WorkspaceAccessPolicy
 from lib.workspace_protocol.contracts import (
     AgentTokenUsageSummary,
     ConversationSnapshot,
@@ -38,6 +40,7 @@ from lib.workspace_protocol.contracts import (
 class ConversationService:
     def __init__(
         self,
+        database: Database,
         agent_repository: AgentRepository,
         agent_instance_repository: AgentInstanceRepository,
         conversation_repository: ConversationRepository,
@@ -48,6 +51,7 @@ class ConversationService:
         settings_service: BackendSettingsService,
         llm_provider: LLMProvider,
     ) -> None:
+        self._database = database
         self._agent_repository = agent_repository
         self._agent_instance_repository = agent_instance_repository
         self._conversation_repository = conversation_repository
@@ -239,7 +243,11 @@ class ConversationService:
         model = project.default_model or global_settings.default_model
         response_profile = project.default_response_profile or global_settings.default_response_profile
         explicit_reasoning_effort = project.default_reasoning_effort or global_settings.default_reasoning_effort
-        instruction_text = project.instruction_text or global_settings.default_instruction_text
+        instruction_text = self._merge_instruction_text(
+            global_settings.default_instruction_text,
+            project.instruction_text,
+            project.instruction_mode,
+        )
         temperature = (
             project.default_temperature
             if project.default_temperature is not None
@@ -264,7 +272,7 @@ class ConversationService:
             if settings.default_temperature is not None:
                 temperature = settings.default_temperature
                 applied = True
-            if settings.instruction_text.strip():
+            if settings.instruction_mode != "inherit":
                 instruction_text = self._merge_instruction_text(
                     instruction_text,
                     settings.instruction_text,
@@ -705,7 +713,13 @@ class ConversationService:
         project = self._project_repository.get(conversation.project_id)
         if project is None:
             return False
-        return user_owns_personal_project(project, self._settings_service.get_current_user_id())
+        path = self._build_path(conversation.tree_node_id)
+        return WorkspaceAccessPolicy(self._database).user_can_access_node_path(
+            get_current_user(),
+            project,
+            path,
+            right="browse",
+        )
 
     def _get_base_conversation_config(
         self,
@@ -858,6 +872,8 @@ class ConversationService:
         agent_instructions = (getattr(global_settings, "agent_instructions", "") or "").strip()
         if not conversation.apply_global_agent_instructions or not agent_instructions:
             return config
+        if agent_instructions == config.instruction_text.strip():
+            return config
 
         combined_instructions = (
             f"{agent_instructions}\n\n{config.instruction_text.strip()}"
@@ -895,11 +911,18 @@ class ConversationService:
 
     @staticmethod
     def _merge_instruction_text(base_text: str, extra_text: str, mode: str) -> str:
+        normalized_mode = mode.strip().lower()
+        if normalized_mode == "overwrite":
+            normalized_mode = "override"
+        if normalized_mode == "inherit":
+            return base_text.strip()
         extra = extra_text.strip()
-        if not extra:
-            return base_text
-        if mode.strip().lower() == "append":
+        if normalized_mode == "append":
             base = base_text.strip()
+            if not extra:
+                return base
+            if base == extra:
+                return base
             if not base:
                 return extra
             return f"{base}\n\n{extra}"

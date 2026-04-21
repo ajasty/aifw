@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ui.app.config import REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
+from ui.app.config import CATEGORY_INSTRUCTION_MODE_OPTIONS, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,6 +25,7 @@ class ProjectDialog(QDialog):
         default_response_profile: str | None = None,
         default_reasoning_effort: str | None = None,
         instruction_text: str = "",
+        instruction_mode: str = "inherit",
         default_temperature: float | None = None,
         inherit_by_default: bool = True,
         archived: bool = False,
@@ -60,8 +61,16 @@ class ProjectDialog(QDialog):
         self._reasoning_effort_combo.addItems(REASONING_EFFORT_OPTIONS)
         self._reasoning_effort_combo.setCurrentText(default_reasoning_effort or "")
 
+        self._instruction_mode_combo = QComboBox()
+        self._instruction_mode_combo.addItem("Inherit global instructions", "inherit")
+        self._instruction_mode_combo.addItem("Overwrite inherited instructions", "override")
+        self._instruction_mode_combo.addItem("Append to inherited instructions", "append")
+        self._set_combo_value(self._instruction_mode_combo, self._normalize_instruction_mode(instruction_mode))
+        self._instruction_mode_combo.currentIndexChanged.connect(self._sync_instruction_text_enabled)
+
         self._instruction_edit = QPlainTextEdit(instruction_text)
         self._instruction_edit.setPlaceholderText("Project-level instructions applied to inheriting conversations")
+        self._sync_instruction_text_enabled()
 
         self._temperature_edit = QLineEdit("" if default_temperature is None else f"{default_temperature:g}")
         self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
@@ -83,6 +92,7 @@ class ProjectDialog(QDialog):
         form.addRow("Default Model", self._model_combo)
         form.addRow("Response Profile", self._response_profile_combo)
         form.addRow("Thinking Level", self._reasoning_effort_combo)
+        form.addRow("Instruction Mode", self._instruction_mode_combo)
         form.addRow("Instruction Text", self._instruction_edit)
         form.addRow("Default Temperature", self._temperature_edit)
 
@@ -115,7 +125,13 @@ class ProjectDialog(QDialog):
         value = self._reasoning_effort_combo.currentText().strip().lower()
         return value or None
 
+    def instruction_mode(self) -> str:
+        value = self._instruction_mode_combo.currentData()
+        return self._normalize_instruction_mode(value)
+
     def instruction_text(self) -> str:
+        if self.instruction_mode() == "inherit":
+            return ""
         return self._instruction_edit.toPlainText().strip()
 
     def default_temperature(self) -> float | None:
@@ -129,3 +145,24 @@ class ProjectDialog(QDialog):
 
     def archived(self) -> bool:
         return self._archived_checkbox.isChecked()
+
+    def _sync_instruction_text_enabled(self) -> None:
+        inherited = self.instruction_mode() == "inherit"
+        self._instruction_edit.setEnabled(not inherited)
+        self._instruction_edit.setPlaceholderText(
+            "Inherited from global instructions"
+            if inherited
+            else "Project-level instructions applied to inheriting conversations"
+        )
+
+    @staticmethod
+    def _normalize_instruction_mode(value: object) -> str:
+        mode = str(value or "").strip().lower()
+        if mode == "overwrite":
+            mode = "override"
+        return mode if mode in CATEGORY_INSTRUCTION_MODE_OPTIONS else "inherit"
+
+    @staticmethod
+    def _set_combo_value(combo: QComboBox, value: str) -> None:
+        index = combo.findData(value)
+        combo.setCurrentIndex(index if index >= 0 else 0)

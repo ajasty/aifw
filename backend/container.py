@@ -92,6 +92,7 @@ def build_backend_services(
     tool_request_repository = ToolRequestRepository(database)
 
     workspace_service = WorkspaceService(
+        database,
         agent_repository,
         agent_instance_repository,
         settings_repository,
@@ -102,6 +103,7 @@ def build_backend_services(
         settings_service,
     )
     conversation_service = ConversationService(
+        database,
         agent_repository,
         agent_instance_repository,
         conversation_repository,

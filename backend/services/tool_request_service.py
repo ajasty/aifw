@@ -50,6 +50,7 @@ GLOBAL_MEMORY_TOOL_NAMES = set(MEMORY_TOOL_NAMES)
 ROOTLESS_SAFE_TOOL_NAMES = {
     "browser.get_url",
     "browser.set_url",
+    "cache_image",
 } | set(EMAIL_TOOL_NAMES) | GLOBAL_MEMORY_TOOL_NAMES
 
 SAFE_TOOL_NAMES = (

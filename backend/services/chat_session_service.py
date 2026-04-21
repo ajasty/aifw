@@ -603,6 +603,8 @@ class ChatSessionService:
                 "- Messages can identify either human or agent participants; use those participant labels instead of assuming all user turns are human.",
                 f"- You are currently responding as the agent '{active_agent_name}'.",
                 "- Use these participant labels to distinguish human input from prior agent-authored turns.",
+                "- If the agent instructions specify an exact output format, that format is mandatory even when it is not conversational.",
+                "- If the agent instructions require a media-only URL or image response, search-result pages, meme-generator pages, galleries, and article pages are not media; use a direct image URL ending in .gif, .jpg, .jpeg, .png, .webp, or .avif.",
             ]
         ).strip()
         base = base_instructions.strip()
@@ -628,7 +630,8 @@ class ChatSessionService:
                 "Manual response mode:",
                 "- You were explicitly asked to contribute the next reply using the current conversation state.",
                 "- Do not imply that a new human message arrived unless one is present in the transcript.",
-                "- Continue the conversation naturally as this agent.",
+                "- Write the next assistant turn as this agent while obeying any stricter output format in the agent instructions.",
+                "- If those instructions require a media-only URL or image response, return only that media item with no explanatory text.",
             ]
         ).strip()
         return f"{identity_note}\n\n{manual_note}"

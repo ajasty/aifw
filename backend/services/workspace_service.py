@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from backend.auth import get_current_user
+from backend.data.db import Database
 from backend.data.repositories.agent_instance_repository import AgentInstanceRepository
 from backend.data.repositories.agent_repository import AgentRepository
 from backend.data.repositories.app_settings_repository import AppSettingsRepository
@@ -16,10 +18,14 @@ from backend.models.tree_node import TreeNode
 from backend.shared_settings import BackendSettingsService
 from backend.services.workspace_access import (
     PERSONAL_PROJECT_NAME,
+    WorkspaceAccessPolicy,
     is_personal_project_name,
     user_owns_personal_project,
 )
+from lib.local_aliases import LOCAL_ALIAS_METADATA_KEY, local_alias_metadata
+from lib.remote_aliases import REMOTE_ALIAS_METADATA_KEY, remote_alias_metadata
 from lib.workspace_protocol.contracts import (
+    CategoryDropOptions,
     CategorySummary,
     MoveTarget,
     ProjectSummary,
@@ -27,11 +33,13 @@ from lib.workspace_protocol.contracts import (
     WorkspaceBrowseResult,
     WorkspaceSnapshot,
 )
+from lib.workspace_protocol.entities import RemoteAlias
 
 
 class WorkspaceService:
     def __init__(
         self,
+        database: Database,
         agent_repository: AgentRepository,
         agent_instance_repository: AgentInstanceRepository,
         app_settings_repository: AppSettingsRepository,
@@ -41,6 +49,7 @@ class WorkspaceService:
         message_repository: MessageRepository,
         settings_service: BackendSettingsService,
     ) -> None:
+        self._database = database
         self._agent_repository = agent_repository
         self._agent_instance_repository = agent_instance_repository
         self._app_settings_repository = app_settings_repository
@@ -51,30 +60,19 @@ class WorkspaceService:
         self._settings_service = settings_service
 
     def load_workspace(self) -> WorkspaceSnapshot:
-        projects = self._visible_projects(ensure_personal_project=True)
-        active_project_ids = {project.id for project in projects}
-        tree_nodes = [
-            node
-            for node in self._tree_repository.list_all(include_archived_conversations=False)
-            if node.project_id in active_project_ids
-        ]
+        projects, tree_nodes = self._visible_workspace(ensure_personal_project=True)
+        active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
             for conversation in self._conversation_repository.list_all(include_archived=False)
-            if conversation.project_id in active_project_ids
+            if conversation.tree_node_id in active_tree_node_ids
         ]
         conversations_by_tree_node = {conversation.tree_node_id: conversation for conversation in conversations}
         return WorkspaceSnapshot(projects=projects, tree_nodes=tree_nodes, conversations_by_tree_node=conversations_by_tree_node)
 
     def get_state_token(self) -> str:
         settings_count, settings_updated_at = self._app_settings_repository.get_state_summary()
-        projects = self._visible_projects(ensure_personal_project=True)
-        active_project_ids = {project.id for project in projects}
-        tree_nodes = [
-            node
-            for node in self._tree_repository.list_all(include_archived_conversations=False)
-            if node.project_id in active_project_ids
-        ]
+        projects, tree_nodes = self._visible_workspace(ensure_personal_project=True)
         project_count = len(projects)
         project_updated_at = max((project.updated_at for project in projects), default="")
         tree_count = len(tree_nodes)
@@ -100,6 +98,7 @@ class WorkspaceService:
         default_response_profile: str | None = None,
         default_reasoning_effort: str | None = None,
         instruction_text: str | None = None,
+        instruction_mode: str | None = None,
         default_temperature: float | None = None,
         inherit_by_default: bool | None = None,
         archived: bool = False,
@@ -109,6 +108,7 @@ class WorkspaceService:
         del default_response_profile
         del default_reasoning_effort
         del instruction_text
+        del instruction_mode
         del default_temperature
         del inherit_by_default
         del archived
@@ -131,6 +131,7 @@ class WorkspaceService:
         default_response_profile: str | None = None,
         default_reasoning_effort: str | None = None,
         instruction_text: str | None = None,
+        instruction_mode: str | None = None,
         default_temperature: float | None = None,
         inherit_by_default: bool | None = None,
         archived: bool = False,
@@ -151,7 +152,8 @@ class WorkspaceService:
                 if default_reasoning_effort is not None
                 else global_settings.default_reasoning_effort
             ),
-            instruction_text=instruction_text if instruction_text is not None else global_settings.default_instruction_text,
+            instruction_text=instruction_text if instruction_text is not None else "",
+            instruction_mode=instruction_mode or "inherit",
             default_temperature=default_temperature
             if default_temperature is not None
             else global_settings.default_temperature,
@@ -181,6 +183,7 @@ class WorkspaceService:
         default_response_profile: str | None,
         default_reasoning_effort: str | None,
         instruction_text: str,
+        instruction_mode: str,
         default_temperature: float | None,
         inherit_by_default: bool,
         archived: bool,
@@ -198,6 +201,7 @@ class WorkspaceService:
             default_response_profile=default_response_profile,
             default_reasoning_effort=default_reasoning_effort,
             instruction_text=instruction_text,
+            instruction_mode=instruction_mode,
             default_temperature=default_temperature,
             inherit_by_default=inherit_by_default,
             archived=archived,
@@ -219,7 +223,7 @@ class WorkspaceService:
         default_response_profile: str | None = None,
         default_reasoning_effort: str | None = None,
         instruction_text: str = "",
-        instruction_mode: str = "override",
+        instruction_mode: str = "inherit",
         default_temperature: float | None = None,
         can_read_parent_memories: bool = True,
         additional_metadata: dict[str, Any] | None = None,
@@ -244,6 +248,29 @@ class WorkspaceService:
             metadata_json=settings.to_metadata_json(),
         )
 
+    def create_local_alias(self, parent_node_id: int, target_node_id: int, *, title: str | None = None) -> TreeNode:
+        parent_node = self._require_container_node(parent_node_id, resolve_alias=False)
+        target_node = self.get_node(target_node_id)
+        if target_node is None or target_node.node_type != "category":
+            raise LookupError(f"Category node {target_node_id} was not found")
+        if not self._node_has_effective_right(target_node, "browse"):
+            raise PermissionError("You do not have access to this category.")
+        alias_title = str(title or target_node.title or "Alias").strip() or "Alias"
+        metadata = {
+            LOCAL_ALIAS_METADATA_KEY: local_alias_metadata(
+                target_node.id,
+                target_node.stable_id,
+                alias_title,
+            )
+        }
+        return self._tree_repository.create(
+            project_id=parent_node.project_id,
+            parent_id=parent_node.id,
+            node_type="category",
+            title=alias_title,
+            metadata_json=metadata,
+        )
+
     def create_conversation_with_project_defaults(
         self,
         selected_node_id: int,
@@ -266,7 +293,11 @@ class WorkspaceService:
             model_override = project.default_model or global_settings.default_model
             response_profile_override = project.default_response_profile or global_settings.default_response_profile
             reasoning_effort_override = project.default_reasoning_effort or global_settings.default_reasoning_effort
-            instruction_override = project.instruction_text or global_settings.default_instruction_text
+            instruction_override = self._merge_instruction_text(
+                global_settings.default_instruction_text,
+                project.instruction_text,
+                project.instruction_mode,
+            )
             temperature_override = (
                 project.default_temperature
                 if project.default_temperature is not None
@@ -321,6 +352,7 @@ class WorkspaceService:
             default_response_profile=current.default_response_profile,
             default_reasoning_effort=current.default_reasoning_effort,
             instruction_text=current.instruction_text,
+            instruction_mode=current.instruction_mode,
             default_temperature=current.default_temperature,
             inherit_by_default=current.inherit_by_default,
             archived=current.archived,
@@ -340,9 +372,11 @@ class WorkspaceService:
         default_temperature: float | None,
         can_read_parent_memories: bool,
     ) -> TreeNode:
-        node = self._require_personal_node(node_id)
+        node = self._require_node_right(node_id, "write")
         if node is None or node.node_type != "category":
             raise LookupError(f"Category node {node_id} was not found")
+        if node.local_alias is not None:
+            raise ValueError("Aliases use the target category settings.")
         current_settings = CategorySettings.from_metadata_json(node.metadata_json)
         node = self._tree_repository.update_title(node_id, title.strip() or "New Category")
         updated_settings = CategorySettings(
@@ -359,7 +393,7 @@ class WorkspaceService:
         return self._tree_repository.update_metadata(node.id, updated_settings.to_metadata_json())
 
     def rename_conversation(self, conversation_id: int, title: str) -> Conversation:
-        self._require_personal_conversation(conversation_id)
+        self._require_conversation_right(conversation_id, "write")
         conversation = self._conversation_repository.update_title(conversation_id, title)
         self._tree_repository.update_title(conversation.tree_node_id, conversation.title)
         return conversation
@@ -377,6 +411,42 @@ class WorkspaceService:
         if node.node_type == "category" and self._is_descendant(candidate_id=new_parent.id, ancestor_id=node.id):
             raise ValueError("A category cannot be moved into itself or one of its descendants.")
         return self._tree_repository.update_parent(node.id, new_parent.id)
+
+    def get_category_drop_options(self, node_id: int, target_parent_id: int) -> CategoryDropOptions:
+        node = self.get_node(node_id)
+        target_parent = self.get_node(target_parent_id)
+        move_parent = target_parent
+        if target_parent is not None:
+            try:
+                move_parent = self._resolve_local_alias_target(target_parent)
+            except LookupError:
+                move_parent = None
+        can_alias = False
+        can_move = False
+        if (
+            node is not None
+            and target_parent is not None
+            and node.node_type == "category"
+            and target_parent.node_type in {"project", "category"}
+            and node.id != target_parent.id
+        ):
+            can_alias = self._node_has_effective_right(node, "browse") and self._node_has_effective_right(
+                target_parent,
+                "write",
+            )
+            can_move = (
+                move_parent is not None
+                and node.project_id == move_parent.project_id
+                and self._node_has_effective_right(node, "write")
+                and self._node_has_effective_right(move_parent, "write")
+                and not self._is_descendant(candidate_id=move_parent.id, ancestor_id=node.id)
+            )
+        return CategoryDropOptions(
+            source_node_id=node_id,
+            target_parent_id=target_parent_id,
+            can_move=can_move,
+            can_alias=can_alias,
+        )
 
     def list_move_targets(self, node_id: int) -> list[MoveTarget]:
         node = self._require_movable_node(node_id)
@@ -405,7 +475,7 @@ class WorkspaceService:
         node = self._tree_repository.get(node_id)
         if node is None:
             return
-        self._require_personal_project(node.project_id)
+        self._require_node_right(node.id, "write")
         if node.node_type == "conversation":
             conversation = self._conversation_repository.get_by_tree_node_id(node_id)
             if conversation is not None:
@@ -417,13 +487,19 @@ class WorkspaceService:
 
     def get_node(self, node_id: int) -> TreeNode | None:
         node = self._tree_repository.get(node_id)
-        if node is None or not self._project_is_personal(node.project_id):
+        if node is None:
+            return None
+        _, visible_nodes = self._visible_workspace(ensure_personal_project=False)
+        if node.id not in {item.id for item in visible_nodes}:
             return None
         return node
 
     def get_project(self, project_id: int) -> Project | None:
         project = self._project_repository.get(project_id)
-        if project is None or not user_owns_personal_project(project, self._settings_service.get_current_user_id()):
+        if project is None:
+            return None
+        visible_projects, _ = self._visible_workspace(ensure_personal_project=False)
+        if project.id not in {item.id for item in visible_projects}:
             return None
         return project
 
@@ -445,17 +521,12 @@ class WorkspaceService:
 
     def list_channels(self, path: str | None = None) -> WorkspaceBrowseResult:
         requested_path = str(path or "/").strip() or "/"
-        projects = self._visible_projects(ensure_personal_project=True)
-        active_project_ids = {project.id for project in projects}
-        tree_nodes = [
-            node
-            for node in self._tree_repository.list_all(include_archived_conversations=False)
-            if node.project_id in active_project_ids
-        ]
+        _, tree_nodes = self._visible_workspace(ensure_personal_project=True)
+        active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
             for conversation in self._conversation_repository.list_all(include_archived=False)
-            if conversation.project_id in active_project_ids
+            if conversation.tree_node_id in active_tree_node_ids
         ]
         conversations_by_tree_node = {conversation.tree_node_id: conversation for conversation in conversations}
         children_by_parent: dict[int, list[TreeNode]] = {}
@@ -530,15 +601,23 @@ class WorkspaceService:
         root_node = self._tree_repository.get_project_root(project_id)
         if root_node is None:
             raise LookupError(f"Project {project_id} has no tree root")
-        tree_nodes = [node for node in self._tree_repository.list_all(include_archived_conversations=False) if node.project_id == project_id]
+        _, visible_nodes = self._visible_workspace(ensure_personal_project=False)
+        tree_nodes = [node for node in visible_nodes if node.project_id == project_id]
         category_count = sum(1 for node in tree_nodes if node.node_type == "category")
         conversation_count = sum(1 for node in tree_nodes if node.node_type == "conversation")
+        global_settings = self._settings_service.get_global_settings()
         return ProjectSummary(
             project=project,
             root_node=root_node,
             category_count=category_count,
             conversation_count=conversation_count,
-            instruction_preview=self._preview_text(project.instruction_text),
+            instruction_preview=self._preview_text(
+                self._merge_instruction_text(
+                    global_settings.default_instruction_text,
+                    project.instruction_text,
+                    project.instruction_mode,
+                )
+            ),
         )
 
     def get_category_settings(self, node_id: int) -> CategorySettings:
@@ -547,16 +626,41 @@ class WorkspaceService:
             raise LookupError(f"Category node {node_id} was not found")
         return CategorySettings.from_metadata_json(node.metadata_json)
 
+    def set_remote_alias(
+        self,
+        node_id: int,
+        *,
+        host: str,
+        port: int,
+        path: str = "/",
+        label: str = "",
+    ) -> TreeNode:
+        node = self._require_personal_node(node_id)
+        if node.node_type not in {"project", "category"}:
+            raise ValueError("Remote aliases can only be attached to project or category nodes.")
+        metadata = dict(node.metadata_json)
+        metadata[REMOTE_ALIAS_METADATA_KEY] = remote_alias_metadata(host, port, path, label)
+        return self._tree_repository.update_metadata(node.id, metadata)
+
+    def clear_remote_alias(self, node_id: int) -> TreeNode:
+        node = self._require_personal_node(node_id)
+        metadata = dict(node.metadata_json)
+        metadata.pop(REMOTE_ALIAS_METADATA_KEY, None)
+        return self._tree_repository.update_metadata(node.id, metadata)
+
+    def resolve_remote_alias(self, node_id: int) -> RemoteAlias:
+        node = self._require_personal_node(node_id)
+        if node.remote_alias is None:
+            raise LookupError(f"Node {node_id} is not a remote alias.")
+        return node.remote_alias
+
     def get_category_summary(self, node_id: int) -> CategorySummary:
         node = self.get_node(node_id)
         if node is None or node.node_type != "category":
             raise LookupError(f"Category node {node_id} was not found")
         settings = CategorySettings.from_metadata_json(node.metadata_json)
-        tree_nodes = [
-            item
-            for item in self._tree_repository.list_all(include_archived_conversations=False)
-            if item.project_id == node.project_id
-        ]
+        _, visible_nodes = self._visible_workspace(ensure_personal_project=False)
+        tree_nodes = [item for item in visible_nodes if item.project_id == node.project_id]
         descendants = self._collect_descendant_ids(node.id, tree_nodes)
         child_category_count = 0
         child_conversation_count = 0
@@ -572,7 +676,7 @@ class WorkspaceService:
             settings=settings,
             child_category_count=child_category_count,
             child_conversation_count=child_conversation_count,
-            instruction_preview=self._preview_text(settings.instruction_text),
+            instruction_preview=self._preview_text(self._effective_instruction_text_for_category(node)),
         )
 
     def summarize_node(self, node_id: int) -> dict[str, Any]:
@@ -601,12 +705,119 @@ class WorkspaceService:
             summary["last_message"] = messages[-1] if messages else None
         return summary
 
-    def _visible_projects(self, *, ensure_personal_project: bool) -> list[Project]:
+    def _visible_workspace(self, *, ensure_personal_project: bool) -> tuple[list[Project], list[TreeNode]]:
         if ensure_personal_project:
-            personal_project = self._ensure_personal_project()
-            return [personal_project[0]] if personal_project is not None else []
-        personal_project = self._find_personal_project()
-        return [personal_project] if personal_project is not None and not personal_project.archived else []
+            self._ensure_personal_project()
+
+        user = get_current_user()
+        if user is None or user.disabled:
+            return [], []
+
+        projects = self._project_repository.list_all(include_archived=False)
+        tree_nodes = self._tree_repository.list_all(include_archived_conversations=False)
+        project_by_id = {project.id: project for project in projects if not project.archived}
+        root_by_project: dict[int, TreeNode] = {}
+        for node in tree_nodes:
+            if node.node_type == "project" and node.parent_id is None and node.project_id not in root_by_project:
+                root_by_project[node.project_id] = node
+
+        policy = WorkspaceAccessPolicy(self._database)
+        visible_project_ids: set[int] = set()
+        full_project_ids: set[int] = set()
+        visible_node_ids: set[int] = set()
+        children_by_parent = self._children_by_parent(tree_nodes)
+        node_by_id = {node.id: node for node in tree_nodes}
+
+        for project in projects:
+            if project.archived:
+                continue
+            root_node = root_by_project.get(project.id)
+            if policy.user_can_access_project(user, project, right="browse", root_node=root_node):
+                visible_project_ids.add(project.id)
+                full_project_ids.add(project.id)
+                continue
+            if policy.user_can_access_project(user, project, right="visibility", root_node=root_node):
+                visible_project_ids.add(project.id)
+                if root_node is not None:
+                    visible_node_ids.add(root_node.id)
+
+        for node in tree_nodes:
+            project = project_by_id.get(node.project_id)
+            if project is None or node.project_id in full_project_ids:
+                continue
+            if policy.user_can_access_node(user, node, right="browse"):
+                visible_project_ids.add(node.project_id)
+                self._add_node_and_descendants(node.id, children_by_parent, visible_node_ids)
+                continue
+            if policy.user_can_access_node(user, node, right="visibility"):
+                visible_project_ids.add(node.project_id)
+                visible_node_ids.add(node.id)
+
+        for node_id in list(visible_node_ids):
+            self._add_ancestors(node_id, node_by_id, visible_node_ids)
+
+        visible_projects = [project for project in projects if project.id in visible_project_ids]
+        visible_nodes = [
+            node
+            for node in tree_nodes
+            if node.project_id in full_project_ids or node.id in visible_node_ids
+        ]
+        return visible_projects, visible_nodes
+
+    def _node_has_effective_right(self, node: TreeNode, right: str) -> bool:
+        project = self._project_repository.get(node.project_id)
+        if project is None:
+            return False
+        path = self._build_raw_path(node.id)
+        return WorkspaceAccessPolicy(self._database).user_can_access_node_path(
+            get_current_user(),
+            project,
+            path,
+            right=right,
+        )
+
+    def _build_raw_path(self, node_id: int) -> list[TreeNode]:
+        path: list[TreeNode] = []
+        current = self._tree_repository.get(node_id)
+        while current is not None:
+            path.append(current)
+            if current.parent_id is None:
+                break
+            current = self._tree_repository.get(current.parent_id)
+        return list(reversed(path))
+
+    @staticmethod
+    def _children_by_parent(tree_nodes: list[TreeNode]) -> dict[int, list[TreeNode]]:
+        children_by_parent: dict[int, list[TreeNode]] = {}
+        for node in tree_nodes:
+            if node.parent_id is None:
+                continue
+            children_by_parent.setdefault(node.parent_id, []).append(node)
+        return children_by_parent
+
+    @staticmethod
+    def _add_node_and_descendants(
+        node_id: int,
+        children_by_parent: dict[int, list[TreeNode]],
+        visible_node_ids: set[int],
+    ) -> None:
+        stack = [node_id]
+        while stack:
+            current_id = stack.pop()
+            if current_id in visible_node_ids:
+                continue
+            visible_node_ids.add(current_id)
+            stack.extend(child.id for child in children_by_parent.get(current_id, []))
+
+    @staticmethod
+    def _add_ancestors(node_id: int, node_by_id: dict[int, TreeNode], visible_node_ids: set[int]) -> None:
+        current = node_by_id.get(node_id)
+        while current is not None and current.parent_id is not None:
+            parent = node_by_id.get(current.parent_id)
+            if parent is None:
+                break
+            visible_node_ids.add(parent.id)
+            current = parent
 
     def _ensure_personal_project(self) -> tuple[Project, TreeNode] | None:
         user_id = self._settings_service.get_current_user_id()
@@ -628,6 +839,7 @@ class WorkspaceService:
                 default_response_profile=project.default_response_profile,
                 default_reasoning_effort=project.default_reasoning_effort,
                 instruction_text=project.instruction_text,
+                instruction_mode=project.instruction_mode,
                 default_temperature=project.default_temperature,
                 inherit_by_default=project.inherit_by_default,
                 archived=False,
@@ -672,6 +884,14 @@ class WorkspaceService:
             raise PermissionError("You do not have access to this project.")
         return project
 
+    def _require_node_right(self, node_id: int, right: str) -> TreeNode:
+        node = self._tree_repository.get(node_id)
+        if node is None:
+            raise LookupError(f"Tree node {node_id} was not found")
+        if not self._node_has_effective_right(node, right):
+            raise PermissionError("You do not have access to this node.")
+        return node
+
     def _require_personal_node(self, node_id: int) -> TreeNode:
         node = self._tree_repository.get(node_id)
         if node is None:
@@ -679,11 +899,13 @@ class WorkspaceService:
         self._require_personal_project(node.project_id)
         return node
 
-    def _require_personal_conversation(self, conversation_id: int) -> Conversation:
+    def _require_conversation_right(self, conversation_id: int, right: str) -> Conversation:
         conversation = self._conversation_repository.get(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
-        self._require_personal_project(conversation.project_id)
+        node = self._tree_repository.get(conversation.tree_node_id)
+        if node is None or not self._node_has_effective_right(node, right):
+            raise PermissionError("You do not have access to this conversation.")
         return conversation
 
     def _create_conversation_record(
@@ -730,18 +952,32 @@ class WorkspaceService:
         )
         return tree_node, conversation
 
-    def _require_container_node(self, selected_node_id: int) -> TreeNode:
+    def _require_container_node(self, selected_node_id: int, *, resolve_alias: bool = True) -> TreeNode:
         selected = self.get_node(selected_node_id)
         if selected is None:
             raise LookupError(f"Tree node {selected_node_id} was not found")
+        if resolve_alias:
+            selected = self._resolve_local_alias_target(selected)
         if selected.node_type == "conversation":
             if selected.parent_id is None:
                 raise ValueError("Conversation nodes must have a parent container")
             parent = self.get_node(selected.parent_id)
             if parent is None:
                 raise LookupError(f"Parent node {selected.parent_id} was not found")
+            if resolve_alias:
+                parent = self._resolve_local_alias_target(parent)
+            self._require_node_right(parent.id, "write")
             return parent
+        self._require_node_right(selected.id, "write")
         return selected
+
+    def _resolve_local_alias_target(self, node: TreeNode) -> TreeNode:
+        if node.local_alias is None:
+            return node
+        target = self.get_node(node.local_alias.target_node_id)
+        if target is None:
+            raise LookupError(f"Alias target {node.local_alias.target_node_id} was not found")
+        return target
 
     def _require_movable_node(self, node_id: int) -> TreeNode:
         node = self.get_node(node_id)
@@ -749,14 +985,17 @@ class WorkspaceService:
             raise LookupError(f"Tree node {node_id} was not found")
         if node.node_type == "project":
             raise ValueError("Project roots cannot be moved.")
+        self._require_node_right(node.id, "write")
         return node
 
     def _require_move_destination(self, node_id: int) -> TreeNode:
         node = self.get_node(node_id)
         if node is None:
             raise LookupError(f"Destination node {node_id} was not found")
+        node = self._resolve_local_alias_target(node)
         if node.node_type not in {"project", "category"}:
             raise ValueError("Nodes can only be moved under a project root or category.")
+        self._require_node_right(node.id, "write")
         return node
 
     def _is_descendant(self, *, candidate_id: int, ancestor_id: int) -> bool:
@@ -790,10 +1029,50 @@ class WorkspaceService:
     def _preview_text(text: str, limit: int = 160) -> str:
         normalized = " ".join(text.strip().split())
         if not normalized:
-            return "No project instructions"
+            return "No instructions"
         if len(normalized) <= limit:
             return normalized
         return normalized[: limit - 3].rstrip() + "..."
+
+    def _effective_instruction_text_for_category(self, node: TreeNode) -> str:
+        project = self._project_repository.get(node.project_id)
+        if project is None:
+            return ""
+        global_settings = self._settings_service.get_global_settings()
+        instruction_text = self._merge_instruction_text(
+            global_settings.default_instruction_text,
+            project.instruction_text,
+            project.instruction_mode,
+        )
+        for path_node in self.get_node_path(node.id)[1:]:
+            if path_node.node_type != "category":
+                continue
+            settings = CategorySettings.from_metadata_json(path_node.metadata_json)
+            if settings.instruction_mode == "inherit":
+                continue
+            instruction_text = self._merge_instruction_text(
+                instruction_text,
+                settings.instruction_text,
+                settings.instruction_mode,
+            )
+        return instruction_text
+
+    @staticmethod
+    def _merge_instruction_text(base_text: str, extra_text: str, mode: str) -> str:
+        normalized_mode = str(mode or "").strip().lower()
+        if normalized_mode == "overwrite":
+            normalized_mode = "override"
+        if normalized_mode == "inherit":
+            return base_text.strip()
+        extra = extra_text.strip()
+        if normalized_mode == "append":
+            base = base_text.strip()
+            if not extra:
+                return base
+            if not base or base == extra:
+                return extra
+            return f"{base}\n\n{extra}"
+        return extra
 
     def _make_browse_entry(
         self,
@@ -811,6 +1090,8 @@ class WorkspaceService:
             is_container=node.node_type in {"project", "category"},
             child_count=child_count if node.node_type in {"project", "category"} else 0,
             conversation_id=conversation.id if conversation is not None else None,
+            remote_alias=node.remote_alias,
+            local_alias=node.local_alias,
         )
 
     @staticmethod

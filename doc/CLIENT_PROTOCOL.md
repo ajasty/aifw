@@ -100,7 +100,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `6`
+- Current protocol version: `10`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -119,7 +119,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=6`
+- `ws://127.0.0.1:8765/ws?protocol_version=9`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -147,13 +147,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":6}
+{"protocol_version":9}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":6}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":9}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -164,7 +164,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 6,
+    "protocol_version": 9,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -185,11 +185,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=6` implicitly creates a client session, and the first text
+`/ws?protocol_version=9` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":6}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":9}}
 ```
 
 Important behavior:
@@ -290,8 +290,10 @@ Rules:
 With one shared backend instance:
 
 - all connected clients receive the same `settings.changed`
-- all connected clients receive the same `workspace.changed`
-- all connected clients receive the same `conversation.changed`
+- clients receive `workspace.changed` and `conversation.changed` only when the
+  target is visible to the session at delivery time
+- clients receive `workspace.visibility_changed` only when their visible tree may
+  have changed because of a permission, role, or user-state update
 - all connected clients receive shared `tool.*` state events like `tool.claimed`
   and `tool.completed`
 - only registered executor clients receive targeted `tool.requested` events for
@@ -301,7 +303,8 @@ With one shared backend instance:
 
 This means:
 
-- use `workspace.changed` and `conversation.changed` to invalidate UI caches
+- use `workspace.changed`, `workspace.visibility_changed`, and
+  `conversation.changed` to invalidate UI caches
 - use `chat.delta` only as a smooth live-update hint for the initiating client
 - always reconcile from `conversation.get_snapshot` after important events
 
@@ -310,7 +313,8 @@ Recommended client rule:
 - treat events as invalidation hints, not as complete state payloads
 
 The event payloads usually include IDs and a reason, but not a full updated
-object graph.
+object graph. Permission-related visibility events are intentionally redacted so
+the payload does not reveal a hidden node path or ID.
 
 The backend also exposes cheap state-token methods:
 
@@ -319,6 +323,83 @@ The backend also exposes cheap state-token methods:
 
 These are intended for fallback polling. Clients can compare tokens first and
 only request a full snapshot if the token changed.
+
+## Update And Invalidation Schema
+
+Async events fall into two client-facing categories:
+
+- **Update events** identify a visible object that changed. They may include
+  IDs such as `project_id`, `node_id`, or `conversation_id`. Clients can use
+  those IDs to refresh a specific branch or snapshot, but should still treat the
+  event as a hint and reconcile from the backend.
+- **Invalidation events** say that a visible cache may no longer be valid, but
+  deliberately avoid naming the hidden object that caused the change. Clients
+  should reload the relevant snapshot or state token.
+
+Every persisted update or invalidation event may include:
+
+```json
+{
+  "change_event_id": 42,
+  "reason": "conversation_updated"
+}
+```
+
+`change_event_id` is a monotonic database-local event ID. It is useful for
+diagnostics, deduplication, or "last event seen" bookkeeping inside one backend
+database. It is not a durable cross-shard identity and clients must not treat it
+as globally meaningful.
+
+Workspace update payloads follow this loose shape:
+
+```json
+{
+  "reason": "conversation_updated",
+  "project_id": 1,
+  "node_id": 25,
+  "conversation_id": 100,
+  "scope": "metadata",
+  "change_event_id": 42
+}
+```
+
+Fields are optional because different reasons affect different resources.
+Common fields:
+
+- `reason`: short machine-readable cause.
+- `project_id`: local project ID when known and visible.
+- `node_id`: local tree node ID when known and visible.
+- `target_node_id`: alternate node ID field used by some tool/executor paths.
+- `conversation_id`: local conversation ID when known and visible.
+- `conversation_ids`: list of affected conversation IDs for some broad events.
+- `scope`: optional narrower hint such as `metadata`.
+- `change_event_id`: local persisted event ID.
+
+Visibility invalidation payloads follow this redacted shape:
+
+```json
+{
+  "reason": "permission_added",
+  "scope": "visibility",
+  "requires_workspace_reload": true,
+  "requires_auth_refresh": true,
+  "change_event_id": 43
+}
+```
+
+`workspace.visibility_changed` intentionally omits `project_id`, `node_id`,
+`conversation_id`, target path, and permission details. A permission grant might
+refer to a node the user could not previously see, and a permission revocation
+might refer to a node the user can no longer see. The safe client behavior is:
+
+- reload `workspace.load`, or reload the currently mounted branch if the client
+  has a branch-level cache
+- refresh authentication/session state when `requires_auth_refresh` is present
+- preserve a selected/open conversation only if the refreshed workspace still
+  contains it
+
+For v1, clients do not subscribe to individual nodes. The backend fans events to
+connected sessions and checks visibility at delivery time.
 
 ## Core Data Shapes
 
@@ -335,6 +416,7 @@ All dates are string timestamps as stored by the backend.
   "default_response_profile": "balanced",
   "default_reasoning_effort": null,
   "instruction_text": "Project-level instructions",
+  "instruction_mode": "inherit",
   "default_temperature": 0.2,
   "inherit_by_default": true,
   "archived": false,
@@ -343,27 +425,73 @@ All dates are string timestamps as stored by the backend.
 }
 ```
 
+Project `instruction_mode` uses the same values as category settings: `inherit`,
+`override`, or `append`.
+
 ### `TreeNode`
 
 ```json
 {
   "id": 10,
+  "stable_id": "node_s9oP...",
   "project_id": 1,
   "parent_id": 5,
   "node_type": "category",
   "title": "Research",
   "sort_order": 20,
+  "remote_alias": null,
+  "local_alias": null,
   "metadata_json": {},
   "created_at": "...",
   "updated_at": "..."
 }
 ```
 
+`stable_id` is the durable opaque graph identity for the node. The integer `id`
+remains the local database/RPC identifier used by existing methods.
+
+`remote_alias` is `null` for ordinary nodes. When present, the node is a lazy
+remote mount and clients should call `workspace.resolve_remote_alias` before
+connecting to the remote backend.
+
+`local_alias` is `null` for ordinary nodes. When present, the node is a local
+shortcut to another category in the same workspace.
+
 `node_type` is one of:
 
 - `project`
 - `category`
 - `conversation`
+
+### `RemoteAlias`
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8766,
+  "path": "/",
+  "label": "Research shard",
+  "mount_node_id": 25,
+  "mount_stable_id": "node_s9oP..."
+}
+```
+
+### `LocalAlias`
+
+```json
+{
+  "target_node_id": 10,
+  "target_stable_id": "node_s9oP...",
+  "label": "Research",
+  "mount_node_id": 42,
+  "mount_stable_id": "node_H4k..."
+}
+```
+
+Remote aliases are endpoint hints only. The local backend does not fetch remote
+children during `workspace.load` or `workspace.list`; the UI mounts the remote
+tree lazily after connecting to `host:port`. For now, the user must already be
+authorized on both backend instances.
 
 ### `User`
 
@@ -423,8 +551,8 @@ Current limitation:
 
 - these fields are persistence scaffolding only
 - there are no RPC methods to manage groups or rights yet
-- `Project` and `TreeNode` protocol payloads do not serialize
-  `access_group_id` yet
+- `Project` and `TreeNode` protocol payloads do not serialize `access_group_id`
+  yet
 - the backend does not enforce visibility, browse, join, write, admin,
   moderate, or ownership rights yet
 
@@ -441,7 +569,9 @@ Direct child entry returned by `workspace.list`.
   "path": "Project A / Research",
   "is_container": true,
   "child_count": 3,
-  "conversation_id": null
+  "conversation_id": null,
+  "remote_alias": null,
+  "local_alias": null
 }
 ```
 
@@ -450,6 +580,8 @@ Notes:
 - `is_container` is `true` for `project` and `category`
 - `child_count` is the number of direct children for containers
 - `conversation_id` is populated only when `node_type` is `conversation`
+- `remote_alias` is populated for lazy remote mounts
+- `local_alias` is populated for user-created local shortcuts
 
 ### `WorkspaceBrowseResult`
 
@@ -658,6 +790,7 @@ Returned by `workspace.get_category_settings`:
 
 `instruction_mode` is:
 
+- `inherit`
 - `override`
 - `append`
 
@@ -873,14 +1006,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":6}
+{"protocol_version":9}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 6,
+  "protocol_version": 9,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -919,7 +1052,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 6,
+  "protocol_version": 9,
   "login_name": "builder",
   "password": "secret"
 }
@@ -929,7 +1062,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 6,
+  "protocol_version": 9,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1294,6 +1427,64 @@ Result:
 }
 ```
 
+### `workspace.resolve_remote_alias`
+
+Lazy resolution for a local node that represents a remote mount.
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+```json
+{
+  "remote_alias": RemoteAlias
+}
+```
+
+The backend only returns the remote endpoint. It does not proxy, authenticate
+against, or prefetch the remote tree.
+
+### `workspace.set_remote_alias`
+
+Admin-oriented method for attaching a remote alias to an existing project or
+category node.
+
+Params:
+
+```json
+{
+  "node_id": 25,
+  "host": "127.0.0.1",
+  "port": 8766,
+  "path": "/",
+  "label": "Research shard"
+}
+```
+
+Result:
+
+```json
+{"node": TreeNode}
+```
+
+### `workspace.clear_remote_alias`
+
+Params:
+
+```json
+{"node_id": 25}
+```
+
+Result:
+
+```json
+{"node": TreeNode}
+```
+
 ### `workspace.list_move_targets`
 
 Params:
@@ -1321,6 +1512,30 @@ Result:
 }
 ```
 
+### `workspace.get_category_drop_options`
+
+Params:
+
+```json
+{
+  "node_id": 25,
+  "target_parent_id": 10
+}
+```
+
+Result:
+
+```json
+{
+  "options": {
+    "source_node_id": 25,
+    "target_parent_id": 10,
+    "can_move": true,
+    "can_alias": true
+  }
+}
+```
+
 Notes:
 
 - valid targets are project roots and category nodes
@@ -1339,6 +1554,7 @@ Params:
   "default_response_profile": "balanced",
   "default_reasoning_effort": null,
   "instruction_text": "",
+  "instruction_mode": "inherit",
   "default_temperature": null,
   "inherit_by_default": true,
   "archived": false
@@ -1373,6 +1589,7 @@ Params:
   "default_response_profile": "balanced",
   "default_reasoning_effort": null,
   "instruction_text": "",
+  "instruction_mode": "inherit",
   "default_temperature": null,
   "inherit_by_default": true,
   "archived": false
@@ -1405,7 +1622,7 @@ Params:
   "default_response_profile": null,
   "default_reasoning_effort": null,
   "instruction_text": "",
-  "instruction_mode": "override",
+  "instruction_mode": "inherit",
   "default_temperature": null
 }
 ```
@@ -1425,6 +1642,36 @@ Result:
 Broadcasts:
 
 - `workspace.changed` with `reason = "category_created"`
+
+### `workspace.create_local_alias`
+
+Params:
+
+```json
+{
+  "parent_node_id": 5,
+  "target_node_id": 10,
+  "title": "Research"
+}
+```
+
+Creates a category node under `parent_node_id` whose `local_alias` points at
+`target_node_id`. The caller needs browse access to the target category and
+write access to the parent container. If `parent_node_id` is itself a local
+alias, the backend creates the new alias under that alias mount; clients may
+also show that alias under sibling aliases that point to the same target.
+
+Result:
+
+```json
+{
+  "node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "local_alias_created"`
 
 ### `workspace.update_category_settings`
 
@@ -2355,12 +2602,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=6`.
+server after connecting to `/ws?protocol_version=9`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":6}
+{"client_id":"server-generated-id","protocol_version":9}
 ```
 
 ### `settings.changed`
@@ -2379,7 +2626,8 @@ Data:
 
 ### `workspace.changed`
 
-Broadcast to all clients whenever shared workspace state changes.
+Sent whenever shared workspace state changes. The backend delivers it only to
+clients that can currently see the referenced project, node, or conversation.
 
 Current reasons include:
 
@@ -2393,6 +2641,10 @@ Current reasons include:
 - `conversation_updated`
 - `node_moved`
 - `node_deleted`
+- `node_restored`
+- `remote_alias_updated`
+- `remote_alias_cleared`
+- `local_alias_created`
 - `executor_registered`
 - `executor_unregistered`
 
@@ -2408,6 +2660,30 @@ Typical payload:
 ```
 
 Some reasons omit some IDs. Clients should code defensively.
+
+### `workspace.visibility_changed`
+
+Sent when a permission, role, or user-state change may alter the connected
+user's visible tree. The payload is deliberately generic because the changed
+node may have been hidden before the update.
+
+Data:
+
+```json
+{
+  "reason": "permission_added",
+  "scope": "visibility",
+  "requires_workspace_reload": true,
+  "change_event_id": 42
+}
+```
+
+Clients should refresh the workspace tree or the currently mounted branch when
+this event arrives. If the payload includes `requires_auth_refresh`, refresh
+authentication state as well; this is used for events such as `user_disabled`.
+
+This event is a redacted invalidation, not a patch. It must not include the
+node, project, conversation, path, or exact grant that caused the invalidation.
 
 ### `tool.requested`
 
@@ -2758,7 +3034,9 @@ Good pattern:
 
 - load workspace with `workspace.load`
 - open a conversation with `conversation.get_snapshot`
-- on `workspace.changed`, refresh the affected part of the workspace
+- on `workspace.changed`, refresh the affected visible part of the workspace
+- on `workspace.visibility_changed`, reload the workspace tree or branch without
+  expecting IDs in the payload
 - on `conversation.changed`, debounce `conversation.get_snapshot` if that chat is
   visible
 - on reconnect, reload all visible state from snapshots
@@ -2782,7 +3060,8 @@ For the client that started the send:
 
 For other clients:
 
-- rely on `conversation.changed` and `workspace.changed`
+- rely on `conversation.changed`, `workspace.changed`, and
+  `workspace.visibility_changed`
 - fetch the canonical snapshot instead of trying to reconstruct another
   client’s stream delta locally
 
@@ -2834,7 +3113,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":6}`
+1. `POST /session/open` with `{"protocol_version":9}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -2843,7 +3122,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=6`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=9`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`
@@ -2853,7 +3132,8 @@ WebSocket:
 
 1. call `conversation.get_snapshot`
 2. render messages
-3. keep listening for `conversation.changed` and `workspace.changed`
+3. keep listening for `conversation.changed`, `workspace.changed`, and
+   `workspace.visibility_changed`
 
 ### Send message
 

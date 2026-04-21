@@ -14,6 +14,7 @@ _COMPACT_SCHEMA_DROP_KEYS = frozenset({"description", "default", "examples", "ti
 _COMPACT_TOOL_DESCRIPTIONS = {
     "web_search": "Search current web results.",
     "web_fetch": "Fetch URL content.",
+    "web_image_search": "Search image results and return direct media URLs.",
     "agent.consult": "Ask another participant privately; target_agent must match enum.",
     "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
     "agent.address": "Send task to an agent in another conversation.",
@@ -71,10 +72,39 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "memory.write": "Write memory note.",
     "lookup_memory": "Search stored memories.",
     "write_memory": "Write memory note.",
+    "admin.set_remote_alias": "Set node remote alias.",
+    "admin.clear_remote_alias": "Clear node remote alias.",
+    "admin.resolve_remote_alias": "Show node remote alias.",
+    "admin.list_nodes": "List tree nodes.",
+    "admin.dump_node": "Dump node subtree JSON.",
+    "admin.add_perm": "Grant node rights.",
+    "admin.rm_perm": "Remove node rights.",
+    "admin.list_perm": "List node grants.",
+    "admin.create_user": "Create backend user.",
+    "admin.set_password": "Set user password.",
+    "admin.set_role": "Set user role.",
+    "admin.enable_user": "Enable backend user.",
+    "admin.disable_user": "Disable backend user.",
+    "admin.list_users": "List backend users.",
+    "admin_set_remote_alias": "Set node remote alias.",
+    "admin_clear_remote_alias": "Clear node remote alias.",
+    "admin_resolve_remote_alias": "Show node remote alias.",
+    "admin_list_nodes": "List tree nodes.",
+    "admin_dump_node": "Dump node subtree JSON.",
+    "admin_add_perm": "Grant node rights.",
+    "admin_rm_perm": "Remove node rights.",
+    "admin_list_perm": "List node grants.",
+    "admin_create_user": "Create backend user.",
+    "admin_set_password": "Set user password.",
+    "admin_set_role": "Set user role.",
+    "admin_enable_user": "Enable backend user.",
+    "admin_disable_user": "Disable backend user.",
+    "admin_list_users": "List backend users.",
     "browser.get_url": "Get browser URL.",
     "browser.set_url": "Set browser URL.",
     "get_browser_url": "Get browser URL.",
     "set_browser_url": "Set browser URL.",
+    "cache_image": "Cache a remote image and return a backend-local image URL.",
     "shell.exec": "Run unsafe shell command.",
     "exec_command": "Run unsafe shell command.",
     "repo_map": "Find likely files/symbols for query.",
@@ -122,8 +152,23 @@ GPT_EXECUTOR_TOOL_ALIASES = {
     "email.delete_mailbox": "delete_mailbox",
     "memory.lookup": "lookup_memory",
     "memory.write": "write_memory",
+    "admin.set_remote_alias": "admin_set_remote_alias",
+    "admin.clear_remote_alias": "admin_clear_remote_alias",
+    "admin.resolve_remote_alias": "admin_resolve_remote_alias",
+    "admin.list_nodes": "admin_list_nodes",
+    "admin.dump_node": "admin_dump_node",
+    "admin.add_perm": "admin_add_perm",
+    "admin.rm_perm": "admin_rm_perm",
+    "admin.list_perm": "admin_list_perm",
+    "admin.create_user": "admin_create_user",
+    "admin.set_password": "admin_set_password",
+    "admin.set_role": "admin_set_role",
+    "admin.enable_user": "admin_enable_user",
+    "admin.disable_user": "admin_disable_user",
+    "admin.list_users": "admin_list_users",
     "browser.get_url": "get_browser_url",
     "browser.set_url": "set_browser_url",
+    "cache_image": "cache_image",
     "shell.exec": "exec_command",
 }
 EXECUTOR_TOOL_ALIAS_TO_CANONICAL = {
@@ -1092,6 +1137,177 @@ MEMORY_TOOL_DEFINITIONS = (
     ),
 )
 
+ADMIN_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="admin.set_remote_alias",
+        description="Attach a lazy remote alias to a project or category node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["node_path", "host", "port"],
+            "properties": {
+                "node_path": {"type": "string", "description": "Node path, integer id, or stable node id."},
+                "host": {"type": "string", "description": "Remote backend host."},
+                "port": {"type": "integer", "description": "Remote backend port."},
+                "remote_path": {"type": "string", "description": "Remote path to mount. Defaults to /."},
+                "label": {"type": "string", "description": "Optional display label for the remote alias."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.clear_remote_alias",
+        description="Remove a remote alias from a node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["node_path"],
+            "properties": {"node_path": {"type": "string", "description": "Node path, integer id, or stable node id."}},
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.resolve_remote_alias",
+        description="Return the remote alias endpoint for a node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["node_path"],
+            "properties": {"node_path": {"type": "string", "description": "Node path, integer id, or stable node id."}},
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.list_nodes",
+        description="List tree nodes below a parent path, node id, stable node id, or virtual root. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "parent_node": {
+                    "type": "string",
+                    "description": "Parent path, integer id, stable node id, or 0/top/root. Defaults to 0.",
+                },
+                "recursive": {"type": "boolean", "description": "List the full descendant subtree."},
+                "include_archived": {"type": "boolean", "description": "Include archived conversations."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.dump_node",
+        description="Write a recursive JSON dump of a node's children, stopping at aliases. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["node_path"],
+            "properties": {
+                "node_path": {"type": "string", "description": "Source node path, integer id, stable node id, or 0/top/root."},
+                "include_root": {"type": "boolean", "description": "Include the selected node itself instead of only its children."},
+                "include_archived": {"type": "boolean", "description": "Include archived conversations."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.add_perm",
+        description="Grant a user rights to a node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path", "node_path", "permission_set"],
+            "properties": {
+                "user_path": {"type": "string", "description": "User login, user id, or user path ending in login."},
+                "node_path": {"type": "string", "description": "Node path or node id to modify."},
+                "permission_set": {
+                    "type": "string",
+                    "description": "Comma/space separated rights or aliases such as read, rw, full.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.rm_perm",
+        description="Remove a user's rights from a node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path", "node_path", "permission_set"],
+            "properties": {
+                "user_path": {"type": "string", "description": "User login, user id, or user path ending in login."},
+                "node_path": {"type": "string", "description": "Node path or node id to modify."},
+                "permission_set": {
+                    "type": "string",
+                    "description": "Comma/space separated rights or aliases such as read, rw, full.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.list_perm",
+        description="List access-group grants, optionally filtered by node. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {
+                "node_path": {"type": "string", "description": "Optional node path or node id filter."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.create_user",
+        description="Create a backend login user. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["login", "password"],
+            "properties": {
+                "login": {"type": "string", "description": "Login name."},
+                "password": {"type": "string", "description": "Initial password."},
+                "name": {"type": "string", "description": "Display name. Defaults to login."},
+                "role": {"type": "string", "enum": ["admin", "executor", "guest", "user"]},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.set_password",
+        description="Set a backend user's password. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path", "password"],
+            "properties": {
+                "user_path": {"type": "string", "description": "User login, user id, or user path ending in login."},
+                "password": {"type": "string", "description": "New password."},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.set_role",
+        description="Set a backend user's role. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path", "role"],
+            "properties": {
+                "user_path": {"type": "string", "description": "User login, user id, or user path ending in login."},
+                "role": {"type": "string", "enum": ["admin", "executor", "guest", "user"]},
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.enable_user",
+        description="Enable a disabled backend login user. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path"],
+            "properties": {"user_path": {"type": "string", "description": "User login, user id, or user path."}},
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.disable_user",
+        description="Disable a backend login user. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "required": ["user_path"],
+            "properties": {"user_path": {"type": "string", "description": "User login, user id, or user path."}},
+        },
+    ),
+    ProviderFunctionTool(
+        name="admin.list_users",
+        description="List backend login users. Temporary privileged admin tool.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"include_disabled": {"type": "boolean", "description": "Include disabled users."}},
+        },
+    ),
+)
+ADMIN_TOOL_NAMES = tuple(tool.name for tool in ADMIN_TOOL_DEFINITIONS)
+
 BROWSER_TOOL_DEFINITIONS = (
     ProviderFunctionTool(
         name="browser.get_url",
@@ -1135,6 +1351,31 @@ SHELL_TOOL_DEFINITIONS = (
     ),
 )
 
+IMAGE_CACHE_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="cache_image",
+        description=(
+            "Download a remote image URL through a connected image-cache executor and return a backend-local "
+            "cached_url suitable for inline rendering. Use after finding a direct image URL when third-party "
+            "hotlinking may fail."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Direct remote image URL to cache.",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Optional maximum image size to fetch in bytes. Defaults to the executor limit.",
+                },
+            },
+        },
+    ),
+)
+
 
 _CANONICAL_EXECUTOR_TOOL_DEFINITIONS = (
     *FILE_TOOL_DEFINITIONS,
@@ -1143,7 +1384,9 @@ _CANONICAL_EXECUTOR_TOOL_DEFINITIONS = (
     *BUILD_TOOL_DEFINITIONS,
     *EMAIL_TOOL_DEFINITIONS,
     *MEMORY_TOOL_DEFINITIONS,
+    *ADMIN_TOOL_DEFINITIONS,
     *BROWSER_TOOL_DEFINITIONS,
+    *IMAGE_CACHE_TOOL_DEFINITIONS,
     *SHELL_TOOL_DEFINITIONS,
 )
 _CANONICAL_EXECUTOR_TOOL_DEFINITIONS_BY_NAME = {
@@ -1199,9 +1442,33 @@ WEB_FETCH_TOOL = ProviderFunctionTool(
     },
 )
 
+WEB_IMAGE_SEARCH_TOOL = ProviderFunctionTool(
+    name="web_image_search",
+    description=(
+        "Search image results for a meme, reaction image, GIF, or visual request and return ranked direct media URLs. "
+        "Use this instead of ordinary web search when the final answer needs to be an image URL. "
+        "Results are filtered to direct .gif, .jpg, .jpeg, .png, .webp, or .avif assets."
+    ),
+    parameters_json_schema={
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Specific image or meme search query, including concrete clue words and aliases.",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum number of direct image results to return, up to 10.",
+            },
+        },
+    },
+)
+
 WEB_TOOL_DEFINITIONS = (
     WEB_SEARCH_TOOL,
     WEB_FETCH_TOOL,
+    WEB_IMAGE_SEARCH_TOOL,
 )
 
 REMOTE_FILE_TOOL_DEFINITIONS = tuple(
@@ -1361,6 +1628,8 @@ def _json_schema_requirement_note(schema: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "ADMIN_TOOL_DEFINITIONS",
+    "ADMIN_TOOL_NAMES",
     "BUILD_TOOL_DEFINITIONS",
     "BROWSER_TOOL_DEFINITIONS",
     "BUILTIN_EXECUTOR_TOOL_DEFINITIONS",
@@ -1372,6 +1641,7 @@ __all__ = [
     "GIT_TOOL_DEFINITIONS",
     "GPT_EXECUTOR_TOOL_ALIASES",
     "GPT_EXECUTOR_TOOL_DEFINITIONS",
+    "IMAGE_CACHE_TOOL_DEFINITIONS",
     "EXECUTOR_TOOL_ALIAS_TO_CANONICAL",
     "MEMORY_TOOL_DEFINITIONS",
     "OPENAI_HARMONY_TOOL_FORMAT",
@@ -1380,6 +1650,7 @@ __all__ = [
     "REMOTE_FILE_TOOL_NAMES",
     "SHELL_TOOL_DEFINITIONS",
     "WEB_FETCH_TOOL",
+    "WEB_IMAGE_SEARCH_TOOL",
     "WEB_SEARCH_TOOL",
     "WEB_TOOL_DEFINITIONS",
     "canonical_executor_tool_name",

@@ -29,6 +29,27 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
         self.assertEqual(loaded.provider.ollama.request_timeout_seconds, 123.0)
         self.assertEqual(loaded.provider.ollama.stream_idle_timeout_seconds, 45.0)
 
+    def test_db_stanza_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "db.yaml"
+            sqlite_path = Path(tmpdir) / "workspace.sqlite3"
+            path.write_text(
+                "\n".join(
+                    [
+                        "db:",
+                        "  backend: sqlite",
+                        f"  sqlite_path: {sqlite_path}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            loaded = load_workspace_backend_config(path)
+
+        self.assertEqual(loaded.database.backend, "sqlite")
+        self.assertEqual(loaded.database.sqlite_path, sqlite_path)
+
 
 if __name__ == "__main__":
     unittest.main()

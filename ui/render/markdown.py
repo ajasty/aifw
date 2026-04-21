@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import re
+from urllib.parse import urlsplit
 
 
 FENCE_RE = re.compile(r"^```(?P<lang>[A-Za-z0-9_+-]*)\s*$")
@@ -10,7 +11,13 @@ ORDERED_RE = re.compile(r"^(?P<number>\d+)\.\s+(?P<content>.*)$")
 UNORDERED_RE = re.compile(r"^[-*+]\s+(?P<content>.*)$")
 TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+DIRECT_MEDIA_EXTENSIONS = (".gif", ".jpg", ".jpeg", ".png", ".webp", ".avif")
+BARE_IMAGE_URL_RE = re.compile(
+    r"\bhttps?://[^\s<>()]+\.(?:gif|jpe?g|png|webp|avif)(?:\?[^\s<>()]*)?",
+    re.IGNORECASE,
+)
 STRONG_RE = re.compile(r"\*\*(.+?)\*\*")
 EM_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)")
 
@@ -188,15 +195,52 @@ def _render_inline(text: str) -> str:
 
     working = INLINE_CODE_RE.sub(lambda match: stash(f"<code>{html.escape(html.unescape(match.group(1)))}</code>"), text)
     escaped = html.escape(working)
+    escaped = IMAGE_RE.sub(lambda match: stash(_render_image(match.group(2), match.group(1))), escaped)
+    escaped = STRONG_RE.sub(r"<strong>\1</strong>", escaped)
+    escaped = EM_RE.sub(r"<em>\1</em>", escaped)
     escaped = LINK_RE.sub(
         lambda match: (
-            f'<a href="{html.escape(match.group(2), quote=True)}">{html.escape(match.group(1))}</a>'
+            stash(
+                f'<a href="{html.escape(html.unescape(match.group(2)), quote=True)}">'
+                f"{match.group(1)}</a>"
+            )
         ),
         escaped,
     )
-    escaped = STRONG_RE.sub(r"<strong>\1</strong>", escaped)
-    escaped = EM_RE.sub(r"<em>\1</em>", escaped)
+    escaped = BARE_IMAGE_URL_RE.sub(lambda match: stash(_render_image(match.group(0), "")), escaped)
 
     for idx, placeholder in enumerate(placeholders):
         escaped = escaped.replace(f"@@INLINE{idx}@@", placeholder)
     return escaped
+
+
+def _render_image(src: str, alt: str) -> str:
+    source = html.unescape(src).strip()
+    if not source.lower().startswith(("http://", "https://")):
+        return html.escape(source)
+    if not _is_direct_media_url(source):
+        return _render_image_placeholder("Image URL is not direct media", source)
+    return (
+        f'<img src="{html.escape(source, quote=True)}" '
+        f'alt="{html.escape(html.unescape(alt), quote=True)}" '
+        'loading="lazy" referrerpolicy="no-referrer">'
+    )
+
+
+def _is_direct_media_url(source: str) -> bool:
+    try:
+        path = urlsplit(source).path.lower()
+    except ValueError:
+        return False
+    return path.endswith(DIRECT_MEDIA_EXTENSIONS)
+
+
+def _render_image_placeholder(reason: str, source: str) -> str:
+    escaped_source = html.escape(source)
+    href = html.escape(source, quote=True)
+    return (
+        '<span class="message-image-shell image-error">'
+        f'<span class="message-image-placeholder">{html.escape(reason)}: '
+        f'{escaped_source} <a href="{href}" target="_blank" rel="noreferrer">Open URL</a>'
+        "</span></span>"
+    )

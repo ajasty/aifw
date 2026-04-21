@@ -24,8 +24,10 @@ from .entities import (
     Conversation,
     ConversationSummary,
     ExecutorRegistration,
+    LocalAlias,
     Message,
     Project,
+    RemoteAlias,
     ToolRequest,
     TreeNode,
 )
@@ -137,6 +139,8 @@ def serialize_executor_registration(registration: ExecutorRegistration) -> dict[
 def project_from_dict(data: dict[str, object]) -> Project:
     payload = dict(data)
     payload.setdefault("created_by_user_id", None)
+    payload.setdefault("access_group_id", None)
+    payload.setdefault("instruction_mode", "inherit")
     return Project(**payload)
 
 
@@ -151,7 +155,12 @@ def agent_instance_from_dict(data: dict[str, object]) -> AgentInstance:
 
 
 def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
-    return TreeNode(**data)
+    payload = dict(data)
+    payload.setdefault("stable_id", "")
+    payload.setdefault("access_group_id", None)
+    payload["remote_alias"] = remote_alias_from_dict(payload.get("remote_alias"))
+    payload["local_alias"] = local_alias_from_dict(payload.get("local_alias"))
+    return TreeNode(**payload)
 
 
 def conversation_from_dict(data: dict[str, object]) -> Conversation:
@@ -218,7 +227,35 @@ def workspace_snapshot_from_dict(data: dict[str, object]) -> WorkspaceSnapshot:
 
 
 def workspace_browse_entry_from_dict(data: dict[str, object]) -> WorkspaceBrowseEntry:
-    return WorkspaceBrowseEntry(**data)
+    payload = dict(data)
+    payload["remote_alias"] = remote_alias_from_dict(payload.get("remote_alias"))
+    payload["local_alias"] = local_alias_from_dict(payload.get("local_alias"))
+    return WorkspaceBrowseEntry(**payload)
+
+
+def remote_alias_from_dict(data: object) -> RemoteAlias | None:
+    if not isinstance(data, dict):
+        return None
+    return RemoteAlias(
+        host=str(data.get("host") or ""),
+        port=int(data.get("port") or 0),
+        path=str(data.get("path") or "/"),
+        label=str(data.get("label") or ""),
+        mount_node_id=int(data["mount_node_id"]) if data.get("mount_node_id") is not None else None,
+        mount_stable_id=str(data.get("mount_stable_id") or ""),
+    )
+
+
+def local_alias_from_dict(data: object) -> LocalAlias | None:
+    if not isinstance(data, dict):
+        return None
+    return LocalAlias(
+        target_node_id=int(data.get("target_node_id") or 0),
+        target_stable_id=str(data.get("target_stable_id") or ""),
+        label=str(data.get("label") or ""),
+        mount_node_id=int(data["mount_node_id"]) if data.get("mount_node_id") is not None else None,
+        mount_stable_id=str(data.get("mount_stable_id") or ""),
+    )
 
 
 def workspace_browse_result_from_dict(data: dict[str, object]) -> WorkspaceBrowseResult:
@@ -301,8 +338,10 @@ __all__ = [
     "executor_registration_from_dict",
     "message_from_dict",
     "move_targets_from_dict",
+    "local_alias_from_dict",
     "project_from_dict",
     "project_summary_from_dict",
+    "remote_alias_from_dict",
     "serialize_agent",
     "serialize_agent_instance",
     "serialize_category_settings",

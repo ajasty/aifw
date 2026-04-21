@@ -19,6 +19,7 @@ RESPONSE_PROFILE_OPTIONS = [
     "pro",
 ]
 CATEGORY_INSTRUCTION_MODE_OPTIONS = [
+    "inherit",
     "override",
     "append",
 ]
@@ -84,4 +85,3 @@ def ollama_think_argument_for_reasoning_effort(model: str, reasoning_effort: str
     if normalized_model.startswith("gpt-oss"):
         return "high" if normalized_effort in {"high", "xhigh"} else "medium"
     return True
-

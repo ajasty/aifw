@@ -9,8 +9,10 @@ from .entities import (
     Conversation,
     ConversationSummary,
     ExecutorRegistration,
+    LocalAlias,
     Message,
     Project,
+    RemoteAlias,
     TreeNode,
 )
 
@@ -141,6 +143,16 @@ class WorkspaceBrowseEntry:
     is_container: bool
     child_count: int = 0
     conversation_id: int | None = None
+    remote_alias: RemoteAlias | None = None
+    local_alias: LocalAlias | None = None
+
+
+@dataclass(slots=True)
+class CategoryDropOptions:
+    source_node_id: int
+    target_parent_id: int
+    can_move: bool
+    can_alias: bool
 
 
 @dataclass(slots=True)
@@ -193,6 +205,7 @@ __all__ = [
     "AgentTokenUsageSummary",
     "BackendGlobalSettings",
     "CategorySummary",
+    "CategoryDropOptions",
     "ConversationSnapshot",
     "ConversationSummary",
     "ConversationTokenUsageSummary",

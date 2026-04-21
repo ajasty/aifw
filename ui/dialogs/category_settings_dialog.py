@@ -25,7 +25,7 @@ class CategorySettingsDialog(QDialog):
         default_response_profile: str | None = None,
         default_reasoning_effort: str | None = None,
         instruction_text: str = "",
-        instruction_mode: str = "override",
+        instruction_mode: str = "inherit",
         default_temperature: float | None = None,
         can_read_parent_memories: bool = True,
         recent_models: list[str] | None = None,
@@ -60,15 +60,15 @@ class CategorySettingsDialog(QDialog):
         self._reasoning_effort_combo.setCurrentText(default_reasoning_effort or "")
 
         self._instruction_mode_combo = QComboBox()
-        self._instruction_mode_combo.addItem("Override inherited instructions", "override")
+        self._instruction_mode_combo.addItem("Inherit instructions", "inherit")
+        self._instruction_mode_combo.addItem("Overwrite inherited instructions", "override")
         self._instruction_mode_combo.addItem("Append to inherited instructions", "append")
-        current_instruction_mode = instruction_mode.strip().lower()
-        if current_instruction_mode not in CATEGORY_INSTRUCTION_MODE_OPTIONS:
-            current_instruction_mode = "override"
-        self._instruction_mode_combo.setCurrentIndex(0 if current_instruction_mode == "override" else 1)
+        self._set_combo_value(self._instruction_mode_combo, self._normalize_instruction_mode(instruction_mode))
+        self._instruction_mode_combo.currentIndexChanged.connect(self._sync_instruction_text_enabled)
 
         self._instruction_edit = QPlainTextEdit(instruction_text)
         self._instruction_edit.setPlaceholderText("Category-level instructions for inheriting conversations")
+        self._sync_instruction_text_enabled()
 
         self._temperature_edit = QLineEdit("" if default_temperature is None else f"{default_temperature:g}")
         self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
@@ -78,7 +78,7 @@ class CategorySettingsDialog(QDialog):
 
         note = QLabel(
             "Leave model, profile, thinking level, and temperature blank to inherit the next value up. "
-            "Instruction mode controls whether this category replaces inherited instructions or adds to them. "
+            "Instruction mode controls whether this category inherits, replaces, or adds to inherited instructions. "
             "The memory checkbox controls whether chats in this category can read memories saved in ancestor categories."
         )
         note.setWordWrap(True)
@@ -124,9 +124,11 @@ class CategorySettingsDialog(QDialog):
 
     def instruction_mode(self) -> str:
         value = self._instruction_mode_combo.currentData()
-        return str(value or "override")
+        return self._normalize_instruction_mode(value)
 
     def instruction_text(self) -> str:
+        if self.instruction_mode() == "inherit":
+            return ""
         return self._instruction_edit.toPlainText().strip()
 
     def default_temperature(self) -> float | None:
@@ -137,3 +139,24 @@ class CategorySettingsDialog(QDialog):
 
     def can_read_parent_memories(self) -> bool:
         return self._can_read_parent_memories_checkbox.isChecked()
+
+    def _sync_instruction_text_enabled(self) -> None:
+        inherited = self.instruction_mode() == "inherit"
+        self._instruction_edit.setEnabled(not inherited)
+        self._instruction_edit.setPlaceholderText(
+            "Inherited from project or parent category"
+            if inherited
+            else "Category-level instructions for inheriting conversations"
+        )
+
+    @staticmethod
+    def _normalize_instruction_mode(value: object) -> str:
+        mode = str(value or "").strip().lower()
+        if mode == "overwrite":
+            mode = "override"
+        return mode if mode in CATEGORY_INSTRUCTION_MODE_OPTIONS else "inherit"
+
+    @staticmethod
+    def _set_combo_value(combo: QComboBox, value: str) -> None:
+        index = combo.findData(value)
+        combo.setCurrentIndex(index if index >= 0 else 0)

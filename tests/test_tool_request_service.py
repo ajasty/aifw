@@ -168,6 +168,25 @@ class ToolRequestServiceTests(unittest.TestCase):
         self.assertTrue(self.service.executor_supports_tool(registration, "list_email_messages"))
         self.assertFalse(self.service.executor_supports_tool(registration, "read_email_message"))
 
+    def test_cache_image_is_rootless_safe_when_explicitly_advertised(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="image-cache-1",
+            name="Images",
+            allowed_roots=[],
+            target_node_id=31,
+            unsafe_full_access=False,
+            supported_tools=["cache_image"],
+        )
+
+        self.assertTrue(self.service.executor_supports_tool(registration, "cache_image"))
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "cache_image",
+                {"url": "https://uploads.example.test/same-picture.png"},
+            )
+        )
+
     def test_gpt_tool_aliases_match_canonical_executor_advertisements(self) -> None:
         registration = ExecutorRegistration(
             client_id="executor-1",

@@ -81,7 +81,7 @@ class BackendAuthTests(unittest.TestCase):
                 client_id,
                 {
                     "method": "workspace.create_project",
-                    "params": {"name": "Linux", "description": ""},
+                    "params": {"name": "Me", "description": ""},
                 },
             )
             project = created["project"]
@@ -219,7 +219,7 @@ class BackendAuthTests(unittest.TestCase):
                 client_a,
                 {
                     "method": "workspace.create_project",
-                    "params": {"name": "Guest Project", "description": ""},
+                    "params": {"name": "Me", "description": ""},
                 },
             )
             self.assertEqual(project_payload["project"]["created_by_user_id"], status_a["user_id"])

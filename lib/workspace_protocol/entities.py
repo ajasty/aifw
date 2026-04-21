@@ -13,6 +13,25 @@ ConversationSummaryStatus = Literal["complete", "error"]
 
 
 @dataclass(slots=True)
+class RemoteAlias:
+    host: str
+    port: int
+    path: str = "/"
+    label: str = ""
+    mount_node_id: int | None = None
+    mount_stable_id: str = ""
+
+
+@dataclass(slots=True)
+class LocalAlias:
+    target_node_id: int
+    target_stable_id: str = ""
+    label: str = ""
+    mount_node_id: int | None = None
+    mount_stable_id: str = ""
+
+
+@dataclass(slots=True)
 class User:
     id: int
     login_name: str
@@ -162,6 +181,8 @@ class Project:
     created_at: str
     updated_at: str
     created_by_user_id: int | None = None
+    access_group_id: int | None = None
+    instruction_mode: str = "inherit"
 
 
 @dataclass(slots=True)
@@ -172,6 +193,10 @@ class TreeNode:
     node_type: NodeType
     title: str
     sort_order: int
+    access_group_id: int | None = None
+    stable_id: str = ""
+    remote_alias: RemoteAlias | None = None
+    local_alias: LocalAlias | None = None
     metadata_json: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
@@ -187,7 +212,7 @@ class CategorySettings:
     default_response_profile: str | None = None
     default_reasoning_effort: str | None = None
     instruction_text: str = ""
-    instruction_mode: str = "override"
+    instruction_mode: str = "inherit"
     default_temperature: float | None = None
     can_read_parent_memories: bool = True
     additional_metadata: dict[str, Any] = field(default_factory=dict)
@@ -219,6 +244,13 @@ class CategorySettings:
         if default_temperature is None:
             default_temperature = _coerce_float(legacy_settings.get("default_temperature"))
 
+        instruction_text = _clean_optional_text(settings.get("instruction_text") or legacy_settings.get("instruction_text")) or ""
+        raw_instruction_mode = settings.get("instruction_mode") or legacy_settings.get("instruction_mode")
+        if raw_instruction_mode is None:
+            instruction_mode = "override" if instruction_text.strip() else "inherit"
+        else:
+            instruction_mode = _normalize_instruction_mode(raw_instruction_mode)
+
         return cls(
             description=description,
             default_model=_clean_optional_text(settings.get("default_model") or legacy_settings.get("default_model")),
@@ -228,8 +260,8 @@ class CategorySettings:
             default_reasoning_effort=_clean_optional_text(
                 settings.get("default_reasoning_effort") or legacy_settings.get("default_reasoning_effort")
             ),
-            instruction_text=_clean_optional_text(settings.get("instruction_text") or legacy_settings.get("instruction_text")) or "",
-            instruction_mode=_normalize_instruction_mode(settings.get("instruction_mode") or legacy_settings.get("instruction_mode")),
+            instruction_text=instruction_text,
+            instruction_mode=instruction_mode,
             default_temperature=default_temperature,
             can_read_parent_memories=_coerce_bool(settings.get("can_read_parent_memories"), default=True),
             additional_metadata=metadata,
@@ -255,7 +287,7 @@ class CategorySettings:
                 bool(self.default_model),
                 bool(self.default_response_profile),
                 bool(self.default_reasoning_effort),
-                bool(self.instruction_text.strip()),
+                _normalize_instruction_mode(self.instruction_mode) != "inherit",
                 self.default_temperature is not None,
             ]
         )
@@ -292,7 +324,9 @@ def _coerce_bool(value: object, *, default: bool) -> bool:
 
 def _normalize_instruction_mode(value: object) -> str:
     normalized = str(value or "").strip().lower()
-    return normalized if normalized in {"override", "append"} else "override"
+    if normalized == "overwrite":
+        normalized = "override"
+    return normalized if normalized in {"inherit", "override", "append"} else "inherit"
 
 
 __all__ = [
@@ -308,7 +342,9 @@ __all__ = [
     "MessageRole",
     "MessageStatus",
     "NodeType",
+    "LocalAlias",
     "Project",
+    "RemoteAlias",
     "ToolRequest",
     "ToolRequestStatus",
     "TreeNode",

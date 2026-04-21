@@ -2,6 +2,7 @@ from .document_executor import DocumentExecutorToolRunner
 from .email_executor import EmailExecutorToolRunner
 from .executor import BaseExecutorApp, BaseExecutorToolRunner
 from .file_executor import ExecutorToolRunner, FileExecutorToolRunner, main
+from .image_cache_executor import ImageCacheExecutorToolRunner
 from .memory_executor import MemoryExecutorToolRunner
 from .openauth import (
     FileOpenAuthTokenStore,
@@ -46,6 +47,7 @@ __all__ = [
     "ExecutorToolRunner",
     "FileExecutorToolRunner",
     "FileOpenAuthTokenStore",
+    "ImageCacheExecutorToolRunner",
     "MemoryExecutorToolRunner",
     "MemoryOpenAuthTokenStore",
     "OpenAuthAuthorizationRequest",
