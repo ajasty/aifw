@@ -658,16 +658,16 @@ function buildWorkspaceTree(workspace) {
     if (!isPlainObject(node)) {
       continue;
     }
-    const nodeId = Number(node.id);
-    if (!Number.isInteger(nodeId)) {
+    const nodeId = String(node.id || "").trim();
+    if (!nodeId) {
       continue;
     }
-    const conversation = isPlainObject(conversationsByTreeNode[String(nodeId)])
-      ? conversationsByTreeNode[String(nodeId)]
+    const conversation = isPlainObject(conversationsByTreeNode[nodeId])
+      ? conversationsByTreeNode[nodeId]
       : null;
     byId.set(nodeId, {
       nodeId,
-      parentId: node.parent_id == null ? null : Number(node.parent_id),
+      parentId: node.parent_id == null ? null : String(node.parent_id),
       projectId: Number(node.project_id || 0),
       nodeType: String(node.node_type || ""),
       title: String(node.title || ""),
@@ -699,9 +699,9 @@ function sortTreeNodes(nodes) {
     if (sortDelta !== 0) {
       return sortDelta;
     }
-    const idDelta = Number(left.nodeId || 0) - Number(right.nodeId || 0);
-    if (idDelta !== 0) {
-      return idDelta;
+    const idCompare = String(left.nodeId || "").localeCompare(String(right.nodeId || ""));
+    if (idCompare !== 0) {
+      return idCompare;
     }
     return String(left.title || "").localeCompare(String(right.title || ""), undefined, {
       sensitivity: "base",

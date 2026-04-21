@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
+from lib.node_refs import qualify_node_id, qualify_optional_node_id
+
 from .contracts import (
     AgentAddressResult,
     AgentConsultResult,
@@ -39,37 +41,82 @@ def serialize_dataclass(value: object) -> Any:
     return value
 
 
-def serialize_workspace_snapshot(snapshot: WorkspaceSnapshot) -> dict[str, object]:
+def serialize_tree_node(node: TreeNode, *, node_authority: str | None = None) -> dict[str, object]:
+    payload = serialize_dataclass(node)
+    if node_authority is None:
+        return payload
+    payload["id"] = qualify_node_id(payload.get("id"), authority=node_authority)
+    payload["parent_id"] = qualify_optional_node_id(payload.get("parent_id"), authority=node_authority)
+    payload["remote_alias"] = _qualify_remote_alias_payload(payload.get("remote_alias"), node_authority=node_authority)
+    payload["local_alias"] = _qualify_local_alias_payload(payload.get("local_alias"), node_authority=node_authority)
+    return payload
+
+
+def serialize_conversation(conversation: Conversation, *, node_authority: str | None = None) -> dict[str, object]:
+    payload = serialize_dataclass(conversation)
+    if node_authority is not None:
+        payload["tree_node_id"] = qualify_node_id(payload.get("tree_node_id"), authority=node_authority)
+    return payload
+
+
+def serialize_workspace_snapshot(
+    snapshot: WorkspaceSnapshot,
+    *,
+    node_authority: str | None = None,
+) -> dict[str, object]:
     return {
         "projects": [serialize_dataclass(project) for project in snapshot.projects],
-        "tree_nodes": [serialize_dataclass(node) for node in snapshot.tree_nodes],
+        "tree_nodes": [serialize_tree_node(node, node_authority=node_authority) for node in snapshot.tree_nodes],
         "conversations_by_tree_node": {
-            str(node_id): serialize_dataclass(conversation)
+            str(qualify_node_id(node_id, authority=node_authority)): serialize_conversation(
+                conversation,
+                node_authority=node_authority,
+            )
             for node_id, conversation in snapshot.conversations_by_tree_node.items()
         },
     }
 
 
-def serialize_workspace_browse_result(result: WorkspaceBrowseResult) -> dict[str, object]:
+def serialize_workspace_browse_result(
+    result: WorkspaceBrowseResult,
+    *,
+    node_authority: str | None = None,
+) -> dict[str, object]:
     return {
         "requested_path": result.requested_path,
         "resolved_path": result.resolved_path,
-        "current_node_id": result.current_node_id,
+        "current_node_id": qualify_optional_node_id(result.current_node_id, authority=node_authority),
         "current_node_type": result.current_node_type,
-        "entries": [serialize_workspace_browse_entry(entry) for entry in result.entries],
+        "entries": [
+            serialize_workspace_browse_entry(entry, node_authority=node_authority)
+            for entry in result.entries
+        ],
     }
 
 
-def serialize_workspace_browse_entry(entry: WorkspaceBrowseEntry) -> dict[str, object]:
-    return serialize_dataclass(entry)
+def serialize_workspace_browse_entry(
+    entry: WorkspaceBrowseEntry,
+    *,
+    node_authority: str | None = None,
+) -> dict[str, object]:
+    payload = serialize_dataclass(entry)
+    if node_authority is not None:
+        payload["node_id"] = qualify_node_id(payload.get("node_id"), authority=node_authority)
+        payload["remote_alias"] = _qualify_remote_alias_payload(payload.get("remote_alias"), node_authority=node_authority)
+        payload["local_alias"] = _qualify_local_alias_payload(payload.get("local_alias"), node_authority=node_authority)
+    return payload
 
 
-def serialize_conversation_snapshot(snapshot: ConversationSnapshot) -> dict[str, object]:
+def serialize_conversation_snapshot(
+    snapshot: ConversationSnapshot,
+    *,
+    node_authority: str | None = None,
+) -> dict[str, object]:
     return {
-        "conversation": serialize_dataclass(snapshot.conversation),
+        "conversation": serialize_conversation(snapshot.conversation, node_authority=node_authority),
         "project": serialize_dataclass(snapshot.project),
-        "tree_node": serialize_dataclass(snapshot.tree_node),
-        "path": [serialize_dataclass(node) for node in snapshot.path],
+        "tree_node": serialize_tree_node(snapshot.tree_node, node_authority=node_authority),
+        "path": [serialize_tree_node(node, node_authority=node_authority) for node in snapshot.path],
         "messages": [serialize_dataclass(message) for message in snapshot.messages],
         "summary": serialize_dataclass(snapshot.summary) if snapshot.summary is not None else None,
         "agents": [serialize_agent(agent) for agent in snapshot.agents],
@@ -92,19 +139,19 @@ def serialize_token_usage(summary: ConversationTokenUsageSummary) -> dict[str, o
     return asdict(summary)
 
 
-def serialize_project_summary(summary: ProjectSummary) -> dict[str, object]:
+def serialize_project_summary(summary: ProjectSummary, *, node_authority: str | None = None) -> dict[str, object]:
     return {
         "project": serialize_dataclass(summary.project),
-        "root_node": serialize_dataclass(summary.root_node),
+        "root_node": serialize_tree_node(summary.root_node, node_authority=node_authority),
         "category_count": summary.category_count,
         "conversation_count": summary.conversation_count,
         "instruction_preview": summary.instruction_preview,
     }
 
 
-def serialize_category_summary(summary: CategorySummary) -> dict[str, object]:
+def serialize_category_summary(summary: CategorySummary, *, node_authority: str | None = None) -> dict[str, object]:
     return {
-        "node": serialize_dataclass(summary.node),
+        "node": serialize_tree_node(summary.node, node_authority=node_authority),
         "settings": serialize_category_settings(summary.settings),
         "child_category_count": summary.child_category_count,
         "child_conversation_count": summary.child_conversation_count,
@@ -124,16 +171,48 @@ def serialize_agent_instance(agent_instance: AgentInstance) -> dict[str, object]
     return serialize_dataclass(agent_instance)
 
 
-def serialize_move_targets(targets: list[MoveTarget]) -> list[dict[str, object]]:
-    return [serialize_dataclass(target) for target in targets]
+def serialize_move_targets(
+    targets: list[MoveTarget],
+    *,
+    node_authority: str | None = None,
+) -> list[dict[str, object]]:
+    payloads = [serialize_dataclass(target) for target in targets]
+    if node_authority is not None:
+        for payload in payloads:
+            payload["node_id"] = qualify_node_id(payload.get("node_id"), authority=node_authority)
+    return payloads
 
 
 def serialize_tool_request(tool_request: ToolRequest) -> dict[str, object]:
     return serialize_dataclass(tool_request)
 
 
-def serialize_executor_registration(registration: ExecutorRegistration) -> dict[str, object]:
-    return serialize_dataclass(registration)
+def serialize_executor_registration(
+    registration: ExecutorRegistration,
+    *,
+    node_authority: str | None = None,
+) -> dict[str, object]:
+    payload = serialize_dataclass(registration)
+    if node_authority is not None:
+        payload["target_node_id"] = qualify_optional_node_id(payload.get("target_node_id"), authority=node_authority)
+    return payload
+
+
+def _qualify_remote_alias_payload(value: object, *, node_authority: str) -> object:
+    if not isinstance(value, dict):
+        return value
+    payload = dict(value)
+    payload["mount_node_id"] = qualify_optional_node_id(payload.get("mount_node_id"), authority=node_authority)
+    return payload
+
+
+def _qualify_local_alias_payload(value: object, *, node_authority: str) -> object:
+    if not isinstance(value, dict):
+        return value
+    payload = dict(value)
+    payload["target_node_id"] = qualify_node_id(payload.get("target_node_id"), authority=node_authority)
+    payload["mount_node_id"] = qualify_optional_node_id(payload.get("mount_node_id"), authority=node_authority)
+    return payload
 
 
 def project_from_dict(data: dict[str, object]) -> Project:
@@ -220,7 +299,7 @@ def workspace_snapshot_from_dict(data: dict[str, object]) -> WorkspaceSnapshot:
         projects=[project_from_dict(item) for item in data.get("projects", [])],
         tree_nodes=[tree_node_from_dict(item) for item in data.get("tree_nodes", [])],
         conversations_by_tree_node={
-            int(node_id): conversation_from_dict(value)
+            str(node_id): conversation_from_dict(value)
             for node_id, value in dict(data.get("conversations_by_tree_node", {})).items()
         },
     )
@@ -241,7 +320,7 @@ def remote_alias_from_dict(data: object) -> RemoteAlias | None:
         port=int(data.get("port") or 0),
         path=str(data.get("path") or "/"),
         label=str(data.get("label") or ""),
-        mount_node_id=int(data["mount_node_id"]) if data.get("mount_node_id") is not None else None,
+        mount_node_id=data.get("mount_node_id") if data.get("mount_node_id") is not None else None,
         mount_stable_id=str(data.get("mount_stable_id") or ""),
     )
 
@@ -250,10 +329,10 @@ def local_alias_from_dict(data: object) -> LocalAlias | None:
     if not isinstance(data, dict):
         return None
     return LocalAlias(
-        target_node_id=int(data.get("target_node_id") or 0),
+        target_node_id=data.get("target_node_id") or 0,
         target_stable_id=str(data.get("target_stable_id") or ""),
         label=str(data.get("label") or ""),
-        mount_node_id=int(data["mount_node_id"]) if data.get("mount_node_id") is not None else None,
+        mount_node_id=data.get("mount_node_id") if data.get("mount_node_id") is not None else None,
         mount_stable_id=str(data.get("mount_stable_id") or ""),
     )
 
@@ -262,7 +341,7 @@ def workspace_browse_result_from_dict(data: dict[str, object]) -> WorkspaceBrows
     return WorkspaceBrowseResult(
         requested_path=str(data.get("requested_path") or ""),
         resolved_path=str(data.get("resolved_path") or ""),
-        current_node_id=int(data["current_node_id"]) if data.get("current_node_id") is not None else None,
+        current_node_id=data.get("current_node_id") if data.get("current_node_id") is not None else None,
         current_node_type=str(data.get("current_node_type") or ""),
         entries=[workspace_browse_entry_from_dict(item) for item in data.get("entries", [])],
     )
@@ -346,6 +425,7 @@ __all__ = [
     "serialize_agent_instance",
     "serialize_category_settings",
     "serialize_category_summary",
+    "serialize_conversation",
     "serialize_conversation_snapshot",
     "serialize_dataclass",
     "serialize_effective_config",
@@ -354,6 +434,7 @@ __all__ = [
     "serialize_project_summary",
     "serialize_token_usage",
     "serialize_tool_request",
+    "serialize_tree_node",
     "serialize_workspace_snapshot",
     "tree_node_from_dict",
     "workspace_snapshot_from_dict",

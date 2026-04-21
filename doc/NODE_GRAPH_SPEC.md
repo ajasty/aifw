@@ -12,7 +12,7 @@ The central rule is:
 
 **Human-facing paths are aliases. Stable node identity is authoritative.**
 
-Paths such as `Me/Agents/Thinker` or `Project/Users/Categories/Developers/Bill`
+Paths such as `Me/Agents/Thinker` or `Workspace/Users/Categories/Developers/Bill`
 are navigation affordances. They must not be treated as durable identity or as
 authorization by themselves.
 
@@ -48,7 +48,7 @@ An actor is a user or a bot/agent that can participate in the graph.
 Each actor has a canonical home node where it belongs in the system graph:
 
 ```text
-Project/Users/Categories/Developers/Bill
+Workspace/Users/Categories/Developers/Bill
 Agents/General/Thinker
 ```
 
@@ -63,7 +63,7 @@ children and mount points.
 For example, Bill's view can expose:
 
 ```text
-Me -> Project/Users/Categories/Developers/Bill
+Me -> Workspace/Users/Categories/Developers/Bill
 Me/Agents/Thinker -> Agents/General/Thinker
 ```
 
@@ -132,7 +132,7 @@ Example:
 
 ```text
 Bill grants Thinker:
-  read/write under Project/Users/Categories/Developers/Bill
+  read/write under Workspace/Users/Categories/Developers/Bill
 
 System grants Thinker:
   read under Agents/General/Thinker
@@ -257,8 +257,8 @@ authorization model.
 Top-level organizational areas such as:
 
 ```text
-Project/Users
-Project/Users/Categories
+Workspace/Users
+Workspace/Users/Categories
 Agents
 ```
 
@@ -268,7 +268,7 @@ reserved for admin roles while the graph and rights model are being fleshed out.
 Users may have full rights to their own canonical home area, such as:
 
 ```text
-Project/Users/Categories/Developers/Bill
+Workspace/Users/Categories/Developers/Bill
 ```
 
 but that does not imply write access to the system-owned parent areas or sibling

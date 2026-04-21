@@ -233,7 +233,7 @@ class RemoteWorkspaceService:
         payload = self._connection.request("workspace.get_state_token")
         return str(payload.get("token") or "")
 
-    def resolve_remote_alias(self, node_id: int) -> RemoteAlias:
+    def resolve_remote_alias(self, node_id: object) -> RemoteAlias:
         payload = self._connection.request("workspace.resolve_remote_alias", {"node_id": node_id})
         remote_alias = remote_alias_from_dict(payload.get("remote_alias"))
         if remote_alias is None:
@@ -254,68 +254,68 @@ class RemoteWorkspaceService:
         )
         return project_from_dict(dict(payload["project"])), tree_node_from_dict(dict(payload["root_node"]))
 
-    def create_category(self, selected_node_id: int, **kwargs: object) -> TreeNode:
+    def create_category(self, selected_node_id: object, **kwargs: object) -> TreeNode:
         payload = self._connection.request(
             "workspace.create_category",
             {"selected_node_id": selected_node_id, **kwargs},
         )
         return tree_node_from_dict(dict(payload["node"]))
 
-    def create_local_alias(self, parent_node_id: int, target_node_id: int, *, title: str | None = None) -> TreeNode:
+    def create_local_alias(self, parent_node_id: object, target_node_id: object, *, title: str | None = None) -> TreeNode:
         payload = self._connection.request(
             "workspace.create_local_alias",
             {"parent_node_id": parent_node_id, "target_node_id": target_node_id, "title": title},
         )
         return tree_node_from_dict(dict(payload["node"]))
 
-    def update_category_settings(self, node_id: int, **kwargs: object) -> TreeNode:
+    def update_category_settings(self, node_id: object, **kwargs: object) -> TreeNode:
         payload = self._connection.request(
             "workspace.update_category_settings",
             {"node_id": node_id, **kwargs},
         )
         return tree_node_from_dict(dict(payload["node"]))
 
-    def create_conversation_with_project_defaults(self, selected_node_id: int, *, title: str = "New Chat") -> tuple[TreeNode, Conversation]:
+    def create_conversation_with_project_defaults(self, selected_node_id: object, *, title: str = "New Chat") -> tuple[TreeNode, Conversation]:
         payload = self._connection.request(
             "workspace.create_conversation",
             {"selected_node_id": selected_node_id, "title": title},
         )
         return tree_node_from_dict(dict(payload["tree_node"])), conversation_from_dict(dict(payload["conversation"]))
 
-    def move_node(self, node_id: int, new_parent_id: int) -> TreeNode:
+    def move_node(self, node_id: object, new_parent_id: object) -> TreeNode:
         payload = self._connection.request(
             "workspace.move_node",
             {"node_id": node_id, "new_parent_id": new_parent_id},
         )
         return tree_node_from_dict(dict(payload["node"]))
 
-    def list_move_targets(self, node_id: int) -> list[MoveTarget]:
+    def list_move_targets(self, node_id: object) -> list[MoveTarget]:
         payload = self._connection.request("workspace.list_move_targets", {"node_id": node_id})
         return move_targets_from_dict(list(payload.get("targets", [])))
 
-    def get_category_drop_options(self, node_id: int, target_parent_id: int) -> CategoryDropOptions:
+    def get_category_drop_options(self, node_id: object, target_parent_id: object) -> CategoryDropOptions:
         payload = self._connection.request(
             "workspace.get_category_drop_options",
             {"node_id": node_id, "target_parent_id": target_parent_id},
         )
         data = dict(payload.get("options") or {})
         return CategoryDropOptions(
-            source_node_id=int(data.get("source_node_id") or node_id),
-            target_parent_id=int(data.get("target_parent_id") or target_parent_id),
+            source_node_id=data.get("source_node_id") or node_id,
+            target_parent_id=data.get("target_parent_id") or target_parent_id,
             can_move=bool(data.get("can_move", False)),
             can_alias=bool(data.get("can_alias", False)),
         )
 
-    def delete_or_archive_node(self, node_id: int) -> None:
+    def delete_or_archive_node(self, node_id: object) -> None:
         self._connection.request("workspace.delete_node", {"node_id": node_id})
 
-    def get_node(self, node_id: int) -> TreeNode | None:
+    def get_node(self, node_id: object) -> TreeNode | None:
         try:
             return tree_node_from_dict(self._connection.request("workspace.get_node", {"node_id": node_id}))
         except Exception:
             return None
 
-    def get_node_path(self, node_id: int) -> list[TreeNode]:
+    def get_node_path(self, node_id: object) -> list[TreeNode]:
         payload = self._connection.request("workspace.get_node_path", {"node_id": node_id})
         return [tree_node_from_dict(item) for item in payload.get("path", [])]
 
@@ -328,13 +328,13 @@ class RemoteWorkspaceService:
     def get_project_summary(self, project_id: int) -> ProjectSummary:
         return project_summary_from_dict(self._connection.request("workspace.get_project_summary", {"project_id": project_id}))
 
-    def get_category_settings(self, node_id: int) -> CategorySettings:
+    def get_category_settings(self, node_id: object) -> CategorySettings:
         return category_settings_from_dict(self._connection.request("workspace.get_category_settings", {"node_id": node_id}))
 
-    def get_category_summary(self, node_id: int) -> CategorySummary:
+    def get_category_summary(self, node_id: object) -> CategorySummary:
         return category_summary_from_dict(self._connection.request("workspace.get_category_summary", {"node_id": node_id}))
 
-    def get_conversation_for_node(self, node_id: int) -> Conversation | None:
+    def get_conversation_for_node(self, node_id: object) -> Conversation | None:
         try:
             return conversation_from_dict(self._connection.request("workspace.get_conversation_for_node", {"node_id": node_id}))
         except Exception:

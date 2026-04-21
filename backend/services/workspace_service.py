@@ -18,8 +18,10 @@ from backend.models.tree_node import TreeNode
 from backend.shared_settings import BackendSettingsService
 from backend.services.workspace_access import (
     PERSONAL_PROJECT_NAME,
+    TOP_PROJECT_NAME,
     WorkspaceAccessPolicy,
     is_personal_project_name,
+    is_top_project_name,
     user_owns_personal_project,
 )
 from lib.local_aliases import LOCAL_ALIAS_METADATA_KEY, local_alias_metadata
@@ -103,23 +105,33 @@ class WorkspaceService:
         inherit_by_default: bool | None = None,
         archived: bool = False,
     ) -> tuple[Project, TreeNode]:
-        del description
-        del default_model
-        del default_response_profile
-        del default_reasoning_effort
-        del instruction_text
-        del instruction_mode
-        del default_temperature
-        del inherit_by_default
         del archived
-        if not is_personal_project_name(name):
-            raise PermissionError("Project creation is limited to your personal Project 'Me'.")
-        if self._find_personal_project(include_archived=True) is not None:
-            raise PermissionError("Your personal Project 'Me' already exists.")
-        personal_project = self._ensure_personal_project()
-        if personal_project is None:
-            raise PermissionError("Authentication is required to create a personal project.")
-        return personal_project
+        top_project, top_root = self._ensure_top_project()
+        metadata: dict[str, Any] = {
+            "inherit_by_default": bool(inherit_by_default) if inherit_by_default is not None else True,
+        }
+        current_user_id = self._settings_service.get_current_user_id()
+        if current_user_id is not None:
+            metadata["created_by_user_id"] = current_user_id
+        settings = CategorySettings(
+            description=description.strip(),
+            default_model=default_model,
+            default_response_profile=default_response_profile,
+            default_reasoning_effort=default_reasoning_effort,
+            instruction_text=(instruction_text or "").strip(),
+            instruction_mode=instruction_mode or "inherit",
+            default_temperature=default_temperature,
+            can_read_parent_memories=True,
+            additional_metadata=metadata,
+        )
+        node = self._tree_repository.create(
+            project_id=top_project.id,
+            parent_id=top_root.id,
+            node_type="category",
+            title=name.strip() or "Untitled",
+            metadata_json=settings.to_metadata_json(),
+        )
+        return top_project, node
 
     def _create_project_record(
         self,
@@ -188,14 +200,23 @@ class WorkspaceService:
         inherit_by_default: bool,
         archived: bool,
     ) -> tuple[Project, TreeNode]:
-        self._require_personal_project(project_id)
-        if not is_personal_project_name(name):
-            raise PermissionError("The personal project must remain named 'Me'.")
-        if archived:
-            raise PermissionError("The personal project cannot be archived.")
+        current = self._project_repository.get(project_id)
+        if current is None:
+            raise LookupError(f"Project {project_id} was not found")
+        is_top_project = is_top_project_name(current.name)
+        if is_top_project:
+            name = TOP_PROJECT_NAME
+            archived = False
+        else:
+            self._require_personal_project(project_id)
+            if not is_personal_project_name(name):
+                raise PermissionError("The personal project must remain named 'Me'.")
+            if archived:
+                raise PermissionError("The personal project cannot be archived.")
+            name = PERSONAL_PROJECT_NAME
         project = self._project_repository.update(
             project_id,
-            name=PERSONAL_PROJECT_NAME,
+            name=name,
             description=description.strip(),
             default_model=default_model,
             default_response_profile=default_response_profile,
@@ -210,7 +231,11 @@ class WorkspaceService:
         if root_node is None:
             raise LookupError(f"Project {project_id} has no tree root")
         root_node = self._tree_repository.update_title(root_node.id, project.name)
-        root_node = self._tree_repository.update_metadata(root_node.id, {"description": project.description})
+        root_metadata = dict(root_node.metadata_json)
+        root_metadata["description"] = project.description
+        if is_top_project:
+            root_metadata["hidden"] = True
+        root_node = self._tree_repository.update_metadata(root_node.id, root_metadata)
         return project, root_node
 
     def create_category(
@@ -465,9 +490,12 @@ class WorkspaceService:
                 continue
             if candidate.id in invalid_ids or candidate.id == node.parent_id:
                 continue
-            label = " / ".join(item.title for item in self.get_node_path(candidate.id))
-            if candidate.node_type == "project":
-                label = f"{label} (project root)"
+            if self._is_hidden_top_root(candidate):
+                label = "Workspace root"
+            else:
+                label = " / ".join(item.title for item in self.get_node_path(candidate.id))
+            if candidate.node_type == "project" and not self._is_hidden_top_root(candidate):
+                label = f"{label} (workspace root)"
             targets.append(MoveTarget(node_id=candidate.id, node_type=candidate.node_type, path_label=label))
         return sorted(targets, key=lambda item: item.path_label.lower())
 
@@ -513,7 +541,8 @@ class WorkspaceService:
         path: list[TreeNode] = []
         current = self.get_node(node_id)
         while current is not None:
-            path.append(current)
+            if not self._is_hidden_top_root(current):
+                path.append(current)
             if current.parent_id is None:
                 break
             current = self._tree_repository.get(current.parent_id)
@@ -537,8 +566,13 @@ class WorkspaceService:
         for children in children_by_parent.values():
             children.sort(key=self._browse_sort_key)
 
+        visible_node_ids = {node.id for node in tree_nodes}
         root_nodes = sorted(
-            [node for node in tree_nodes if node.node_type == "project" and node.parent_id is None],
+            [
+                node
+                for node in tree_nodes
+                if node.parent_id is None or node.parent_id not in visible_node_ids
+            ],
             key=self._browse_sort_key,
         )
         segments = self._split_browse_path(requested_path)
@@ -707,10 +741,10 @@ class WorkspaceService:
 
     def _visible_workspace(self, *, ensure_personal_project: bool) -> tuple[list[Project], list[TreeNode]]:
         if ensure_personal_project:
-            self._ensure_personal_project()
+            self._ensure_top_project()
 
         user = get_current_user()
-        if user is None or user.disabled:
+        if user is not None and user.disabled:
             return [], []
 
         projects = self._project_repository.list_all(include_archived=False)
@@ -762,6 +796,7 @@ class WorkspaceService:
             for node in tree_nodes
             if node.project_id in full_project_ids or node.id in visible_node_ids
         ]
+        visible_nodes = [node for node in visible_nodes if not self._is_hidden_top_root(node)]
         return visible_projects, visible_nodes
 
     def _node_has_effective_right(self, node: TreeNode, right: str) -> bool:
@@ -785,6 +820,15 @@ class WorkspaceService:
                 break
             current = self._tree_repository.get(current.parent_id)
         return list(reversed(path))
+
+    @staticmethod
+    def _is_hidden_top_root(node: TreeNode) -> bool:
+        return (
+            node.parent_id is None
+            and node.node_type == "project"
+            and str(node.title or "").strip().casefold() == TOP_PROJECT_NAME.casefold()
+            and bool(node.metadata_json.get("hidden", False))
+        )
 
     @staticmethod
     def _children_by_parent(tree_nodes: list[TreeNode]) -> dict[int, list[TreeNode]]:
@@ -819,21 +863,27 @@ class WorkspaceService:
             visible_node_ids.add(parent.id)
             current = parent
 
-    def _ensure_personal_project(self) -> tuple[Project, TreeNode] | None:
-        user_id = self._settings_service.get_current_user_id()
-        if user_id is None:
-            return None
-        project = self._find_personal_project(include_archived=True)
+    def _ensure_top_project(self) -> tuple[Project, TreeNode]:
+        project = self._find_top_project(include_archived=True)
         if project is None:
-            return self._create_project_record(
-                name=PERSONAL_PROJECT_NAME,
+            project, root_node = self._create_project_record(
+                name=TOP_PROJECT_NAME,
                 description="",
-                created_by_user_id=user_id,
+                created_by_user_id=None,
+                default_model=None,
+                default_response_profile=None,
+                default_reasoning_effort=None,
+                instruction_text="",
+                instruction_mode="inherit",
+                default_temperature=None,
+                inherit_by_default=True,
             )
-        if project.archived or project.name != PERSONAL_PROJECT_NAME:
+            root_node = self._tree_repository.update_metadata(root_node.id, {"hidden": True})
+            return project, root_node
+        if project.archived or project.name != TOP_PROJECT_NAME:
             project = self._project_repository.update(
                 project.id,
-                name=PERSONAL_PROJECT_NAME,
+                name=TOP_PROJECT_NAME,
                 description=project.description,
                 default_model=project.default_model,
                 default_response_profile=project.default_response_profile,
@@ -851,13 +901,26 @@ class WorkspaceService:
                 parent_id=None,
                 node_type="project",
                 title=project.name,
-                metadata_json={"description": project.description},
+                metadata_json={"hidden": True},
             )
         elif root_node.title != project.name:
             root_node = self._tree_repository.update_title(root_node.id, project.name)
-        if root_node.metadata_json.get("description") != project.description:
-            root_node = self._tree_repository.update_metadata(root_node.id, {"description": project.description})
+        if not root_node.metadata_json.get("hidden"):
+            metadata = dict(root_node.metadata_json)
+            metadata["hidden"] = True
+            root_node = self._tree_repository.update_metadata(root_node.id, metadata)
         return project, root_node
+
+    def _ensure_personal_project(self) -> tuple[Project, TreeNode] | None:
+        return self._ensure_top_project()
+
+    def _find_top_project(self, *, include_archived: bool = False) -> Project | None:
+        candidates = [
+            project
+            for project in self._project_repository.list_all(include_archived=include_archived)
+            if is_top_project_name(project.name)
+        ]
+        return min(candidates, key=lambda project: project.id) if candidates else None
 
     def _find_personal_project(self, *, include_archived: bool = False) -> Project | None:
         user_id = self._settings_service.get_current_user_id()
@@ -874,12 +937,16 @@ class WorkspaceService:
         project = self._project_repository.get(project_id)
         if project is None:
             return False
+        if is_top_project_name(project.name):
+            return True
         return user_owns_personal_project(project, self._settings_service.get_current_user_id())
 
     def _require_personal_project(self, project_id: int) -> Project:
         project = self._project_repository.get(project_id)
         if project is None:
             raise LookupError(f"Project {project_id} was not found")
+        if is_top_project_name(project.name):
+            return project
         if not user_owns_personal_project(project, self._settings_service.get_current_user_id()):
             raise PermissionError("You do not have access to this project.")
         return project
@@ -896,7 +963,7 @@ class WorkspaceService:
         node = self._tree_repository.get(node_id)
         if node is None:
             raise LookupError(f"Tree node {node_id} was not found")
-        self._require_personal_project(node.project_id)
+        self._require_node_right(node.id, "write")
         return node
 
     def _require_conversation_right(self, conversation_id: int, right: str) -> Conversation:
@@ -984,17 +1051,21 @@ class WorkspaceService:
         if node is None:
             raise LookupError(f"Tree node {node_id} was not found")
         if node.node_type == "project":
-            raise ValueError("Project roots cannot be moved.")
+            raise ValueError("Workspace roots cannot be moved.")
         self._require_node_right(node.id, "write")
         return node
 
     def _require_move_destination(self, node_id: int) -> TreeNode:
         node = self.get_node(node_id)
         if node is None:
-            raise LookupError(f"Destination node {node_id} was not found")
+            hidden_root = self._tree_repository.get(node_id)
+            if hidden_root is None or not self._is_hidden_top_root(hidden_root):
+                raise LookupError(f"Destination node {node_id} was not found")
+            self._require_node_right(hidden_root.id, "write")
+            return hidden_root
         node = self._resolve_local_alias_target(node)
         if node.node_type not in {"project", "category"}:
-            raise ValueError("Nodes can only be moved under a project root or category.")
+            raise ValueError("Nodes can only be moved under the workspace root or a category.")
         self._require_node_right(node.id, "write")
         return node
 
@@ -1044,7 +1115,7 @@ class WorkspaceService:
             project.instruction_text,
             project.instruction_mode,
         )
-        for path_node in self.get_node_path(node.id)[1:]:
+        for path_node in self._build_raw_path(node.id):
             if path_node.node_type != "category":
                 continue
             settings = CategorySettings.from_metadata_json(path_node.metadata_json)

@@ -9,11 +9,43 @@ from pathlib import Path
 from backend.auth import reset_current_user, set_current_user
 from backend.container import build_backend_services
 from backend.data.db import Database
-from backend.services.workspace_access import PERSONAL_PROJECT_NAME
+from backend.services.workspace_access import PERSONAL_PROJECT_NAME, TOP_PROJECT_NAME
 from lib.workspace_protocol.entities import CATEGORY_SETTINGS_KEY
 
 
 class InstructionModeTests(unittest.TestCase):
+    def test_global_defaults_are_stored_on_top_project(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            top_project = next(
+                project
+                for project in backend.project_repository.list_all(include_archived=True)
+                if project.name == TOP_PROJECT_NAME
+            )
+
+            backend.settings_service.set_default_model("gpt-5-mini")
+            backend.settings_service.set_default_response_profile("fast")
+            backend.settings_service.set_default_reasoning_effort("high")
+            backend.settings_service.set_default_instruction_text("Global rules")
+            backend.settings_service.set_default_temperature(0.4)
+            backend.settings_service.set_new_conversations_inherit_project_settings(False)
+
+            updated = backend.project_repository.get(top_project.id)
+            assert updated is not None
+            self.assertEqual(updated.default_model, "gpt-5-mini")
+            self.assertEqual(updated.default_response_profile, "fast")
+            self.assertEqual(updated.default_reasoning_effort, "high")
+            self.assertEqual(updated.instruction_text, "Global rules")
+            self.assertEqual(updated.default_temperature, 0.4)
+            self.assertFalse(updated.inherit_by_default)
+
+            self.assertEqual(backend.settings_service.get_default_model(), "gpt-5-mini")
+            self.assertEqual(backend.settings_service.get_default_response_profile(), "fast")
+            self.assertEqual(backend.settings_service.get_default_reasoning_effort(), "high")
+            self.assertEqual(backend.settings_service.get_default_instruction_text(), "Global rules")
+            self.assertEqual(backend.settings_service.get_default_temperature(), 0.4)
+            self.assertFalse(backend.settings_service.should_new_conversations_inherit_project_settings())
+
     def test_project_instruction_modes_inherit_append_and_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -34,7 +66,7 @@ class InstructionModeTests(unittest.TestCase):
 
                 inherited = backend.conversation_service.get_inherited_defaults_config(conversation.id)
                 self.assertEqual(project.instruction_mode, "inherit")
-                self.assertEqual(project.instruction_text, "")
+                self.assertEqual(project.instruction_text, "Global rules")
                 self.assertEqual(inherited.instruction_text, "Global rules")
 
                 backend.workspace_service.update_project_settings(
@@ -67,7 +99,7 @@ class InstructionModeTests(unittest.TestCase):
                     archived=project.archived,
                 )
                 appended = backend.conversation_service.get_inherited_defaults_config(conversation.id)
-                self.assertEqual(appended.instruction_text, "Global rules\n\nProject rules")
+                self.assertEqual(appended.instruction_text, "Project rules")
 
                 backend.workspace_service.update_project_settings(
                     project.id,

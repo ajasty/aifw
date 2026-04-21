@@ -31,23 +31,23 @@ class WindowStateService:
     def save_main_splitter(self, splitter) -> None:
         self._settings.setValue("ui/main/splitter", splitter.saveState())
 
-    def get_tree_expanded_ids(self) -> list[int]:
+    def get_tree_expanded_ids(self) -> list[str]:
         raw = self._settings.value("ui/main/tree_expanded_ids", "[]", type=str)
         try:
             values = json.loads(raw)
         except json.JSONDecodeError:
             return []
-        return [int(value) for value in values]
+        return [str(value) for value in values if str(value).strip()]
 
-    def set_tree_expanded_ids(self, node_ids: list[int]) -> None:
+    def set_tree_expanded_ids(self, node_ids: list[object]) -> None:
         self._settings.setValue("ui/main/tree_expanded_ids", json.dumps(node_ids))
 
-    def get_selected_tree_node_id(self) -> int | None:
+    def get_selected_tree_node_id(self) -> str | None:
         value = self._settings.value("ui/main/selected_tree_node_id", "")
         text = str(value).strip()
-        return int(text) if text.isdigit() else None
+        return text or None
 
-    def set_selected_tree_node_id(self, node_id: int | None) -> None:
+    def set_selected_tree_node_id(self, node_id: object | None) -> None:
         self._settings.setValue("ui/main/selected_tree_node_id", "" if node_id is None else str(node_id))
 
     def get_open_chat_windows(self) -> list[int]:

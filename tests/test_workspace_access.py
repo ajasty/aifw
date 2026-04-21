@@ -91,12 +91,8 @@ class WorkspaceAccessTests(unittest.TestCase):
 
             token = set_current_user(bob)
             try:
+                _, personal_root = backend.workspace_service.create_project(PERSONAL_PROJECT_NAME, "")
                 snapshot = backend.workspace_service.load_workspace()
-                personal_root = next(
-                    node
-                    for node in snapshot.tree_nodes
-                    if node.node_type == "project" and node.title == PERSONAL_PROJECT_NAME
-                )
                 options = backend.workspace_service.get_category_drop_options(category_node.id, personal_root.id)
                 alias = backend.workspace_service.create_local_alias(personal_root.id, category_node.id)
                 nested_options = backend.workspace_service.get_category_drop_options(child_category.id, alias.id)
@@ -145,12 +141,8 @@ class WorkspaceAccessTests(unittest.TestCase):
 
             token = set_current_user(bob)
             try:
+                _, personal_root = backend.workspace_service.create_project(PERSONAL_PROJECT_NAME, "")
                 snapshot = backend.workspace_service.load_workspace()
-                personal_root = next(
-                    node
-                    for node in snapshot.tree_nodes
-                    if node.node_type == "project" and node.title == PERSONAL_PROJECT_NAME
-                )
                 alias_parent = backend.workspace_service.create_local_alias(personal_root.id, category_node.id)
                 options = backend.workspace_service.get_category_drop_options(category_node.id, destination.id)
                 alias_options = backend.workspace_service.get_category_drop_options(destination.id, alias_parent.id)

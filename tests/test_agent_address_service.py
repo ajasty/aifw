@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from backend.container import build_backend_services
+from backend.services.workspace_access import TOP_PROJECT_NAME
 
 
 class AgentAddressServiceTests(unittest.TestCase):
@@ -13,7 +14,8 @@ class AgentAddressServiceTests(unittest.TestCase):
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
 
             project, root_node = backend.workspace_service.create_project("Linux", "")
-            self.assertEqual(project.name, "Linux")
+            self.assertEqual(project.name, TOP_PROJECT_NAME)
+            self.assertEqual(root_node.title, "Linux")
             net_node = backend.workspace_service.create_category(root_node.id, title="net")
             _, source_conversation = backend.workspace_service.create_conversation_with_project_defaults(
                 net_node.id,

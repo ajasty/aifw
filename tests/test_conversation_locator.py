@@ -57,6 +57,38 @@ class WorkspaceTargetResolverTests(unittest.TestCase):
         self.assertEqual(resolved.node_id, 31)
         self.assertEqual(resolved.conversation_id, 21)
 
+    def test_resolve_qualified_node_ref_preserves_protocol_node_id(self) -> None:
+        workspace_payload = {
+            "tree_nodes": [
+                {
+                    "id": "127.0.0.1:8765/5",
+                    "project_id": 1,
+                    "parent_id": None,
+                    "node_type": "project",
+                    "title": "Workspace",
+                },
+                {
+                    "id": "127.0.0.1:8765/11",
+                    "project_id": 1,
+                    "parent_id": "127.0.0.1:8765/5",
+                    "node_type": "category",
+                    "title": "Inbox",
+                },
+            ],
+            "conversations_by_tree_node": {},
+        }
+
+        resolved = resolve_workspace_target(
+            workspace_payload,
+            node_id="127.0.0.1:8765/11",
+            conversation_id=None,
+            target_ref=None,
+            global_target=False,
+        )
+
+        self.assertEqual(resolved.node_type, "category")
+        self.assertEqual(resolved.node_id, "127.0.0.1:8765/11")
+
 
 if __name__ == "__main__":
     unittest.main()

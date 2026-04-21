@@ -90,7 +90,7 @@ class OpenAIAPIMetricsClient:
             if exc.code in {401, 403}:
                 raise APIMetricsClientError(
                     "Usage metrics require an OpenAI organization admin key. "
-                    "Add one in Global Settings or set OPENAI_ADMIN_API_KEY."
+                    "Add one in Workspace Defaults or set OPENAI_ADMIN_API_KEY."
                 ) from exc
             message = detail or f"OpenAI usage request failed with HTTP {exc.code}."
             raise APIMetricsClientError(message) from exc

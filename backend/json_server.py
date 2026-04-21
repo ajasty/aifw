@@ -66,6 +66,7 @@ from lib.workspace_protocol.version import (
 from backend.config import load_workspace_backend_config
 from backend.web_image_search import WebImageSearchClient, format_web_image_search_result
 from lib.workspace_paths import get_app_paths
+from lib.node_refs import backend_authority, local_sql_node_id, maybe_local_sql_node_id, qualify_node_id
 
 from .serializers import (
     serialize_agent,
@@ -74,11 +75,13 @@ from .serializers import (
     serialize_category_settings,
     serialize_category_summary,
     serialize_conversation_snapshot,
+    serialize_conversation,
     serialize_dataclass,
     serialize_effective_config,
     serialize_move_targets,
     serialize_project_summary,
     serialize_tool_request,
+    serialize_tree_node,
     serialize_workspace_browse_result,
     serialize_workspace_snapshot,
 )
@@ -193,6 +196,32 @@ class WorkspaceJSONServer:
         self._site: web.TCPSite | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
+
+    @property
+    def node_authority(self) -> str:
+        return backend_authority(self.server_address[0], self.server_address[1])
+
+    def _node_param(self, params: dict[str, object], name: str) -> int:
+        value = params.get(name)
+        if value is None:
+            raise ValueError(f"Missing required node parameter: {name}")
+        return local_sql_node_id(value, expected_authority=self.node_authority)
+
+    def _optional_node_param(self, value: object) -> int | None:
+        return maybe_local_sql_node_id(value, expected_authority=self.node_authority)
+
+    def _serialize_node(self, node: TreeNode) -> dict[str, object]:
+        return serialize_tree_node(node, node_authority=self.node_authority)
+
+    def _serialize_conversation(self, conversation: object) -> dict[str, object]:
+        return serialize_conversation(conversation, node_authority=self.node_authority)
+
+    def _serialize_event_payload(self, data: dict[str, object]) -> dict[str, object]:
+        payload = dict(data)
+        for key in ("node_id", "target_node_id"):
+            if payload.get(key) is not None:
+                payload[key] = qualify_node_id(payload[key], authority=self.node_authority)
+        return payload
 
     def __enter__(self) -> WorkspaceJSONServer:
         return self
@@ -609,7 +638,7 @@ class WorkspaceJSONServer:
             return self._visibility_invalidation_payload_for_session(data, session)
         if not self._event_targets_visible_to_session(event, data, session):
             return None
-        return data
+        return self._serialize_event_payload(data)
 
     def _is_visibility_invalidation_event(self, event: str, data: dict[str, object]) -> bool:
         if event == VISIBILITY_CHANGED_EVENT:
@@ -692,10 +721,10 @@ class WorkspaceJSONServer:
 
     @staticmethod
     def _event_node_id(data: dict[str, object]) -> int | None:
-        direct = _coerce_int(data.get("node_id"))
+        direct = _coerce_node_int(data.get("node_id"))
         if direct is not None:
             return direct
-        return _coerce_int(data.get("target_node_id"))
+        return _coerce_node_int(data.get("target_node_id"))
 
     @staticmethod
     def _event_project_id(data: dict[str, object]) -> int | None:
@@ -893,19 +922,23 @@ class WorkspaceJSONServer:
             if method == "agents.consult":
                 return self._agents_consult(params)
             if method == "workspace.load":
-                return serialize_workspace_snapshot(self.backend.workspace_service.load_workspace())
+                return serialize_workspace_snapshot(
+                    self.backend.workspace_service.load_workspace(),
+                    node_authority=self.node_authority,
+                )
             if method == "workspace.list":
                 return serialize_workspace_browse_result(
-                    self.backend.workspace_service.list_channels(str(params.get("path") or "/"))
+                    self.backend.workspace_service.list_channels(str(params.get("path") or "/")),
+                    node_authority=self.node_authority,
                 )
             if method == "workspace.get_state_token":
                 return {"token": self.backend.workspace_service.get_state_token()}
             if method == "workspace.get_node":
-                node_id = _require_int(params, "node_id")
+                node_id = self._node_param(params, "node_id")
                 node = self.backend.workspace_service.get_node(node_id)
                 if node is None:
                     raise LookupError(f"Tree node {node_id} was not found")
-                return serialize_dataclass(node)
+                return self._serialize_node(node)
             if method == "workspace.get_project":
                 project_id = _require_int(params, "project_id")
                 project = self.backend.workspace_service.get_project(project_id)
@@ -913,43 +946,65 @@ class WorkspaceJSONServer:
                     raise LookupError(f"Project {project_id} was not found")
                 return serialize_dataclass(project)
             if method == "workspace.get_conversation_for_node":
-                node_id = _require_int(params, "node_id")
+                node_id = self._node_param(params, "node_id")
                 conversation = self.backend.workspace_service.get_conversation_for_node(node_id)
                 if conversation is None:
                     raise LookupError(f"Conversation for node {node_id} was not found")
-                return serialize_dataclass(conversation)
+                return self._serialize_conversation(conversation)
             if method == "workspace.get_node_path":
-                node_id = _require_int(params, "node_id")
+                node_id = self._node_param(params, "node_id")
                 return {
-                    "path": [serialize_dataclass(node) for node in self.backend.workspace_service.get_node_path(node_id)]
+                    "path": [
+                        self._serialize_node(node)
+                        for node in self.backend.workspace_service.get_node_path(node_id)
+                    ]
                 }
             if method == "workspace.get_project_summary":
                 project_id = _require_int(params, "project_id")
-                return serialize_project_summary(self.backend.workspace_service.get_project_summary(project_id))
+                return serialize_project_summary(
+                    self.backend.workspace_service.get_project_summary(project_id),
+                    node_authority=self.node_authority,
+                )
             if method == "workspace.get_category_settings":
-                node_id = _require_int(params, "node_id")
+                node_id = self._node_param(params, "node_id")
                 return serialize_category_settings(self.backend.workspace_service.get_category_settings(node_id))
             if method == "workspace.get_category_summary":
-                node_id = _require_int(params, "node_id")
-                return serialize_category_summary(self.backend.workspace_service.get_category_summary(node_id))
+                node_id = self._node_param(params, "node_id")
+                return serialize_category_summary(
+                    self.backend.workspace_service.get_category_summary(node_id),
+                    node_authority=self.node_authority,
+                )
             if method == "workspace.resolve_remote_alias":
-                remote_alias = self.backend.workspace_service.resolve_remote_alias(_require_int(params, "node_id"))
-                return {"remote_alias": serialize_dataclass(remote_alias)}
+                remote_alias = self.backend.workspace_service.resolve_remote_alias(self._node_param(params, "node_id"))
+                payload = serialize_dataclass(remote_alias)
+                payload["mount_node_id"] = (
+                    qualify_node_id(payload["mount_node_id"], authority=self.node_authority)
+                    if payload.get("mount_node_id") is not None
+                    else None
+                )
+                return {"remote_alias": payload}
             if method == "workspace.set_remote_alias":
                 return self._workspace_set_remote_alias(params)
             if method == "workspace.clear_remote_alias":
                 return self._workspace_clear_remote_alias(params)
             if method == "workspace.list_move_targets":
-                node_id = _require_int(params, "node_id")
-                return {"targets": serialize_move_targets(self.backend.workspace_service.list_move_targets(node_id))}
-            if method == "workspace.get_category_drop_options":
+                node_id = self._node_param(params, "node_id")
                 return {
-                    "options": serialize_dataclass(
-                        self.backend.workspace_service.get_category_drop_options(
-                            _require_int(params, "node_id"),
-                            _require_int(params, "target_parent_id"),
-                        )
+                    "targets": serialize_move_targets(
+                        self.backend.workspace_service.list_move_targets(node_id),
+                        node_authority=self.node_authority,
                     )
+                }
+            if method == "workspace.get_category_drop_options":
+                options = self.backend.workspace_service.get_category_drop_options(
+                    self._node_param(params, "node_id"),
+                    self._node_param(params, "target_parent_id"),
+                )
+                payload = serialize_dataclass(options)
+                payload["source_node_id"] = qualify_node_id(payload["source_node_id"], authority=self.node_authority)
+                payload["target_parent_id"] = qualify_node_id(payload["target_parent_id"], authority=self.node_authority)
+                return {
+                    "options": payload
                 }
             if method == "workspace.create_project":
                 return self._workspace_create_project(params)
@@ -969,9 +1024,12 @@ class WorkspaceJSONServer:
                 return self._workspace_delete_node(params)
             if method == "conversation.get_snapshot":
                 conversation_id = _require_int(params, "conversation_id")
-                snapshot = serialize_conversation_snapshot(self.backend.conversation_service.get_snapshot(conversation_id))
+                snapshot = serialize_conversation_snapshot(
+                    self.backend.conversation_service.get_snapshot(conversation_id),
+                    node_authority=self.node_authority,
+                )
                 snapshot["executors"] = [
-                    serialize_executor_registration(executor)
+                    serialize_executor_registration(executor, node_authority=self.node_authority)
                     for executor in self._list_executors_for_snapshot(conversation_id)
                 ]
                 snapshot["state_token"] = self._conversation_state_token(
@@ -988,7 +1046,7 @@ class WorkspaceJSONServer:
                 conversation = self.backend.conversation_service.get_conversation(conversation_id)
                 if conversation is None:
                     raise LookupError(f"Conversation {conversation_id} was not found")
-                return serialize_dataclass(conversation)
+                return self._serialize_conversation(conversation)
             if method == "conversation.set_agent_roster":
                 return self._conversation_set_agent_roster(params)
             if method in {"conversation.set_disabled_executors", "conversation.set_disabled_global_executors"}:
@@ -1169,7 +1227,7 @@ class WorkspaceJSONServer:
 
     def _settings_update(self, params: dict[str, object]) -> dict[str, object]:
         if not self.backend.settings_service.current_user_is_admin():
-            raise PermissionError("Only admin accounts can update backend-global settings.")
+            raise PermissionError("Only admin accounts can update workspace-wide settings.")
         setters = {
             "api_key": self.backend.settings_service.set_api_key,
             "admin_api_key": self.backend.settings_service.set_admin_api_key,
@@ -1294,7 +1352,7 @@ class WorkspaceJSONServer:
         )
         payload = {
             "project": serialize_dataclass(project),
-            "root_node": serialize_dataclass(root_node),
+            "root_node": self._serialize_node(root_node),
         }
         self.broadcast_event("workspace.changed", {"reason": "project_created", "project_id": project.id, "node_id": root_node.id})
         return payload
@@ -1320,12 +1378,12 @@ class WorkspaceJSONServer:
         self.broadcast_event("workspace.changed", {"reason": "project_updated", "project_id": project.id, "node_id": root_node.id})
         return {
             "project": serialize_dataclass(project),
-            "root_node": serialize_dataclass(root_node),
+            "root_node": self._serialize_node(root_node),
         }
 
     def _workspace_create_category(self, params: dict[str, object]) -> dict[str, object]:
         node = self.backend.workspace_service.create_category(
-            _require_int(params, "selected_node_id"),
+            self._node_param(params, "selected_node_id"),
             title=_require_str(params, "title"),
             description=str(params.get("description") or ""),
             default_model=_optional_str(params.get("default_model")),
@@ -1337,10 +1395,10 @@ class WorkspaceJSONServer:
             can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
         )
         self.broadcast_event("workspace.changed", {"reason": "category_created", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_update_category(self, params: dict[str, object]) -> dict[str, object]:
-        node_id = _require_int(params, "node_id")
+        node_id = self._node_param(params, "node_id")
         current_settings = self.backend.workspace_service.get_category_settings(node_id)
         node = self.backend.workspace_service.update_category_settings(
             node_id,
@@ -1355,36 +1413,36 @@ class WorkspaceJSONServer:
             can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
         )
         self.broadcast_event("workspace.changed", {"reason": "category_updated", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_set_remote_alias(self, params: dict[str, object]) -> dict[str, object]:
         node = self.backend.workspace_service.set_remote_alias(
-            _require_int(params, "node_id"),
+            self._node_param(params, "node_id"),
             host=_require_str(params, "host"),
             port=_require_int(params, "port"),
             path=str(params.get("path") or "/"),
             label=str(params.get("label") or ""),
         )
         self.broadcast_event("workspace.changed", {"reason": "remote_alias_updated", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_clear_remote_alias(self, params: dict[str, object]) -> dict[str, object]:
-        node = self.backend.workspace_service.clear_remote_alias(_require_int(params, "node_id"))
+        node = self.backend.workspace_service.clear_remote_alias(self._node_param(params, "node_id"))
         self.broadcast_event("workspace.changed", {"reason": "remote_alias_cleared", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_create_local_alias(self, params: dict[str, object]) -> dict[str, object]:
         node = self.backend.workspace_service.create_local_alias(
-            _require_int(params, "parent_node_id"),
-            _require_int(params, "target_node_id"),
+            self._node_param(params, "parent_node_id"),
+            self._node_param(params, "target_node_id"),
             title=_optional_str(params.get("title")),
         )
         self.broadcast_event("workspace.changed", {"reason": "local_alias_created", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_create_conversation(self, params: dict[str, object]) -> dict[str, object]:
         tree_node, conversation = self.backend.workspace_service.create_conversation_with_project_defaults(
-            _require_int(params, "selected_node_id"),
+            self._node_param(params, "selected_node_id"),
             title=str(params.get("title") or "New Chat"),
         )
         self.broadcast_event(
@@ -1392,26 +1450,26 @@ class WorkspaceJSONServer:
             {"reason": "conversation_created", "project_id": conversation.project_id, "node_id": tree_node.id, "conversation_id": conversation.id},
         )
         return {
-            "tree_node": serialize_dataclass(tree_node),
-            "conversation": serialize_dataclass(conversation),
+            "tree_node": self._serialize_node(tree_node),
+            "conversation": self._serialize_conversation(conversation),
         }
 
     def _workspace_move_node(self, params: dict[str, object]) -> dict[str, object]:
         node = self.backend.workspace_service.move_node(
-            _require_int(params, "node_id"),
-            _require_int(params, "new_parent_id"),
+            self._node_param(params, "node_id"),
+            self._node_param(params, "new_parent_id"),
         )
         self.broadcast_event("workspace.changed", {"reason": "node_moved", "project_id": node.project_id, "node_id": node.id})
-        return {"node": serialize_dataclass(node)}
+        return {"node": self._serialize_node(node)}
 
     def _workspace_delete_node(self, params: dict[str, object]) -> dict[str, object]:
-        node_id = _require_int(params, "node_id")
+        node_id = self._node_param(params, "node_id")
         node = self.backend.workspace_service.get_node(node_id)
         if node is None:
             raise LookupError(f"Tree node {node_id} was not found")
         self.backend.workspace_service.delete_or_archive_node(node_id)
         self.broadcast_event("workspace.changed", {"reason": "node_deleted", "project_id": node.project_id, "node_id": node_id})
-        return {"deleted_node_id": node_id}
+        return {"deleted_node_id": qualify_node_id(node_id, authority=self.node_authority)}
 
     def _conversation_update_settings(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -1437,7 +1495,7 @@ class WorkspaceJSONServer:
                 "node_id": conversation.tree_node_id,
             },
         )
-        return {"conversation": serialize_dataclass(conversation)}
+        return {"conversation": self._serialize_conversation(conversation)}
 
     def _conversation_update_summary_settings(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -1455,7 +1513,7 @@ class WorkspaceJSONServer:
                 "node_id": conversation.tree_node_id,
             },
         )
-        return {"conversation": serialize_dataclass(conversation)}
+        return {"conversation": self._serialize_conversation(conversation)}
 
     def _conversation_set_agent_roster(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -1491,7 +1549,7 @@ class WorkspaceJSONServer:
                 "node_id": conversation.tree_node_id,
             },
         )
-        return {"conversation": serialize_dataclass(conversation)}
+        return {"conversation": self._serialize_conversation(conversation)}
 
     def _executor_register(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         session = self._require_client_session(client_id)
@@ -1503,7 +1561,7 @@ class WorkspaceJSONServer:
             client_id=client_id,
             name=_optional_str(params.get("name")) or "",
             conversation_ids=_list_of_ints(params.get("conversation_ids")),
-            target_node_id=_optional_int(params.get("target_node_id")),
+            target_node_id=self._optional_node_param(params.get("target_node_id")),
             allowed_roots=_list_of_str(params.get("allowed_roots")),
             unsafe_full_access=bool(params.get("unsafe_full_access", False)),
             supported_tools=_list_of_str(params.get("supported_tools")),
@@ -1526,14 +1584,14 @@ class WorkspaceJSONServer:
         )
         return {
             "client_id": client_id,
-            "executor": serialize_executor_registration(registration),
+            "executor": serialize_executor_registration(registration, node_authority=self.node_authority),
             "tool_requests": [serialize_tool_request(request) for request in matching_requests],
         }
 
     def _executor_list_global(self) -> dict[str, object]:
         return {
             "executors": [
-                serialize_executor_registration(registration)
+                serialize_executor_registration(registration, node_authority=self.node_authority)
                 for registration in self._list_global_executors()
             ]
         }
@@ -1549,7 +1607,7 @@ class WorkspaceJSONServer:
             lease_seconds=lease_seconds,
         )
         return {
-            "executor": serialize_executor_registration(registration),
+            "executor": serialize_executor_registration(registration, node_authority=self.node_authority),
             "renewed_tool_request_ids": [request.id for request in claimed],
         }
 
@@ -4317,6 +4375,17 @@ def _coerce_int(value: object) -> int | None:
         return None
     try:
         return _optional_int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_node_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if value is None or value == "":
+        return None
+    try:
+        return local_sql_node_id(value)
     except (TypeError, ValueError):
         return None
 

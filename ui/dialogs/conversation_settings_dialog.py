@@ -65,13 +65,13 @@ class ConversationSettingsDialog(QDialog):
 
         self._title_edit = QLineEdit(title)
 
-        self._inherits_checkbox = QCheckBox("Inherit project/category defaults")
+        self._inherits_checkbox = QCheckBox("Inherit workspace/category defaults")
         self._inherits_checkbox.setChecked(inherits_project_defaults)
         self._inherits_checkbox.toggled.connect(self._populate_overrides_from_inherited)
         self._inherits_checkbox.toggled.connect(self._sync_override_state)
         self._inherits_checkbox.toggled.connect(self._refresh_preview)
 
-        self._apply_global_agent_instructions_checkbox = QCheckBox("Apply global agent instructions in this conversation")
+        self._apply_global_agent_instructions_checkbox = QCheckBox("Apply workspace agent instructions in this conversation")
         self._apply_global_agent_instructions_checkbox.setChecked(apply_global_agent_instructions)
         self._apply_global_agent_instructions_checkbox.toggled.connect(self._refresh_preview)
 
@@ -110,7 +110,7 @@ class ConversationSettingsDialog(QDialog):
         self._effective_preview.setOpenExternalLinks(False)
         self._effective_preview.setMinimumHeight(160)
 
-        note = QLabel("Override fields are inactive while the conversation is inheriting project and category defaults.")
+        note = QLabel("Override fields are inactive while the conversation is inheriting workspace and category defaults.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
         executor_note = QLabel(
@@ -119,7 +119,7 @@ class ConversationSettingsDialog(QDialog):
         executor_note.setWordWrap(True)
         executor_note.setStyleSheet("color: palette(mid);")
         agent_note = QLabel(
-            "When enabled, the global agent instructions from Settings are prepended before the resolved conversation and agent instructions."
+            "When enabled, the workspace agent instructions from Settings are prepended before the resolved conversation and agent instructions."
         )
         agent_note.setWordWrap(True)
         agent_note.setStyleSheet("color: palette(mid);")
@@ -228,7 +228,7 @@ class ConversationSettingsDialog(QDialog):
                     if instruction_text.strip()
                     else self._global_agent_instructions.strip()
                 )
-                source = f"{source} + global agent instructions"
+                source = f"{source} + workspace agent instructions"
             preview = self._preview_text(instruction_text)
             temperature_text = f"{temperature:g}" if temperature is not None else "Default"
             category_line = ""
@@ -245,7 +245,7 @@ class ConversationSettingsDialog(QDialog):
                 f"<p><strong>Response profile:</strong> {html.escape((response_profile or 'Default').title() if response_profile else 'Default')}</p>"
                 f"<p><strong>Thinking level:</strong> {html.escape(resolved_reasoning or 'Model default')}</p>"
                 f"<p><strong>Temperature:</strong> {html.escape(temperature_text)}</p>"
-                f"<p><strong>Global agent instructions:</strong> {html.escape('Enabled' if self.apply_global_agent_instructions() else 'Disabled')}</p>"
+                f"<p><strong>Workspace agent instructions:</strong> {html.escape('Enabled' if self.apply_global_agent_instructions() else 'Disabled')}</p>"
                 f"<p><strong>Instructions:</strong><br>{html.escape(preview)}</p>"
                 "</div>"
             )

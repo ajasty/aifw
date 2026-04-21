@@ -40,6 +40,14 @@ opaque, and never derived from path text.
 
 Current implementation note:
 
+- `schema_version` stores the current backend schema version. Backend startup
+  runs ordered migrations until the database reaches the current version.
+- The current workspace has one hidden project named `top`; its project row
+  holds workspace-wide defaults, and its hidden root node is omitted from
+  client-visible trees.
+- User-facing workspace roots are category `tree_nodes` under the hidden `top`
+  root. The older project terminology remains in protocol shapes while clients
+  migrate to the root-category model.
 - `tree_nodes.stable_id` is the first bridge from the existing integer-keyed
   workspace tree toward this graph model.
 - It uses the `node_<256-bit-base64url>` ID shape and is exposed on the
@@ -581,7 +589,7 @@ Initial system graph:
 
 ```text
 node_root
-  Project
+  Workspace
     Users
       Categories
         Developers
@@ -602,7 +610,7 @@ Thinker actor view:
   Me -> node_thinker_home
 ```
 
-System-owned areas such as `Project/Users`, `Project/Users/Categories`, and
+System-owned areas such as `Workspace/Users`, `Workspace/Users/Categories`, and
 `Agents` should be administered by admin roles for now.
 
 ## Open Items

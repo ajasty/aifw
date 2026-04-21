@@ -10,6 +10,12 @@ from lib.stable_ids import generate_stable_id
 SQLITE_SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS schema_version (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    version INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     login_name TEXT NOT NULL,
@@ -317,6 +323,13 @@ ON tool_requests(requested_by_user_id, status, created_at, id);
 
 
 MYSQL_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS schema_version (
+        id BIGINT NOT NULL PRIMARY KEY,
+        version BIGINT NOT NULL,
+        updated_at VARCHAR(64) NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
     """
     CREATE TABLE IF NOT EXISTS users (
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,

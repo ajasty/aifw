@@ -18,6 +18,7 @@ from backend.data.repositories.message_repository import MessageRepository
 from backend.data.repositories.project_repository import ProjectRepository
 from backend.data.repositories.tree_repository import TreeRepository
 from backend.data.repositories.user_repository import UserRepository
+from backend.services.workspace_access import TOP_PROJECT_NAME
 from cli import admin_tool
 
 
@@ -29,6 +30,7 @@ class AdminToolTests(unittest.TestCase):
 
             output = self._run_cli("--db", str(db_path), "list_nodes")
             self.assertIn("Project", output)
+            project_node = self._node_by_title(db_path, "Project")
             stable_id = output.split("\t")[1]
             self.assertTrue(stable_id.startswith("node_"))
 
@@ -48,12 +50,13 @@ class AdminToolTests(unittest.TestCase):
                         FROM access_group_rights agr
                         JOIN access_groups grantee ON grantee.id = agr.grantee_group_id
                         JOIN access_groups target ON target.id = agr.target_group_id
-                        WHERE grantee.name = 'user:alice' AND target.name = 'node:1'
-                        """
+                        WHERE grantee.name = 'user:alice' AND target.name = ?
+                        """,
+                        (f"node:{project_node.id}",),
                     ).fetchall()
                 }
                 self.assertEqual(rights, {"visibility", "browse", "write"})
-                row = conn.execute("SELECT access_group_id FROM tree_nodes WHERE id = 1").fetchone()
+                row = conn.execute("SELECT access_group_id FROM tree_nodes WHERE id = ?", (project_node.id,)).fetchone()
                 self.assertIsNotNone(row[0])
                 event = conn.execute(
                     "SELECT event_name, payload_json FROM change_events ORDER BY id DESC LIMIT 1"
@@ -78,8 +81,9 @@ class AdminToolTests(unittest.TestCase):
                         FROM access_group_rights agr
                         JOIN access_groups grantee ON grantee.id = agr.grantee_group_id
                         JOIN access_groups target ON target.id = agr.target_group_id
-                        WHERE grantee.name = 'user:alice' AND target.name = 'node:1'
-                        """
+                        WHERE grantee.name = 'user:alice' AND target.name = ?
+                        """,
+                        (f"node:{project_node.id}",),
                     ).fetchall()
                 }
                 self.assertEqual(rights, {"visibility", "browse"})
@@ -109,7 +113,7 @@ class AdminToolTests(unittest.TestCase):
             self.assertIn('"host": "127.0.0.1"', output)
             self.assertIn('"path": "/Shared"', output)
 
-            node = TreeRepository(Database(db_path)).get(1)
+            node = TreeRepository(Database(db_path)).get(project_node.id)
             self.assertIsNotNone(node)
             self.assertIsNotNone(node.remote_alias)
             self.assertEqual(node.remote_alias.host, "127.0.0.1")
@@ -122,7 +126,7 @@ class AdminToolTests(unittest.TestCase):
                 self.assertEqual(event[0], "workspace.changed")
                 payload = json.loads(event[1])
                 self.assertEqual(payload["reason"], "remote_alias_updated")
-                self.assertEqual(payload["node_id"], 1)
+                self.assertEqual(payload["node_id"], project_node.id)
             finally:
                 conn.close()
 
@@ -149,22 +153,23 @@ class AdminToolTests(unittest.TestCase):
             self._seed_workspace(db_path)
             database = Database(db_path)
             tree_repository = TreeRepository(database)
+            project_node = self._node_by_title(db_path, "Project")
             source_category = tree_repository.create(
-                project_id=1,
-                parent_id=1,
+                project_id=project_node.project_id,
+                parent_id=project_node.id,
                 node_type="category",
                 title="Source",
                 metadata_json={},
             )
             chat_node = tree_repository.create(
-                project_id=1,
+                project_id=project_node.project_id,
                 parent_id=source_category.id,
                 node_type="conversation",
                 title="Chat",
                 metadata_json={},
             )
             conversation = ConversationRepository(database).create(
-                project_id=1,
+                project_id=project_node.project_id,
                 tree_node_id=chat_node.id,
                 title="Chat",
                 created_by_user_id=None,
@@ -182,8 +187,8 @@ class AdminToolTests(unittest.TestCase):
                 status="complete",
             )
             alias_node = tree_repository.create(
-                project_id=1,
-                parent_id=1,
+                project_id=project_node.project_id,
+                parent_id=project_node.id,
                 node_type="category",
                 title="Alias",
                 metadata_json={
@@ -196,7 +201,7 @@ class AdminToolTests(unittest.TestCase):
                 },
             )
             tree_repository.create(
-                project_id=1,
+                project_id=project_node.project_id,
                 parent_id=alias_node.id,
                 node_type="category",
                 title="ShouldNotDump",
@@ -378,24 +383,28 @@ class AdminToolTests(unittest.TestCase):
             role="user",
             disabled=False,
         )
-        project = ProjectRepository(database).create(
-            name="Project",
-            description="",
-            created_by_user_id=user.id,
-            default_model=None,
-            default_response_profile=None,
-            default_reasoning_effort=None,
-            instruction_text="",
-            default_temperature=None,
-            inherit_by_default=True,
+        project = next(
+            item
+            for item in ProjectRepository(database).list_all(include_archived=True)
+            if item.name == TOP_PROJECT_NAME
         )
+        top_root = TreeRepository(database).get_project_root(project.id)
+        if top_root is None:
+            raise AssertionError("top project root was not initialized")
         TreeRepository(database).create(
             project_id=project.id,
-            parent_id=None,
-            node_type="project",
-            title=project.name,
+            parent_id=top_root.id,
+            node_type="category",
+            title="Project",
             metadata_json={},
         )
+
+    def _node_by_title(self, db_path: Path, title: str):
+        database = Database(db_path)
+        for node in TreeRepository(database).list_all(include_archived_conversations=True):
+            if node.title == title:
+                return node
+        raise AssertionError(f"Node {title!r} was not found")
 
     def _run_cli(self, *args: str) -> str:
         stdout = io.StringIO()

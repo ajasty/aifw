@@ -12,7 +12,7 @@ class InvalidationScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
             project, root_node = backend.workspace_service.create_project("Linux", "")
-            self.assertEqual(project.name, "Linux")
+            self.assertEqual(root_node.title, "Linux")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
                 root_node.id,
                 title="firewall",
@@ -34,7 +34,7 @@ class InvalidationScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
             project, root_node = backend.workspace_service.create_project("Linux", "")
-            self.assertEqual(project.name, "Linux")
+            self.assertEqual(root_node.title, "Linux")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
                 root_node.id,
                 title="firewall",
@@ -53,7 +53,7 @@ class InvalidationScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
             project, root_node = backend.workspace_service.create_project("Linux", "")
-            self.assertEqual(project.name, "Linux")
+            self.assertEqual(root_node.title, "Linux")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
                 root_node.id,
                 title="firewall",
@@ -79,7 +79,7 @@ class InvalidationScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
             project, root_node = backend.workspace_service.create_project("Linux", "")
-            self.assertEqual(project.name, "Linux")
+            self.assertEqual(root_node.title, "Linux")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
                 root_node.id,
                 title="firewall",

@@ -366,7 +366,31 @@
       };
       image.addEventListener("load", markLoaded);
       image.addEventListener("error", () => markError());
+      image.addEventListener("click", () => {
+        if (!shell.classList.contains("image-loaded")) {
+          return;
+        }
+        shell.classList.toggle("image-expanded");
+        const expanded = shell.classList.contains("image-expanded");
+        image.title = expanded
+          ? "Click to collapse image"
+          : "Click to expand image";
+        image.setAttribute("aria-expanded", expanded ? "true" : "false");
+        scheduleMinimapUpdate();
+      });
+      image.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") {
+          return;
+        }
+        event.preventDefault();
+        image.click();
+      });
       image.dataset.imageDebugBound = "true";
+      image.tabIndex = 0;
+      image.setAttribute("role", "button");
+      image.setAttribute("aria-label", "Expand image");
+      image.setAttribute("aria-expanded", "false");
+      image.title = "Click to expand image";
       if (!isDirectMediaUrl(originalSrc)) {
         markError(`Image URL is not direct media: ${originalSrc}`);
         return;

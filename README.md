@@ -184,8 +184,20 @@ Protocol notes:
 - HTTP event poll: `GET /events?client_id=...&timeout=...`
 - WebSocket endpoint: `ws://127.0.0.1:8765/ws`
 - WebSocket request shape: send the same JSON request envelope as a text frame after `server.ready`
-- hierarchical browse call: `workspace.list` with `{"path": "/"}` or `{"path": "Project / Category"}`
+- hierarchical browse call: `workspace.list` with `{"path": "/"}` or `{"path": "Work / Research"}`
 - event shape: `{"type": "event", "event": "...", "data": {...}}`
+
+## Workspace Tree Model
+
+The visible workspace is a tree of root categories, child categories, and
+conversations. The database still has a `projects` table and the protocol still
+has project-shaped payloads for compatibility, but ordinary clients should treat
+the single hidden `top` project as the workspace root.
+
+The legacy-named `workspace.create_project` RPC now creates a root category
+under `top` and returns that category as `root_node`. Workspace-wide defaults,
+formerly described as global defaults, are stored on the hidden `top` project
+and inherited by categories and conversations unless they override them.
 
 ## Run The Web UI
 
@@ -230,20 +242,20 @@ The repo now includes a simple headless executor client for remote executor tool
 
 ```bash
 cd utils/openai_workspace_client
-python3 executors/file_executor.py --secure "Project / Category / Conversation"
+python3 executors/file_executor.py --secure "Work / Research / Conversation"
 ```
 
 Executors can also attach higher in the workspace hierarchy so they are
 available to all descendant conversations:
 
 ```bash
-python3 executors/file_executor.py "Project / Category"
-python3 executors/file_executor.py "Project"
+python3 executors/file_executor.py "Work / Research"
+python3 executors/file_executor.py "Work"
 python3 executors/file_executor.py --global
 ```
 
-You can target a specific conversation by conversation ID, or any project,
-category, or conversation by node ID:
+You can target a specific conversation by conversation ID, or any root
+category, child category, or conversation by node ID:
 
 ```bash
 python3 executors/file_executor.py --conversation-id 123
@@ -274,8 +286,8 @@ You can selectively enable extra command tools without turning on full shell
 access:
 
 ```bash
-python3 executors/file_executor.py --enable git "Project / Category / Conversation"
-python3 executors/file_executor.py --enable build "Project / Category"
+python3 executors/file_executor.py --enable git "Work / Research / Conversation"
+python3 executors/file_executor.py --enable build "Work / Research"
 python3 executors/file_executor.py --enable git,build --global
 ```
 
@@ -328,7 +340,7 @@ Send one message to an existing conversation and print the active agent reply:
 
 ```bash
 cd utils/openai_workspace_client
-python3 -m cli.chat_once "Project / Category / Conversation" --message "hello"
+python3 -m cli.chat_once "Work / Research / Conversation" --message "hello"
 ```
 
 Or read the message from stdin:

@@ -6,7 +6,8 @@ It opens a single webview with:
 
 - backend host/port connection controls
 - WebSocket-first transport with HTTP long-poll fallback
-- workspace tree navigation from `workspace.load`
+- workspace tree navigation from `workspace.load`, shown as root categories,
+  child categories, and conversations
 - conversation snapshots from `conversation.get_snapshot`
 - chat send/stop through `chat.send` and `chat.stop`
 - live `chat.delta`, `chat.progress`, `workspace.changed`, and `conversation.changed` handling

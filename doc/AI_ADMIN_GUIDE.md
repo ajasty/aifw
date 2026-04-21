@@ -37,8 +37,9 @@ Important fields:
 
 - `tree_nodes.id`: local integer ID used by current DB/RPC calls.
 - `tree_nodes.stable_id`: durable opaque ID like `node_<token>`.
-- `tree_nodes.parent_id`: parent tree node, or `NULL` for top-level project
-  nodes.
+- `tree_nodes.parent_id`: parent tree node, or `NULL` for backing project
+  roots. The visible workspace roots are categories under the hidden `top`
+  project root.
 - `tree_nodes.node_type`: `project`, `category`, or `conversation`.
 - `tree_nodes.title`: display segment used in human paths.
 - `tree_nodes.metadata_json`: category settings and temporary alias metadata.
@@ -73,8 +74,8 @@ python3 cli/admin_tool.py --config config/backend.yaml dump_node 0 > everything.
 python3 cli/admin_tool.py --config config/backend.yaml dump_node "0/Dev" > dev.json
 ```
 
-Restore cannot target `0` directly, because restore needs a concrete project or
-category target. Use a path below an existing project/category:
+Restore cannot target `0` directly, because restore needs a concrete category
+target. Use a path below an existing root or child category:
 
 ```bash
 python3 cli/admin_tool.py --config config/backend.yaml restore_node "0/AI/Imported" < dev.json
@@ -543,7 +544,7 @@ Dump everything below virtual node `0`:
 python3 cli/admin_tool.py --config config/backend.yaml dump_node 0 > everything.json
 ```
 
-Restore below a concrete project/category path:
+Restore below a concrete root or child category path:
 
 ```bash
 python3 cli/admin_tool.py --config config/backend.yaml restore_node "Me/imported" < admin.json

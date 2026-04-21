@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence
 
 from backend.data.schema import apply_schema, migrate_schema
+from backend.data.schema_migrations import run_schema_migrations
 
 
 BackendKind = Literal["sqlite", "mysql"]
@@ -136,6 +137,7 @@ class Database:
                 if self._config.backend != "sqlite" or "no such column" not in str(exc).lower():
                     raise
             migrate_schema(conn, backend=self._config.backend)
+            run_schema_migrations(conn, backend=self._config.backend)
             apply_schema(conn, backend=self._config.backend)
 
     @contextmanager

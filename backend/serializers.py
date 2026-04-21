@@ -3,6 +3,7 @@ from lib.workspace_protocol.codec import (
     serialize_agent_instance,
     serialize_category_settings,
     serialize_category_summary,
+    serialize_conversation,
     serialize_conversation_snapshot,
     serialize_dataclass,
     serialize_effective_config,
@@ -11,6 +12,7 @@ from lib.workspace_protocol.codec import (
     serialize_project_summary,
     serialize_token_usage,
     serialize_tool_request,
+    serialize_tree_node,
     serialize_workspace_browse_result,
     serialize_workspace_snapshot,
 )
@@ -21,6 +23,7 @@ __all__ = [
     "serialize_agent_instance",
     "serialize_category_settings",
     "serialize_category_summary",
+    "serialize_conversation",
     "serialize_conversation_snapshot",
     "serialize_dataclass",
     "serialize_effective_config",
@@ -29,6 +32,7 @@ __all__ = [
     "serialize_project_summary",
     "serialize_token_usage",
     "serialize_tool_request",
+    "serialize_tree_node",
     "serialize_workspace_browse_result",
     "serialize_workspace_snapshot",
 ]

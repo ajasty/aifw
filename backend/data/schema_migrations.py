@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+import json
+
+from lib.stable_ids import generate_stable_id
+
+
+CURRENT_SCHEMA_VERSION = 2
+TOP_PROJECT_NAME = "top"
+CATEGORY_SETTINGS_KEY = "category_settings"
+
+
+def run_schema_migrations(conn: object, *, backend: str) -> None:
+    _ensure_schema_version_table(conn, backend=backend)
+    version = _get_schema_version(conn)
+    if version > CURRENT_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Database schema version {version} is newer than this backend supports "
+            f"({CURRENT_SCHEMA_VERSION})."
+        )
+
+    while version < CURRENT_SCHEMA_VERSION:
+        if version == 0:
+            _upgrade_0_to_1(conn, backend=backend)
+            version = 1
+            continue
+        if version == 1:
+            _upgrade_1_to_2(conn, backend=backend)
+            version = 2
+            continue
+        raise RuntimeError(f"No migration path from schema version {version}.")
+
+
+def _upgrade_0_to_1(conn: object, *, backend: str) -> None:
+    del backend
+    _set_schema_version(conn, 1)
+
+
+def _upgrade_1_to_2(conn: object, *, backend: str) -> None:
+    del backend
+    top_project_id = _ensure_top_project(conn)
+    top_root_id = _ensure_top_root_node(conn, project_id=top_project_id)
+    _fold_existing_project_roots_into_top(conn, top_project_id=top_project_id, top_root_id=top_root_id)
+    _set_schema_version(conn, 2)
+
+
+def _ensure_schema_version_table(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_version (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                version INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_version (
+            id BIGINT NOT NULL PRIMARY KEY,
+            version BIGINT NOT NULL,
+            updated_at VARCHAR(64) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
+    )
+
+
+def _get_schema_version(conn: object) -> int:
+    row = conn.execute("SELECT version FROM schema_version WHERE id = ?", (1,)).fetchone()
+    if row is None:
+        return 0
+    if isinstance(row, dict):
+        value = row.get("version")
+    else:
+        try:
+            value = row["version"]
+        except (TypeError, KeyError, IndexError):
+            value = row[0]
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid database schema version: {value!r}") from exc
+
+
+def _set_schema_version(conn: object, version: int) -> None:
+    timestamp = datetime.now(tz=UTC).isoformat(timespec="milliseconds")
+    row = conn.execute("SELECT id FROM schema_version WHERE id = ?", (1,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO schema_version (id, version, updated_at) VALUES (?, ?, ?)",
+            (1, int(version), timestamp),
+        )
+        return
+    conn.execute(
+        "UPDATE schema_version SET version = ?, updated_at = ? WHERE id = ?",
+        (int(version), timestamp, 1),
+    )
+
+
+def _ensure_top_project(conn: object) -> int:
+    row = conn.execute(
+        """
+        SELECT id
+        FROM projects
+        WHERE name = ?
+        ORDER BY id ASC
+        LIMIT 1
+        """,
+        (TOP_PROJECT_NAME,),
+    ).fetchone()
+    if row is not None:
+        return int(_row_value(row, "id"))
+
+    timestamp = _timestamp()
+    cursor = conn.execute(
+        """
+        INSERT INTO projects (
+            name, description, created_by_user_id, default_model, default_response_profile,
+            default_reasoning_effort, instruction_text, instruction_mode, default_temperature,
+            inherit_by_default, archived, created_at, updated_at
+        )
+        VALUES (?, '', NULL, ?, ?, ?, ?, 'inherit', ?, ?, 0, ?, ?)
+        """,
+        (
+            TOP_PROJECT_NAME,
+            _app_setting(conn, "backend/default_model"),
+            _app_setting(conn, "backend/default_response_profile"),
+            _app_setting(conn, "backend/default_reasoning_effort"),
+            _app_setting(conn, "backend/default_instruction_text") or "",
+            _app_setting(conn, "backend/default_temperature"),
+            1 if _app_setting_bool(conn, "backend/new_conversation_inherits_project_settings", default=True) else 0,
+            timestamp,
+            timestamp,
+        ),
+    )
+    project_id = getattr(cursor, "lastrowid", None)
+    if project_id:
+        return int(project_id)
+    row = conn.execute(
+        "SELECT id FROM projects WHERE name = ? ORDER BY id ASC LIMIT 1",
+        (TOP_PROJECT_NAME,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("Unable to create top project.")
+    return int(_row_value(row, "id"))
+
+
+def _ensure_top_root_node(conn: object, *, project_id: int) -> int:
+    row = conn.execute(
+        """
+        SELECT id
+        FROM tree_nodes
+        WHERE project_id = ? AND parent_id IS NULL AND node_type = 'project'
+        ORDER BY id ASC
+        LIMIT 1
+        """,
+        (project_id,),
+    ).fetchone()
+    if row is not None:
+        root_id = int(_row_value(row, "id"))
+        metadata = _json_object(_row_value(row, "metadata_json"))
+        if metadata.get("hidden") is not True:
+            metadata["hidden"] = True
+            conn.execute(
+                "UPDATE tree_nodes SET metadata_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(metadata, sort_keys=True), _timestamp(), root_id),
+            )
+        return root_id
+
+    timestamp = _timestamp()
+    cursor = conn.execute(
+        """
+        INSERT INTO tree_nodes (
+            stable_id, project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
+        )
+        VALUES (?, ?, NULL, 'project', ?, 0, ?, ?, ?)
+        """,
+        (
+            _unique_node_stable_id(conn),
+            project_id,
+            TOP_PROJECT_NAME,
+            json.dumps({"hidden": True}, sort_keys=True),
+            timestamp,
+            timestamp,
+        ),
+    )
+    node_id = getattr(cursor, "lastrowid", None)
+    if node_id:
+        return int(node_id)
+    row = conn.execute(
+        """
+        SELECT id
+        FROM tree_nodes
+        WHERE project_id = ? AND parent_id IS NULL AND node_type = 'project'
+        ORDER BY id ASC
+        LIMIT 1
+        """,
+        (project_id,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("Unable to create top project root.")
+    return int(_row_value(row, "id"))
+
+
+def _fold_existing_project_roots_into_top(conn: object, *, top_project_id: int, top_root_id: int) -> None:
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM projects
+        WHERE id != ?
+        ORDER BY id ASC
+        """,
+        (top_project_id,),
+    ).fetchall()
+    for row in rows:
+        project_id = int(_row_value(row, "id"))
+        root = conn.execute(
+            """
+            SELECT *
+            FROM tree_nodes
+            WHERE project_id = ? AND parent_id IS NULL AND node_type = 'project'
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+        if root is None:
+            continue
+        root_id = int(_row_value(root, "id"))
+        moved_node_ids = _collect_subtree_ids(conn, root_id)
+        metadata = _project_root_category_metadata(project=row, root=root)
+        timestamp = _timestamp()
+        conn.execute(
+            """
+            UPDATE tree_nodes
+            SET project_id = ?, parent_id = ?, node_type = 'category', title = ?, metadata_json = ?,
+                access_group_id = COALESCE(access_group_id, ?), updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                top_project_id,
+                top_root_id,
+                str(_row_value(row, "name") or _row_value(root, "title") or "Untitled"),
+                json.dumps(metadata, sort_keys=True),
+                _row_value(row, "access_group_id"),
+                timestamp,
+                root_id,
+            ),
+        )
+        for node_id in moved_node_ids:
+            if node_id == root_id:
+                continue
+            conn.execute(
+                "UPDATE tree_nodes SET project_id = ?, updated_at = ? WHERE id = ?",
+                (top_project_id, timestamp, node_id),
+            )
+        for node_id in moved_node_ids:
+            conn.execute(
+                "UPDATE conversations SET project_id = ?, updated_at = ? WHERE tree_node_id = ?",
+                (top_project_id, timestamp, node_id),
+            )
+        conn.execute(
+            "UPDATE projects SET archived = 1, updated_at = ? WHERE id = ?",
+            (timestamp, project_id),
+        )
+
+
+def _collect_subtree_ids(conn: object, root_id: int) -> set[int]:
+    rows = conn.execute("SELECT id, parent_id FROM tree_nodes").fetchall()
+    children_by_parent: dict[int, list[int]] = {}
+    for row in rows:
+        parent_id = _optional_int(_row_value(row, "parent_id"))
+        if parent_id is None:
+            continue
+        children_by_parent.setdefault(parent_id, []).append(int(_row_value(row, "id")))
+    collected: set[int] = set()
+    stack = [root_id]
+    while stack:
+        node_id = stack.pop()
+        if node_id in collected:
+            continue
+        collected.add(node_id)
+        stack.extend(children_by_parent.get(node_id, []))
+    return collected
+
+
+def _project_root_category_metadata(*, project: object, root: object) -> dict[str, object]:
+    metadata = _json_object(_row_value(root, "metadata_json"))
+    metadata[CATEGORY_SETTINGS_KEY] = {
+        "description": str(_row_value(project, "description") or ""),
+        "default_model": _clean_optional_text(_row_value(project, "default_model")),
+        "default_response_profile": _clean_optional_text(_row_value(project, "default_response_profile")),
+        "default_reasoning_effort": _clean_optional_text(_row_value(project, "default_reasoning_effort")),
+        "instruction_text": str(_row_value(project, "instruction_text") or "").strip(),
+        "instruction_mode": _normalize_instruction_mode(_row_value(project, "instruction_mode")),
+        "default_temperature": _row_value(project, "default_temperature"),
+        "can_read_parent_memories": True,
+    }
+    metadata["legacy_project_id"] = int(_row_value(project, "id"))
+    created_by_user_id = _row_value(project, "created_by_user_id")
+    if created_by_user_id is not None:
+        metadata["created_by_user_id"] = int(created_by_user_id)
+    return metadata
+
+
+def _unique_node_stable_id(conn: object) -> str:
+    while True:
+        stable_id = generate_stable_id("node")
+        row = conn.execute("SELECT id FROM tree_nodes WHERE stable_id = ? LIMIT 1", (stable_id,)).fetchone()
+        if row is None:
+            return stable_id
+
+
+def _app_setting(conn: object, key: str) -> object | None:
+    row = conn.execute("SELECT value_json FROM app_settings WHERE `key` = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(str(_row_value(row, "value_json")))
+    except json.JSONDecodeError:
+        return None
+
+
+def _app_setting_bool(conn: object, key: str, *, default: bool) -> bool:
+    value = _app_setting(conn, key)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"", "none"}:
+        return default
+    return normalized not in {"false", "0", "no", "off"}
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return dict(value)
+    try:
+        decoded = json.loads(str(value or "{}"))
+    except json.JSONDecodeError:
+        decoded = {}
+    return dict(decoded) if isinstance(decoded, dict) else {}
+
+
+def _row_value(row: object, key: str) -> object:
+    if isinstance(row, dict):
+        return row.get(key)
+    try:
+        return row[key]
+    except (TypeError, KeyError, IndexError):
+        return None
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_optional_text(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_instruction_mode(value: object) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized == "overwrite":
+        normalized = "override"
+    return normalized if normalized in {"inherit", "override", "append"} else "inherit"
+
+
+def _timestamp() -> str:
+    return datetime.now(tz=UTC).isoformat(timespec="milliseconds")
+
+
+__all__ = [
+    "CURRENT_SCHEMA_VERSION",
+    "TOP_PROJECT_NAME",
+    "run_schema_migrations",
+]

@@ -8,6 +8,7 @@ ToolRequestStatus = Literal["pending", "claimed", "complete", "error", "timed_ou
 MessageRole = Literal["system", "user", "assistant", "tool"]
 MessageStatus = Literal["complete", "streaming", "error"]
 NodeType = Literal["project", "category", "conversation"]
+NodeId = int | str
 UserRole = Literal["admin", "executor", "guest", "user"]
 ConversationSummaryStatus = Literal["complete", "error"]
 
@@ -18,16 +19,16 @@ class RemoteAlias:
     port: int
     path: str = "/"
     label: str = ""
-    mount_node_id: int | None = None
+    mount_node_id: NodeId | None = None
     mount_stable_id: str = ""
 
 
 @dataclass(slots=True)
 class LocalAlias:
-    target_node_id: int
+    target_node_id: NodeId
     target_stable_id: str = ""
     label: str = ""
-    mount_node_id: int | None = None
+    mount_node_id: NodeId | None = None
     mount_stable_id: str = ""
 
 
@@ -69,7 +70,7 @@ class ExecutorRegistration:
     name: str
     allowed_roots: list[str]
     scope: str = "conversation"
-    target_node_id: int | None = None
+    target_node_id: NodeId | None = None
     target_path_label: str = ""
     executor_key: str | None = None
     description: str = ""
@@ -115,7 +116,7 @@ class AgentInstance:
 class Conversation:
     id: int
     project_id: int
-    tree_node_id: int
+    tree_node_id: NodeId
     title: str
     model_override: str | None
     response_profile_override: str | None
@@ -187,9 +188,9 @@ class Project:
 
 @dataclass(slots=True)
 class TreeNode:
-    id: int
+    id: NodeId
     project_id: int
-    parent_id: int | None
+    parent_id: NodeId | None
     node_type: NodeType
     title: str
     sort_order: int
@@ -341,6 +342,7 @@ __all__ = [
     "Message",
     "MessageRole",
     "MessageStatus",
+    "NodeId",
     "NodeType",
     "LocalAlias",
     "Project",

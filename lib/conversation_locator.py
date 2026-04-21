@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from lib.node_refs import local_sql_node_id
+
 
 _ATTACHABLE_NODE_TYPES = {"project", "category", "conversation"}
 
@@ -15,7 +17,7 @@ class ResolvedConversation:
 
 @dataclass(slots=True)
 class ResolvedWorkspaceTarget:
-    node_id: int | None
+    node_id: object | None
     node_type: str
     title: str
     path_label: str
@@ -29,7 +31,7 @@ def resolve_conversation(
     conversation_ref: str | None,
 ) -> ResolvedConversation:
     nodes_by_id = {
-        int(node["id"]): dict(node)
+        local_sql_node_id(node["id"]): dict(node)
         for node in workspace_payload.get("tree_nodes", [])
         if isinstance(node, dict) and "id" in node
     }
@@ -38,7 +40,7 @@ def resolve_conversation(
     for raw_node_id, raw_conversation in dict(conversations_by_tree_node).items():
         if not isinstance(raw_conversation, dict):
             continue
-        tree_node_id = int(raw_node_id)
+        tree_node_id = local_sql_node_id(raw_node_id)
         conv_id = int(raw_conversation.get("id"))
         title = str(raw_conversation.get("title") or "")
         path_label = build_node_path(tree_node_id, nodes_by_id)
@@ -90,7 +92,7 @@ def build_node_path(node_id: int, nodes_by_id: dict[int, dict[str, object]]) -> 
         parent_id = current.get("parent_id")
         if parent_id is None:
             break
-        current = nodes_by_id.get(int(parent_id))
+        current = nodes_by_id.get(local_sql_node_id(parent_id))
     parts.reverse()
     return " / ".join(parts)
 
@@ -111,7 +113,7 @@ def format_ambiguous_conversations(kind: str, candidates: list[ResolvedConversat
 def resolve_workspace_target(
     workspace_payload: dict[str, object],
     *,
-    node_id: int | None,
+    node_id: object | None,
     conversation_id: int | None,
     target_ref: str | None,
     global_target: bool,
@@ -126,12 +128,12 @@ def resolve_workspace_target(
         )
 
     nodes_by_id = {
-        int(node["id"]): dict(node)
+        local_sql_node_id(node["id"]): dict(node)
         for node in workspace_payload.get("tree_nodes", [])
         if isinstance(node, dict) and "id" in node
     }
     conversations_by_tree_node = {
-        int(raw_node_id): dict(raw_conversation)
+        local_sql_node_id(raw_node_id): dict(raw_conversation)
         for raw_node_id, raw_conversation in dict(workspace_payload.get("conversations_by_tree_node", {})).items()
         if isinstance(raw_conversation, dict)
     }
@@ -155,7 +157,15 @@ def resolve_workspace_target(
         return target
 
     if node_id is not None:
-        target = next((item for item in candidates if item.node_id == node_id), None)
+        requested_node_id = local_sql_node_id(node_id)
+        target = next(
+            (
+                item
+                for item in candidates
+                if item.node_id is not None and local_sql_node_id(item.node_id) == requested_node_id
+            ),
+            None,
+        )
         if target is None:
             raise RuntimeError(f"Workspace target node {node_id} was not found.")
         return target
@@ -169,7 +179,14 @@ def resolve_workspace_target(
         conversation_target = next((item for item in candidates if item.conversation_id == numeric), None)
         if conversation_target is not None:
             return conversation_target
-        node_target = next((item for item in candidates if item.node_id == numeric), None)
+        node_target = next(
+            (
+                item
+                for item in candidates
+                if item.node_id is not None and local_sql_node_id(item.node_id) == numeric
+            ),
+            None,
+        )
         if node_target is not None:
             return node_target
 
@@ -198,7 +215,7 @@ def format_ambiguous_workspace_targets(kind: str, candidates: list[ResolvedWorks
     for candidate in sorted(
         candidates,
         key=lambda item: (
-            -1 if item.node_id is None else item.node_id,
+            -1 if item.node_id is None else local_sql_node_id(item.node_id),
             item.path_label.casefold(),
         ),
     ):
@@ -225,7 +242,7 @@ def _build_workspace_target_candidates(
         conversation = conversations_by_tree_node.get(target_node_id)
         candidates.append(
             ResolvedWorkspaceTarget(
-                node_id=target_node_id,
+                node_id=node.get("id") or target_node_id,
                 node_type=node_type,
                 title=str(node.get("title") or "").strip(),
                 path_label=build_node_path(target_node_id, nodes_by_id),

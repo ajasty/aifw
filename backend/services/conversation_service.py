@@ -288,7 +288,7 @@ class ConversationService:
         if not reasoning_supported:
             resolved_reasoning_effort = None
 
-        source_label = "Project defaults" if not applied_category_titles else "Project + category defaults"
+        source_label = "Workspace defaults" if not applied_category_titles else "Workspace + category defaults"
         return EffectiveConversationConfig(
             model=model,
             response_profile=response_profile,
@@ -889,7 +889,7 @@ class ConversationService:
             temperature=config.temperature,
             inherits_project_defaults=config.inherits_project_defaults,
             allow_remote_file_tools=config.allow_remote_file_tools,
-            source_label=f"{config.source_label} + global agent instructions",
+            source_label=f"{config.source_label} + workspace agent instructions",
             reasoning_supported=config.reasoning_supported,
             applied_category_titles=config.applied_category_titles,
             active_agent_id=config.active_agent_id,

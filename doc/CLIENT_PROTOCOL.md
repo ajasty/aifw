@@ -13,7 +13,8 @@ design.
 The backend is the shared source of truth for:
 
 - workspace tree
-- projects
+- the hidden `top` project that backs workspace-wide defaults
+- root categories
 - categories
 - conversations
 - global agents
@@ -37,6 +38,19 @@ The intended deployment model is:
 - one shared database behind the backend, usually SQLite and optionally MySQL
 
 Clients should treat the backend, not their own local UI cache, as canonical.
+
+## Workspace Tree Compatibility
+
+The visible workspace is now modeled as root categories, child categories, and
+conversations. For compatibility, the database and protocol still expose a
+`Project` shape and legacy-named methods such as `workspace.create_project`.
+Clients should treat the single hidden project named `top` as the workspace
+root, not as a visible tree item.
+
+`workspace.create_project` creates a root category under `top` and returns that
+category as `root_node`. Workspace-wide defaults, historically called global
+defaults in parts of the protocol, are stored on the hidden `top` project and
+then inherited through categories and conversations.
 
 Executor-advertised tools are conversation-scoped and automatic. Known executor
 tools are exposed whenever at least one matching executor is currently
@@ -119,7 +133,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=9`
+- `ws://127.0.0.1:8765/ws?protocol_version=10`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -407,15 +421,18 @@ All dates are string timestamps as stored by the backend.
 
 ### `Project`
 
+Compatibility shape for the hidden workspace root. New user-facing roots should
+be represented as category `TreeNode` rows under the hidden `top` project.
+
 ```json
 {
   "id": 1,
-  "name": "Project A",
-  "description": "Workspace description",
+  "name": "top",
+  "description": "Workspace defaults",
   "default_model": "gpt-5",
   "default_response_profile": "balanced",
   "default_reasoning_effort": null,
-  "instruction_text": "Project-level instructions",
+  "instruction_text": "Workspace-level instructions",
   "instruction_mode": "inherit",
   "default_temperature": 0.2,
   "inherit_by_default": true,
@@ -425,8 +442,9 @@ All dates are string timestamps as stored by the backend.
 }
 ```
 
-Project `instruction_mode` uses the same values as category settings: `inherit`,
-`override`, or `append`.
+Project `instruction_mode` uses the same values as category settings:
+`inherit`, `override`, or `append`. For `top`, it describes workspace default
+instruction behavior.
 
 ### `TreeNode`
 
@@ -566,7 +584,7 @@ Direct child entry returned by `workspace.list`.
   "project_id": 1,
   "node_type": "category",
   "title": "Research",
-  "path": "Project A / Research",
+  "path": "Work / Research",
   "is_container": true,
   "child_count": 3,
   "conversation_id": null,
@@ -808,7 +826,7 @@ Returned inside `conversation.get_snapshot` and `chat.send`:
   "temperature": 0.2,
   "inherits_project_defaults": true,
   "allow_remote_file_tools": false,
-  "source_label": "Project + category defaults",
+  "source_label": "Workspace + category defaults",
   "reasoning_supported": true,
   "applied_category_titles": ["Research", "Planning"],
   "active_agent_id": 2,
@@ -910,7 +928,7 @@ Returned by `executor.register` and `executor.heartbeat`:
   "name": "builder-host",
   "scope": "category",
   "target_node_id": 45,
-  "target_path_label": "Project A / Backend",
+  "target_path_label": "Work / Backend",
   "allowed_roots": ["/workspace/project-a"],
   "unsafe_full_access": false,
   "supported_tools": ["read_file", "apply_patch"],
@@ -1144,9 +1162,9 @@ Rules:
 - `scope` can be `conversation`, `category`, `project`, or `global`
 - `target_node_id` is required for `conversation`, `category`, and `project`
   scope and omitted for `global`
-- `global` acts as the parent of all projects, so a global executor is
+- `global` acts as the parent of all root categories, so a global executor is
   available in every conversation unless that conversation disables it
-- category and project executors are available in all descendant conversations
+- category and compatibility project executors are available in all descendant conversations
 - `supported_tools` now controls which tool requests are routed to the executor
   and which known executor tools are exposed to models for that conversation
 - routing is argument-aware: a safe executor may advertise `read_file`, but a
@@ -1245,6 +1263,8 @@ Result:
 Notes:
 
 - archived projects are excluded
+- the hidden `top` root node is excluded from `tree_nodes`; its child
+  categories appear as visible roots
 - archived conversations are excluded
 - `conversations_by_tree_node` uses stringified node IDs as keys in JSON
 
@@ -1277,25 +1297,25 @@ Params:
 
 Examples:
 
-- `"/"` lists project roots
-- `"Project A"` lists direct children of that project
-- `"Project A / Research"` lists direct children of that category
+- `"/"` lists root categories
+- `"Work"` lists direct children of that root category
+- `"Work / Research"` lists direct children of that category
 
 Result:
 
 ```json
 {
-  "requested_path": "Project A",
-  "resolved_path": "Project A",
+  "requested_path": "Work",
+  "resolved_path": "Work",
   "current_node_id": 5,
-  "current_node_type": "project",
+  "current_node_type": "category",
   "entries": [
     {
       "node_id": 10,
       "project_id": 1,
       "node_type": "category",
       "title": "Research",
-      "path": "Project A / Research",
+      "path": "Work / Research",
       "is_container": true,
       "child_count": 4,
       "conversation_id": null
@@ -1305,7 +1325,7 @@ Result:
       "project_id": 1,
       "node_type": "conversation",
       "title": "General",
-      "path": "Project A / General",
+      "path": "Work / General",
       "is_container": false,
       "child_count": 0,
       "conversation_id": 100
@@ -1373,7 +1393,8 @@ Result:
 }
 ```
 
-The path runs from project root to the requested node.
+The path runs from the visible root category to the requested node. The hidden
+`top` node is omitted from client-facing paths.
 
 ### `workspace.get_project_summary`
 
@@ -1501,12 +1522,12 @@ Result:
     {
       "node_id": 5,
       "node_type": "project",
-      "path_label": "Project A (project root)"
+      "path_label": "Workspace root"
     },
     {
       "node_id": 10,
       "node_type": "category",
-      "path_label": "Project A / Research"
+      "path_label": "Work / Research"
     }
   ]
 }
@@ -1538,20 +1559,24 @@ Result:
 
 Notes:
 
-- valid targets are project roots and category nodes
-- moves stay within a single project
+- valid targets are the hidden workspace root and category nodes
+- moves stay within the backing `top` project
 - moving a category into one of its own descendants is rejected
 
 ### `workspace.create_project`
+
+Legacy name kept for compatibility. This creates a visible root category under
+the hidden `top` project. The returned `project` is the hidden `top` backing
+project; the returned `root_node` is the category clients should display.
 
 Params:
 
 ```json
 {
-  "name": "Project A",
+  "name": "Work",
   "description": "",
-  "default_model": "gpt-5",
-  "default_response_profile": "balanced",
+  "default_model": null,
+  "default_response_profile": null,
   "default_reasoning_effort": null,
   "instruction_text": "",
   "instruction_mode": "inherit",
@@ -1578,12 +1603,16 @@ Broadcasts:
 
 ### `workspace.update_project_settings`
 
+Legacy name kept for compatibility. For the `top` project, this updates
+workspace-wide defaults. Root-category settings should be changed with
+`workspace.update_category_settings`.
+
 Params:
 
 ```json
 {
   "project_id": 1,
-  "name": "Project A",
+  "name": "top",
   "description": "",
   "default_model": "gpt-5",
   "default_response_profile": "balanced",
@@ -2922,15 +2951,14 @@ The backend computes the request configuration in this order.
 
 If `conversation.inherits_project_defaults` is `true`:
 
-1. start from shared global defaults
-2. apply project defaults
-3. apply each category in the path from outermost to innermost
-4. use the result for the send
+1. start from workspace defaults backed by the hidden `top` project
+2. apply each category in the path from outermost to innermost
+3. use the result for the send
 
 If `conversation.inherits_project_defaults` is `false`:
 
 1. use conversation overrides
-2. fall back to shared global defaults where needed
+2. fall back to workspace defaults where needed
 
 Fields affected:
 
@@ -2952,8 +2980,9 @@ The active agent can override:
 - temperature
 
 If `conversation.apply_global_agent_instructions` is `true` and the shared
-setting `agent_instructions` is non-empty, the backend prepends that global
-instruction block ahead of the resolved conversation/agent instructions.
+setting `agent_instructions` is non-empty, the backend prepends that
+workspace-wide instruction block ahead of the resolved conversation/agent
+instructions.
 
 Current backend request policy:
 

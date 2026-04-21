@@ -5,14 +5,23 @@ import os
 from lib.workspace_defaults import DEFAULT_MODEL, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from backend.auth import get_current_auth_context, get_current_user
 from backend.data.repositories.app_settings_repository import AppSettingsRepository
+from backend.data.repositories.project_repository import ProjectRepository
+from backend.models.project import Project
+from backend.services.workspace_access import TOP_PROJECT_NAME, is_top_project_name
 from backend.data.repositories.user_repository import UserRepository
 from lib.workspace_protocol.contracts import BackendGlobalSettings
 
 
 class BackendSettingsService:
-    def __init__(self, repository: AppSettingsRepository, user_repository: UserRepository) -> None:
+    def __init__(
+        self,
+        repository: AppSettingsRepository,
+        user_repository: UserRepository,
+        project_repository: ProjectRepository | None = None,
+    ) -> None:
         self._repository = repository
         self._user_repository = user_repository
+        self._project_repository = project_repository
 
     def get_api_key(self) -> str:
         return _clean_text(self._repository.get("backend/openai_api_key", "")) or ""
@@ -85,56 +94,87 @@ class BackendSettingsService:
         self._repository.delete("backend/agent_instructions")
 
     def get_default_model(self) -> str:
-        value = _clean_text(self._repository.get("backend/default_model", DEFAULT_MODEL))
+        top_project = self._top_project()
+        value = _clean_text(top_project.default_model if top_project is not None else None)
+        if value is None:
+            value = _clean_text(self._repository.get("backend/default_model", DEFAULT_MODEL))
         return value or DEFAULT_MODEL
 
     def set_default_model(self, model: str) -> None:
-        self._repository.set("backend/default_model", model.strip() or DEFAULT_MODEL)
+        clean_model = model.strip() or DEFAULT_MODEL
+        self._repository.set("backend/default_model", clean_model)
+        self._update_top_project(default_model=clean_model)
 
     def get_default_response_profile(self) -> str | None:
+        top_project = self._top_project()
+        if top_project is not None and top_project.default_response_profile is not None:
+            return _normalize_option(top_project.default_response_profile, RESPONSE_PROFILE_OPTIONS)
         return _normalize_option(self._repository.get("backend/default_response_profile"), RESPONSE_PROFILE_OPTIONS)
 
     def set_default_response_profile(self, response_profile: str | None) -> None:
         normalized = _normalize_option(response_profile, RESPONSE_PROFILE_OPTIONS)
         if normalized is None:
             self._repository.delete("backend/default_response_profile")
+            self._update_top_project(default_response_profile=None)
             return
         self._repository.set("backend/default_response_profile", normalized)
+        self._update_top_project(default_response_profile=normalized)
 
     def get_default_reasoning_effort(self) -> str | None:
+        top_project = self._top_project()
+        if top_project is not None and top_project.default_reasoning_effort is not None:
+            return _normalize_option(top_project.default_reasoning_effort, REASONING_EFFORT_OPTIONS)
         return _normalize_option(self._repository.get("backend/default_reasoning_effort"), REASONING_EFFORT_OPTIONS)
 
     def set_default_reasoning_effort(self, reasoning_effort: str | None) -> None:
         normalized = _normalize_option(reasoning_effort, REASONING_EFFORT_OPTIONS)
         if normalized is None:
             self._repository.delete("backend/default_reasoning_effort")
+            self._update_top_project(default_reasoning_effort=None)
             return
         self._repository.set("backend/default_reasoning_effort", normalized)
+        self._update_top_project(default_reasoning_effort=normalized)
 
     def get_default_instruction_text(self) -> str:
+        top_project = self._top_project()
+        if top_project is not None:
+            return top_project.instruction_text.strip()
         return _clean_text(self._repository.get("backend/default_instruction_text", "")) or ""
 
     def set_default_instruction_text(self, instruction_text: str) -> None:
         text = instruction_text.strip()
         if text:
             self._repository.set("backend/default_instruction_text", text)
+            self._update_top_project(instruction_text=text)
             return
         self._repository.delete("backend/default_instruction_text")
+        self._update_top_project(instruction_text="")
 
     def get_default_temperature(self) -> float | None:
+        top_project = self._top_project()
+        if top_project is not None and top_project.default_temperature is not None:
+            return top_project.default_temperature
         return _safe_float(self._repository.get("backend/default_temperature"))
 
     def set_default_temperature(self, temperature: float | None) -> None:
         if temperature is None:
             self._repository.delete("backend/default_temperature")
+            self._update_top_project(default_temperature=None)
             return
-        self._repository.set("backend/default_temperature", float(temperature))
+        clean_temperature = float(temperature)
+        self._repository.set("backend/default_temperature", clean_temperature)
+        self._update_top_project(default_temperature=clean_temperature)
 
     def should_new_conversations_inherit_project_settings(self) -> bool:
+        top_project = self._top_project()
+        if top_project is not None:
+            return top_project.inherit_by_default
         return _as_bool(self._repository.get("backend/new_conversation_inherits_project_settings", True), default=True)
 
     def set_new_conversations_inherit_project_settings(self, enabled: bool) -> None:
-        self._repository.set("backend/new_conversation_inherits_project_settings", bool(enabled))
+        clean_enabled = bool(enabled)
+        self._repository.set("backend/new_conversation_inherits_project_settings", clean_enabled)
+        self._update_top_project(inherit_by_default=clean_enabled)
 
     def should_auto_generate_titles(self) -> bool:
         return _as_bool(self._repository.get("backend/auto_generate_titles", True), default=True)
@@ -190,6 +230,42 @@ class BackendSettingsService:
             "auto_generate_titles": settings.auto_generate_titles,
         }
 
+    def _top_project(self) -> Project | None:
+        if self._project_repository is None:
+            return None
+        candidates = [
+            project
+            for project in self._project_repository.list_all(include_archived=True)
+            if is_top_project_name(project.name)
+        ]
+        return min(candidates, key=lambda project: project.id) if candidates else None
+
+    def _update_top_project(self, **overrides: object) -> None:
+        project = self._top_project()
+        if project is None:
+            return
+        self._project_repository.update(
+            project.id,
+            name=TOP_PROJECT_NAME,
+            description=project.description,
+            default_model=_override(overrides, "default_model", project.default_model),
+            default_response_profile=_override(
+                overrides,
+                "default_response_profile",
+                project.default_response_profile,
+            ),
+            default_reasoning_effort=_override(
+                overrides,
+                "default_reasoning_effort",
+                project.default_reasoning_effort,
+            ),
+            instruction_text=str(_override(overrides, "instruction_text", project.instruction_text) or ""),
+            instruction_mode=project.instruction_mode,
+            default_temperature=_override(overrides, "default_temperature", project.default_temperature),
+            inherit_by_default=bool(_override(overrides, "inherit_by_default", project.inherit_by_default)),
+            archived=False,
+        )
+
 
 def _clean_text(value: object) -> str | None:
     if value is None:
@@ -222,3 +298,7 @@ def _as_bool(value: object, *, default: bool) -> bool:
     if normalized in {"", "none"}:
         return default
     return normalized not in {"false", "0", "no", "off"}
+
+
+def _override(overrides: dict[str, object], key: str, default: object) -> object:
+    return overrides[key] if key in overrides else default

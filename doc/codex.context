@@ -23,7 +23,7 @@ High-Level Runtime Model
 - `run.py` starts the desktop client.
 - The desktop client auto-starts or connects to the shared backend server.
 - The backend process owns:
-  - workspace/project/category/conversation persistence
+  - workspace/category/conversation persistence
   - global reusable agent definitions
   - per-conversation agent-instance state
   - effective config resolution
@@ -99,7 +99,7 @@ Project Layout
 - `models/`
   - compatibility re-export layer over `workspace_protocol.entities`
 - `services/`
-  - `workspace_service.py`: project/category/conversation creation and summaries
+  - `workspace_service.py`: root-category/category/conversation creation and summaries
   - `conversation_service.py`: effective config resolution, snapshots, token
     summaries, transcript formatting
   - `chat_session_service.py`: send preparation and assistant lifecycle
@@ -117,7 +117,7 @@ Project Layout
   - `agent_editor_dock.py`: global agent library/editor
   - `conversation_agents_pane.py`: right-side participants pane for one
     conversation
-  - `dialogs/`: project/category/conversation/global settings dialogs
+  - `dialogs/`: root-category/category/conversation/workspace settings dialogs
 - `render/`
   - `chat_template.html`, `chat.css`, `chat.js`: transcript shell and minimap
   - `bridge.py`: QWebChannel bridge
@@ -150,6 +150,7 @@ The DB is now the source of truth for:
 - `app_settings`
 - `change_events`
 - `tool_requests`
+- `schema_version`
 
 Current table roles:
 - `users`
@@ -168,10 +169,11 @@ Current table roles:
   - supported rights are `visibility`, `browse`, `join`, `write`, `admin`,
     `moderate`, and `ownership`
 - `projects`
-  - per-project defaults and archive state
+  - compatibility table; the hidden `top` project stores workspace-wide defaults
+  - legacy project rows are folded into root categories by schema migration
   - includes nullable `access_group_id` for future project-level rights
 - `tree_nodes`
-  - workspace hierarchy for project/category/conversation nodes
+  - workspace hierarchy for category/conversation nodes, plus hidden project roots
   - category settings still live in `metadata_json`
   - includes nullable `access_group_id`; category rows use this for future
     category-level rights
@@ -185,12 +187,14 @@ Current table roles:
 - `messages`
   - transcript rows including `user`, `assistant`, and `tool`
 - `app_settings`
-  - shared backend settings such as API keys, default model, user name, global
-    agent instructions
+  - shared backend settings such as API keys and user identity; workspace
+    defaults are mirrored through the hidden `top` project
 - `change_events`
   - cross-backend rebroadcast stream
 - `tool_requests`
   - durable remote executor work items
+- `schema_version`
+  - current database schema version used by startup migrations
 
 Important model details:
 - Access group schema
@@ -270,21 +274,19 @@ design rule is:
 Settings and Effective Config Resolution
 ----------------------------------------
 Current effective config layers are:
-1. shared backend defaults from `app_settings`
-2. project defaults
-3. category defaults along the tree path
-4. conversation base overrides, if inheritance is disabled
-5. active agent overlay
-6. optional global agent instructions, if enabled for that conversation
+1. workspace defaults from the hidden `top` project
+2. category defaults along the tree path
+3. conversation base overrides, if inheritance is disabled
+4. active agent overlay
+5. optional workspace agent instructions, if enabled for that conversation
 
 Base resolution:
 1. If `conversation.inherits_project_defaults` is true:
-   - start from shared global defaults
-   - apply project defaults
+   - start from workspace defaults
    - apply category defaults from outermost to innermost
    - category instructions obey their own `append` vs `override` mode
 2. Otherwise:
-   - use conversation override fields, with shared global fallback for blanks
+   - use conversation override fields, with workspace fallback for blanks
 
 Then the active agent overlays:
 - `model`
@@ -293,18 +295,18 @@ Then the active agent overlays:
 - `instruction_text` via the agent's own instruction mode
 - `temperature`
 
-Then, if `conversation.apply_global_agent_instructions` is true and the global
-setting `agent_instructions` is non-empty, those instructions are prepended
-ahead of the resolved conversation/agent instruction text.
+Then, if `conversation.apply_global_agent_instructions` is true and the
+workspace setting `agent_instructions` is non-empty, those instructions are
+prepended ahead of the resolved conversation/agent instruction text.
 
 Important current source labeling:
-- inherited base only: `Project defaults` or `Project + category defaults`
+- inherited base only: `Workspace defaults` or `Workspace + category defaults`
 - non-inherited base: `Overrides`
 - agent changes append `+ agent <name>`
-- global agent instructions append `+ global agent instructions`
+- workspace agent instructions append `+ workspace agent instructions`
 
-Global Shared Settings
-----------------------
+Workspace Defaults
+------------------
 Shared backend settings now include:
 - OpenAI API key
 - optional admin API key for usage/cost metrics
@@ -686,8 +688,8 @@ Current executor model:
   - an attachment target in the workspace hierarchy
     - conversation
     - category
-    - project
-    - `Global`, which is treated as the parent of all projects
+    - compatibility project
+    - `Global`, which is treated as the parent of all root categories
   - tool list
   - allowed roots
   - safe vs unsafe mode
@@ -711,7 +713,7 @@ Current headless executor facts:
   separate YAML config for IMAP/SMTP login and host details
 - it imports backend host/port defaults from `runtime_config.py`
 - it can be launched directly as a standalone headless process
-- it can attach to a conversation, category, project, or `Global`
+- it can attach to a conversation, category, compatibility project, or `Global`
 - `--global` attaches the executor at `Global`
 - it defaults safe mode roots to the current working directory when `--root` is
   not provided
@@ -795,14 +797,14 @@ UI Notes
 --------
 Main window:
 - `QTreeView` + custom tree model
-- right-side preview pane for project/category/conversation summaries
+- right-side preview pane for workspace/category/conversation summaries
 - menu bar intentionally hidden
 - primary command surface is the `Workspace` toolbar
 - includes an `Agent Editor` action and right-side dock
 - the agent editor is global, not per-conversation
 - the toolbar can still be restored if hidden
 
-Global settings dialog:
+Workspace defaults dialog:
 - now includes:
   - OpenAI API key
   - optional admin API key
@@ -853,9 +855,9 @@ Participants pane:
 Conversation settings dialog:
 - still edits the conversation base layer
 - controls:
-  - inherit project/category defaults
+  - inherit workspace/category defaults
   - model/profile/thinking/instruction/temperature overrides
-  - apply global agent instructions
+  - apply workspace agent instructions
 - executor tools are now automatic based on connected executor capabilities
 - this dialog does not yet manage the conversation roster
 
@@ -915,12 +917,11 @@ Behavioral Expectations for Future Changes
 - keep provider/network logic out of widgets
 - use repositories for DB access, not raw SQL in widgets or high-level UI code
 - if touching config resolution, consider the full stack:
-  - shared defaults
-  - project defaults
+  - workspace defaults from the hidden `top` project
   - category defaults
   - conversation base overrides
   - active agent overlay
-  - optional global agent instructions
+  - optional workspace agent instructions
 - if touching threading/recovery, remember that OpenAI remote state now belongs
   to `AgentInstance`, not `Conversation`
 - if changing participant logic, preserve the human/agent identity metadata path
@@ -941,7 +942,7 @@ From repo root:
 Typical smoke-test targets:
 - old DB migration into the current schema
 - access-group schema creation/migration, including `users.access_group_ids_json`
-- effective config resolution with project/category/conversation/agent layers
+- effective config resolution with workspace/category/conversation/agent layers
 - per-agent OpenAI thread reuse vs forced local rebuild after agent switches
 - conversation snapshot contents, especially `token_usage`
 - dynamic consult tool exposure for a roster with 2+ agents

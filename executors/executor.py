@@ -635,7 +635,7 @@ class BaseExecutorApp:
         if self.supports_workspace_target():
             parser.add_argument("target", nargs="?", help="Conversation, category, or project title/path")
             parser.add_argument("--conversation-id", type=int, default=None, help="Join a conversation by numeric ID")
-            parser.add_argument("--node-id", type=int, default=None, help="Join a project/category/conversation by node ID")
+            parser.add_argument("--node-id", default=None, help="Join a project/category/conversation by node ref")
             parser.add_argument(
                 "--global",
                 dest="global_target",

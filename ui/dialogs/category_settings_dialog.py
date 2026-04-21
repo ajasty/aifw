@@ -144,7 +144,7 @@ class CategorySettingsDialog(QDialog):
         inherited = self.instruction_mode() == "inherit"
         self._instruction_edit.setEnabled(not inherited)
         self._instruction_edit.setPlaceholderText(
-            "Inherited from project or parent category"
+            "Inherited from parent category or workspace"
             if inherited
             else "Category-level instructions for inheriting conversations"
         )

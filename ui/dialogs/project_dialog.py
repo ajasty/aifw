@@ -39,7 +39,7 @@ class ProjectDialog(QDialog):
 
         self._name_edit = QLineEdit(name)
         self._description_edit = QPlainTextEdit(description)
-        self._description_edit.setPlaceholderText("Optional project description")
+        self._description_edit.setPlaceholderText("Optional root category description")
 
         self._model_combo = QComboBox()
         self._model_combo.setEditable(True)
@@ -62,32 +62,32 @@ class ProjectDialog(QDialog):
         self._reasoning_effort_combo.setCurrentText(default_reasoning_effort or "")
 
         self._instruction_mode_combo = QComboBox()
-        self._instruction_mode_combo.addItem("Inherit global instructions", "inherit")
+        self._instruction_mode_combo.addItem("Inherit workspace instructions", "inherit")
         self._instruction_mode_combo.addItem("Overwrite inherited instructions", "override")
         self._instruction_mode_combo.addItem("Append to inherited instructions", "append")
         self._set_combo_value(self._instruction_mode_combo, self._normalize_instruction_mode(instruction_mode))
         self._instruction_mode_combo.currentIndexChanged.connect(self._sync_instruction_text_enabled)
 
         self._instruction_edit = QPlainTextEdit(instruction_text)
-        self._instruction_edit.setPlaceholderText("Project-level instructions applied to inheriting conversations")
+        self._instruction_edit.setPlaceholderText("Root-category instructions applied to inheriting conversations")
         self._sync_instruction_text_enabled()
 
         self._temperature_edit = QLineEdit("" if default_temperature is None else f"{default_temperature:g}")
         self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
 
-        self._inherit_checkbox = QCheckBox("New conversations inherit these project defaults")
+        self._inherit_checkbox = QCheckBox("New conversations inherit these root category defaults")
         self._inherit_checkbox.setChecked(inherit_by_default)
 
-        self._archived_checkbox = QCheckBox("Archive this project")
+        self._archived_checkbox = QCheckBox("Archive this root category")
         self._archived_checkbox.setChecked(archived)
         self._archived_checkbox.setVisible(show_archived)
 
-        model_note = QLabel("Leave the model or temperature blank to fall back to global defaults.")
+        model_note = QLabel("Leave the model or temperature blank to fall back to workspace defaults.")
         model_note.setWordWrap(True)
         model_note.setStyleSheet("color: palette(mid);")
 
         form = QFormLayout()
-        form.addRow("Project Name", self._name_edit)
+        form.addRow("Root Category Name", self._name_edit)
         form.addRow("Description", self._description_edit)
         form.addRow("Default Model", self._model_combo)
         form.addRow("Response Profile", self._response_profile_combo)
@@ -150,9 +150,9 @@ class ProjectDialog(QDialog):
         inherited = self.instruction_mode() == "inherit"
         self._instruction_edit.setEnabled(not inherited)
         self._instruction_edit.setPlaceholderText(
-            "Inherited from global instructions"
+            "Inherited from workspace instructions"
             if inherited
-            else "Project-level instructions applied to inheriting conversations"
+            else "Root-category instructions applied to inheriting conversations"
         )
 
     @staticmethod

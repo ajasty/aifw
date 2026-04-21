@@ -76,9 +76,11 @@ class MainWindow(QMainWindow):
         self._preview.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._preview.customContextMenuRequested.connect(self._open_preview_context_menu)
 
+        self._preview_new_root_category_button = QPushButton("New Root Category")
+        self._preview_new_root_category_button.clicked.connect(self._create_project)
         self._preview_new_conversation_button = QPushButton("New Conversation")
         self._preview_new_conversation_button.clicked.connect(self._create_conversation)
-        self._preview_project_settings_button = QPushButton("Project Settings")
+        self._preview_project_settings_button = QPushButton("Workspace Defaults")
         self._preview_project_settings_button.clicked.connect(self._open_project_settings)
         self._preview_category_settings_button = QPushButton("Category Settings")
         self._preview_category_settings_button.clicked.connect(self._open_category_settings)
@@ -94,6 +96,7 @@ class MainWindow(QMainWindow):
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(8)
+        action_row.addWidget(self._preview_new_root_category_button)
         action_row.addWidget(self._preview_new_conversation_button)
         action_row.addWidget(self._preview_project_settings_button)
         action_row.addWidget(self._preview_category_settings_button)
@@ -174,7 +177,7 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
-    def refresh_workspace(self, selected_node_id: int | None = None) -> None:
+    def refresh_workspace(self, selected_node_id: object | None = None) -> None:
         expanded_ids = self._capture_expanded_ids() or self._services.window_state_service.get_tree_expanded_ids()
         if selected_node_id is None:
             selected_node_id = self._services.window_state_service.get_selected_tree_node_id()
@@ -207,7 +210,7 @@ class MainWindow(QMainWindow):
         self._sync_action_state()
 
     def _create_actions(self) -> None:
-        self._new_project_action = QAction("New Project", self)
+        self._new_project_action = QAction("New Root Category", self)
         self._new_project_action.triggered.connect(self._create_project)
 
         self._new_category_action = QAction("New Category", self)
@@ -216,7 +219,7 @@ class MainWindow(QMainWindow):
         self._new_conversation_action = QAction("New Conversation", self)
         self._new_conversation_action.triggered.connect(self._create_conversation)
 
-        self._project_settings_action = QAction("Project Settings", self)
+        self._project_settings_action = QAction("Workspace Defaults", self)
         self._project_settings_action.triggered.connect(self._open_project_settings)
 
         self._category_settings_action = QAction("Category Settings", self)
@@ -237,7 +240,7 @@ class MainWindow(QMainWindow):
         self._open_action = QAction("Open Conversation", self)
         self._open_action.triggered.connect(self._open_selected_conversation)
 
-        self._settings_action = QAction("Settings", self)
+        self._settings_action = QAction("Workspace Defaults", self)
         self._settings_action.triggered.connect(self._open_settings)
 
         self._agent_editor_action = self._agent_editor_dock.toggleViewAction()
@@ -285,13 +288,13 @@ class MainWindow(QMainWindow):
     def _create_project(self) -> None:
         global_settings = self._services.settings_service.get_global_settings()
         dialog = ProjectDialog(
-            title="New Project",
-            default_model=global_settings.default_model,
-            default_response_profile=global_settings.default_response_profile,
-            default_reasoning_effort=global_settings.default_reasoning_effort,
+            title="New Root Category",
+            default_model=None,
+            default_response_profile=None,
+            default_reasoning_effort=None,
             instruction_text="",
             instruction_mode="inherit",
-            default_temperature=global_settings.default_temperature,
+            default_temperature=None,
             inherit_by_default=global_settings.new_conversation_inherits_project_settings,
             recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
@@ -299,7 +302,7 @@ class MainWindow(QMainWindow):
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
         if not dialog.name():
-            QMessageBox.warning(self, "Project Name Required", "Enter a project name.")
+            QMessageBox.warning(self, "Root Category Name Required", "Enter a root category name.")
             return
         try:
             _, root_node = self._services.workspace_service.create_project(
@@ -317,14 +320,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
             return
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Create Project", str(exc))
+            QMessageBox.warning(self, "Unable to Create Root Category", str(exc))
             return
         self.refresh_workspace(selected_node_id=root_node.id)
 
     def _create_category(self) -> None:
         node = self._current_node()
         if node is None:
-            QMessageBox.information(self, "Select a Parent", "Select a project or category first.")
+            QMessageBox.information(self, "Select a Parent", "Select a category first.")
             return
         dialog = CategorySettingsDialog(
             title="New Category",
@@ -360,7 +363,7 @@ class MainWindow(QMainWindow):
     def _create_conversation(self) -> None:
         node = self._current_node()
         if node is None:
-            QMessageBox.information(self, "Select a Parent", "Select a project or category first.")
+            QMessageBox.information(self, "Select a Parent", "Select a category first.")
             return
         try:
             tree_node, conversation = self._services.workspace_service.create_conversation_with_project_defaults(
@@ -376,13 +379,13 @@ class MainWindow(QMainWindow):
     def _open_project_settings(self) -> None:
         node = self._current_node()
         if node is None or node.node_type != "project":
-            QMessageBox.information(self, "Select a Project", "Select a project to edit its settings.")
+            QMessageBox.information(self, "Select Workspace Defaults", "Select the workspace root to edit its defaults.")
             return
         project = self._services.workspace_service.get_project(node.project_id)
         if project is None:
             return
         dialog = ProjectDialog(
-            title="Project Settings",
+            title="Workspace Defaults",
             name=project.name,
             description=project.description,
             default_model=project.default_model,
@@ -400,7 +403,7 @@ class MainWindow(QMainWindow):
         if dialog.exec() != dialog.DialogCode.Accepted:
             return
         if not dialog.name():
-            QMessageBox.warning(self, "Project Name Required", "Enter a project name.")
+            QMessageBox.warning(self, "Workspace Name Required", "Enter a workspace name.")
             return
         try:
             updated_project, root_node = self._services.workspace_service.update_project_settings(
@@ -420,7 +423,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
             return
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Project Settings", str(exc))
+            QMessageBox.warning(self, "Unable to Save Workspace Defaults", str(exc))
             return
 
         if updated_project.archived:
@@ -441,7 +444,7 @@ class MainWindow(QMainWindow):
             return
         self._edit_category_settings(node.id)
 
-    def _edit_category_settings(self, node_id: int) -> None:
+    def _edit_category_settings(self, node_id: object) -> None:
         node = self._services.workspace_service.get_node(node_id)
         if node is None or node.node_type != "category":
             QMessageBox.warning(self, "Category Not Found", "The selected category is no longer available.")
@@ -502,7 +505,7 @@ class MainWindow(QMainWindow):
             return
         self._edit_conversation_settings(conversation.id, selected_node_id=node.id)
 
-    def _edit_conversation_settings(self, conversation_id: int, *, selected_node_id: int | None = None) -> None:
+    def _edit_conversation_settings(self, conversation_id: int, *, selected_node_id: object | None = None) -> None:
         try:
             snapshot = self._services.conversation_service.get_snapshot(conversation_id)
         except Exception as exc:
@@ -585,7 +588,7 @@ class MainWindow(QMainWindow):
             return
         self._open_category_settings()
 
-    def _handle_category_drop(self, source_node_id: int, target_parent_id: int) -> None:
+    def _handle_category_drop(self, source_node_id: object, target_parent_id: object) -> None:
         source = self._services.workspace_service.get_node(source_node_id)
         target = self._services.workspace_service.get_node(target_parent_id)
         if source is None or target is None:
@@ -815,7 +818,7 @@ class MainWindow(QMainWindow):
             self._preview.setHtml(self._welcome_html())
         self._sync_action_state()
 
-    def _show_preview(self, node_id: int) -> None:
+    def _show_preview(self, node_id: object) -> None:
         node = self._services.workspace_service.get_node(node_id)
         if node is None:
             self._preview.setHtml(self._welcome_html())
@@ -851,7 +854,7 @@ class MainWindow(QMainWindow):
         can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"})
         can_move = bool(node and node.node_type in {"category", "conversation"})
 
-        self._new_project_action.setEnabled(False)
+        self._new_project_action.setEnabled(True)
         self._new_category_action.setEnabled(can_contain_children or is_conversation)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
@@ -862,6 +865,7 @@ class MainWindow(QMainWindow):
         self._delete_action.setEnabled(has_node and not is_project)
         self._open_action.setEnabled(is_conversation)
 
+        self._preview_new_root_category_button.setVisible(node is None)
         self._preview_new_conversation_button.setVisible(can_spawn_conversation)
         self._preview_project_settings_button.setVisible(is_project)
         self._preview_category_settings_button.setVisible(is_category and not is_alias)
@@ -877,6 +881,8 @@ class MainWindow(QMainWindow):
         node = self._current_node()
         menu = QMenu(self)
         if node is None:
+            menu.addAction(self._new_project_action)
+            menu.addSeparator()
             menu.addAction(self._show_workspace_toolbar_action)
             menu.addAction(self._agent_editor_action)
             menu.addAction(self._settings_action)
@@ -905,13 +911,15 @@ class MainWindow(QMainWindow):
 
     def _open_preview_context_menu(self, position: QPoint) -> None:
         menu = QMenu(self)
+        menu.addAction(self._new_project_action)
+        menu.addSeparator()
         menu.addAction(self._show_workspace_toolbar_action)
         menu.addAction(self._agent_editor_action)
         menu.addAction(self._settings_action)
         menu.exec(self._preview.mapToGlobal(position))
 
-    def _capture_expanded_ids(self) -> list[int]:
-        node_ids: list[int] = []
+    def _capture_expanded_ids(self) -> list[object]:
+        node_ids: list[object] = []
         for node_id in self._tree_model.all_node_ids():
             index = self._tree_model.index_for_node_id(node_id)
             if index.isValid() and self._tree_view.isExpanded(index):
@@ -937,7 +945,7 @@ class MainWindow(QMainWindow):
         self,
         *,
         conversation_id: int | None = None,
-        node_id: int | None = None,
+        node_id: object | None = None,
     ) -> None:
         node = self._current_node()
         if node is None or node.node_type != "conversation":
@@ -963,7 +971,7 @@ class MainWindow(QMainWindow):
             return
         reason = str(data.get("reason") or "")
         conversation_id = int(data.get("conversation_id") or 0) if data.get("conversation_id") is not None else None
-        node_id = int(data.get("node_id") or 0) if data.get("node_id") is not None else None
+        node_id = data.get("node_id") if data.get("node_id") is not None else None
 
         if event_name == "conversation.changed":
             self._schedule_selected_preview_refresh(conversation_id=conversation_id, node_id=node_id)
@@ -1004,13 +1012,13 @@ class MainWindow(QMainWindow):
 
     def _current_parent_path_label(self, node: TreeNode) -> str:
         if node.parent_id is None:
-            return "Project root"
+            return "Workspace root"
         parent = self._services.workspace_service.get_node(node.parent_id)
         if parent is None:
-            return "Unknown"
+            return "Workspace root"
         path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(parent.id))
         if parent.node_type == "project":
-            return f"{path} (project root)"
+            return f"{path} (workspace root)" if path else "Workspace root"
         return path
 
     def _update_window_title(self) -> None:
@@ -1021,7 +1029,7 @@ class MainWindow(QMainWindow):
     def _welcome_html() -> str:
         return (
             "<h2>Workspace</h2>"
-            "<p>Select a project, category, or conversation to see details and actions.</p>"
+            "<p>Select a root category, category, or conversation to see details and actions.</p>"
         )
 
     @staticmethod
@@ -1057,16 +1065,16 @@ class MainWindow(QMainWindow):
         )
         if not self._services.conversation_service.model_supports_reasoning_effort(model):
             effective_reasoning = "not supported" if effective_reasoning or project.default_response_profile else "model default"
-        inherit_label = "New chats inherit project defaults" if project.inherit_by_default else "New chats start with standalone overrides"
+        inherit_label = "New chats inherit workspace defaults" if project.inherit_by_default else "New chats start with standalone overrides"
         instruction_mode_label = self._instruction_mode_label(
             project.instruction_mode,
-            inherit_label="Inherit global instructions",
+            inherit_label="Inherit workspace instructions",
         )
         instruction_preview = html.escape(summary.instruction_preview)
         description = html.escape(project.description) if project.description else "No description"
         return (
             f"<h2>{html.escape(project.name)}</h2>"
-            f"<p>{self._badge_html('Project')}</p>"
+            f"<p>{self._badge_html('Workspace Defaults')}</p>"
             f"<p><strong>Description:</strong> {description}</p>"
             f"<p><strong>Default model:</strong> {html.escape(model)}</p>"
             f"<p><strong>Response profile:</strong> {html.escape(response_profile)}</p>"
@@ -1083,7 +1091,7 @@ class MainWindow(QMainWindow):
         instruction_preview = html.escape(
             self._services.conversation_service.get_instruction_preview(effective.instruction_text, limit=220)
         )
-        status_badge = "Inherits project/category defaults" if effective.inherits_project_defaults else "Custom overrides"
+        status_badge = "Inherits workspace/category defaults" if effective.inherits_project_defaults else "Custom overrides"
         temperature = f"{effective.temperature:g}" if effective.temperature is not None else "Default"
         response_profile = self._services.conversation_service.get_profile_label(effective.response_profile)
         thinking = self._services.conversation_service.get_reasoning_label(effective)
@@ -1219,7 +1227,7 @@ class MainWindow(QMainWindow):
 
     def _category_summary_html(self, summary) -> str:
         settings = summary.settings
-        model = settings.default_model or "Inherit from project"
+        model = settings.default_model or "Inherit from parent"
         response_profile = self._services.conversation_service.get_profile_label(settings.default_response_profile)
         effective_reasoning = (
             settings.default_reasoning_effort
@@ -1233,17 +1241,17 @@ class MainWindow(QMainWindow):
         temperature = (
             f"{settings.default_temperature:g}"
             if settings.default_temperature is not None
-            else "Inherit from project"
+                else "Inherit from parent"
         )
-        response_profile_label = response_profile if settings.default_response_profile else "Inherit from project"
+        response_profile_label = response_profile if settings.default_response_profile else "Inherit from parent"
         thinking_label = (
             effective_reasoning
             if effective_reasoning
-            else ("Inherit from project" if not settings.default_reasoning_effort else "Model default")
+            else ("Inherit from parent" if not settings.default_reasoning_effort else "Model default")
         )
         mode_label = self._instruction_mode_label(
             settings.instruction_mode,
-            inherit_label="Inherit from project or parent category",
+            inherit_label="Inherit from parent category or workspace",
         )
         memory_label = "Enabled" if settings.can_read_parent_memories else "Disabled"
         return (

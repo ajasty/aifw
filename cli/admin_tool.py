@@ -22,6 +22,7 @@ from backend.data.db import Database, DatabaseConfig, utc_now
 from backend.data.repositories.change_event_repository import ChangeEventRepository
 from backend.data.repositories.user_repository import UserRepository
 from backend.data.schema import ensure_tree_node_stable_ids
+from backend.services.workspace_access import TOP_PROJECT_NAME
 from lib.remote_aliases import REMOTE_ALIAS_METADATA_KEY, normalize_remote_alias, remote_alias_metadata
 from lib.stable_ids import generate_stable_id
 
@@ -1506,7 +1507,7 @@ def _parse_permission_set(value: str) -> set[str]:
 
 
 def _load_visible_tree_rows(conn: Any, *, include_archived: bool) -> list[Any]:
-    return conn.execute(
+    rows = conn.execute(
         """
         SELECT tn.*
         FROM tree_nodes tn
@@ -1523,6 +1524,34 @@ def _load_visible_tree_rows(conn: Any, *, include_archived: bool) -> list[Any]:
         """,
         (1 if include_archived else 0,),
     ).fetchall()
+    hidden_top_root_ids = {
+        int(_row_value(row, "id"))
+        for row in rows
+        if _is_hidden_top_root_row(row)
+    }
+    if not hidden_top_root_ids:
+        return rows
+
+    visible_rows: list[dict[str, object]] = []
+    for row in rows:
+        node_id = int(_row_value(row, "id"))
+        if node_id in hidden_top_root_ids:
+            continue
+        item = _row_to_dict(row)
+        if _parent_id(row) in hidden_top_root_ids:
+            item["parent_id"] = None
+        visible_rows.append(item)
+    return visible_rows
+
+
+def _is_hidden_top_root_row(row: Any) -> bool:
+    if _parent_id(row) is not None:
+        return False
+    if str(_row_value(row, "node_type") or "") != "project":
+        return False
+    if str(_row_value(row, "title") or "").strip().casefold() != TOP_PROJECT_NAME.casefold():
+        return False
+    return bool(_metadata_from_row(row).get("hidden", False))
 
 
 def _resolve_node_ref(rows: list[Any], ref: str) -> Any:

@@ -1278,7 +1278,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
         });
         const byId = new Map();
         for (const node of nodes) {
-          byId.set(Number(node.id), {
+          byId.set(String(node.id || ""), {
             node,
             conversation: (workspace.conversations_by_tree_node || {})[String(node.id)] || null,
             children: [],
@@ -1286,7 +1286,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
         }
         const roots = [];
         for (const item of byId.values()) {
-          const parentId = Number(item.node.parent_id || 0);
+          const parentId = item.node.parent_id == null ? "" : String(item.node.parent_id);
           if (parentId && byId.has(parentId)) {
             byId.get(parentId).children.push(item);
           } else {

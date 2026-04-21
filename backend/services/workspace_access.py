@@ -9,6 +9,7 @@ from backend.models.tree_node import TreeNode
 from backend.models.user import User
 
 
+TOP_PROJECT_NAME = "top"
 PERSONAL_PROJECT_NAME = "Me"
 RIGHTS_THAT_GRANT: dict[str, set[str]] = {
     "visibility": {"visibility", "browse", "admin", "ownership"},
@@ -24,6 +25,10 @@ RIGHTS_THAT_GRANT: dict[str, set[str]] = {
 
 def is_personal_project_name(value: str) -> bool:
     return str(value or "").strip().casefold() == PERSONAL_PROJECT_NAME.casefold()
+
+
+def is_top_project_name(value: str) -> bool:
+    return str(value or "").strip().casefold() == TOP_PROJECT_NAME.casefold()
 
 
 def user_owns_personal_project(project: Project, user_id: int | None) -> bool:
@@ -110,6 +115,8 @@ class WorkspaceAccessPolicy:
 
     @staticmethod
     def _user_has_global_project_access(user: User | None, project: Project) -> bool:
+        if is_top_project_name(project.name):
+            return user is None or not user.disabled
         if user is None or user.disabled:
             return False
         if user.role == "admin":
@@ -214,7 +221,9 @@ def _row_value(row: Any, name: str) -> Any:
 
 __all__ = [
     "PERSONAL_PROJECT_NAME",
+    "TOP_PROJECT_NAME",
     "WorkspaceAccessPolicy",
     "is_personal_project_name",
+    "is_top_project_name",
     "user_owns_personal_project",
 ]

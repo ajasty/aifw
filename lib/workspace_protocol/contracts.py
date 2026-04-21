@@ -11,6 +11,7 @@ from .entities import (
     ExecutorRegistration,
     LocalAlias,
     Message,
+    NodeId,
     Project,
     RemoteAlias,
     TreeNode,
@@ -105,7 +106,7 @@ class ConversationSnapshot:
 class WorkspaceSnapshot:
     projects: list[Project]
     tree_nodes: list[TreeNode]
-    conversations_by_tree_node: dict[int, Conversation]
+    conversations_by_tree_node: dict[NodeId, Conversation]
 
 
 @dataclass(slots=True)
@@ -128,14 +129,14 @@ class CategorySummary:
 
 @dataclass(slots=True)
 class MoveTarget:
-    node_id: int
+    node_id: NodeId
     node_type: str
     path_label: str
 
 
 @dataclass(slots=True)
 class WorkspaceBrowseEntry:
-    node_id: int
+    node_id: NodeId
     project_id: int
     node_type: str
     title: str
@@ -149,8 +150,8 @@ class WorkspaceBrowseEntry:
 
 @dataclass(slots=True)
 class CategoryDropOptions:
-    source_node_id: int
-    target_parent_id: int
+    source_node_id: NodeId
+    target_parent_id: NodeId
     can_move: bool
     can_alias: bool
 
@@ -159,7 +160,7 @@ class CategoryDropOptions:
 class WorkspaceBrowseResult:
     requested_path: str
     resolved_path: str
-    current_node_id: int | None
+    current_node_id: NodeId | None
     current_node_type: str
     entries: list[WorkspaceBrowseEntry] = field(default_factory=list)
 

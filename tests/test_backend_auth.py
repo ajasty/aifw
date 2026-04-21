@@ -86,7 +86,10 @@ class BackendAuthTests(unittest.TestCase):
             )
             project = created["project"]
             root_node = created["root_node"]
-            self.assertEqual(project["created_by_user_id"], admin.id)
+            self.assertEqual(project["name"], "top")
+            self.assertEqual(root_node["node_type"], "category")
+            self.assertEqual(root_node["title"], "Me")
+            self.assertEqual(root_node["metadata_json"]["created_by_user_id"], admin.id)
 
             conversation_payload = server.dispatch(
                 client_id,
@@ -222,7 +225,8 @@ class BackendAuthTests(unittest.TestCase):
                     "params": {"name": "Me", "description": ""},
                 },
             )
-            self.assertEqual(project_payload["project"]["created_by_user_id"], status_a["user_id"])
+            self.assertEqual(project_payload["project"]["name"], "top")
+            self.assertEqual(project_payload["root_node"]["metadata_json"]["created_by_user_id"], status_a["user_id"])
 
     def test_auth_status_and_login_reject_protocol_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -35,8 +35,8 @@ class MoveNodeDialog(QDialog):
         current_label.setStyleSheet("color: palette(mid);")
 
         note = QLabel(
-            "Moves stay within the current project. Categories can move under the project root or another category. "
-            "Conversations can move under the project root or another category."
+            "Moves stay within the current workspace. Categories can move under the workspace root or another category. "
+            "Conversations can move under the workspace root or another category."
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
@@ -67,6 +67,6 @@ class MoveNodeDialog(QDialog):
         layout.addWidget(note)
         layout.addWidget(buttons)
 
-    def target_node_id(self) -> int | None:
+    def target_node_id(self) -> object | None:
         data = self._target_combo.currentData()
-        return int(data) if data is not None else None
+        return data if data is not None else None

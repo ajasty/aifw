@@ -38,7 +38,7 @@ class SettingsDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Global Settings")
+        self.setWindowTitle("Workspace Defaults")
         self.resize(640, 680)
 
         self._api_key_edit = QLineEdit(api_key)
@@ -55,7 +55,7 @@ class SettingsDialog(QDialog):
         self._account_label.setToolTip(login_name.strip() or account_label)
 
         self._agent_instructions_edit = QPlainTextEdit(agent_instructions)
-        self._agent_instructions_edit.setPlaceholderText("Optional global instructions prepended to agent responses in opted-in conversations")
+        self._agent_instructions_edit.setPlaceholderText("Optional workspace instructions prepended to agent responses in opted-in conversations")
 
         self._model_combo = QComboBox()
         self._model_combo.setEditable(True)
@@ -75,7 +75,7 @@ class SettingsDialog(QDialog):
         self._reasoning_effort_combo.setCurrentText(default_reasoning_effort or "")
 
         self._instruction_edit = QPlainTextEdit(default_instruction_text)
-        self._instruction_edit.setPlaceholderText("Default instruction text for conversations without project or conversation overrides")
+        self._instruction_edit.setPlaceholderText("Default instruction text for conversations without category or conversation overrides")
 
         self._temperature_edit = QLineEdit("" if default_temperature is None else f"{default_temperature:g}")
         self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
@@ -87,7 +87,7 @@ class SettingsDialog(QDialog):
         self._restore_checkbox = QCheckBox("Restore previously open chat windows on launch")
         self._restore_checkbox.setChecked(restore_open_windows)
 
-        self._inherit_checkbox = QCheckBox("New projects default to inheriting project settings for new conversations")
+        self._inherit_checkbox = QCheckBox("New conversations inherit workspace and category defaults by default")
         self._inherit_checkbox.setChecked(new_conversation_inherits_project_settings)
 
         self._auto_title_checkbox = QCheckBox("Auto-generate conversation titles from the first user message")
@@ -98,7 +98,7 @@ class SettingsDialog(QDialog):
             "For the titlebar API usage metric, the app first tries the optional admin key here, "
             "then OPENAI_ADMIN_API_KEY, then your regular API key. OpenAI's org usage endpoints "
             "typically require an admin key. If those endpoints are unavailable, the titlebar falls "
-            "back to local app activity instead. Leave project or conversation model/temperature fields "
+            "back to local app activity instead. Leave category or conversation model/temperature fields "
             "blank when you want them to fall back here."
         )
         note.setWordWrap(True)
@@ -107,7 +107,7 @@ class SettingsDialog(QDialog):
         if not can_manage_global_settings:
             note.setText(
                 "You are signed in without admin privileges. Account identity is managed by the backend, "
-                "and only admin accounts can change backend-global API keys and defaults here."
+                "and only admin accounts can change workspace-wide API keys and defaults here."
             )
 
         form = QFormLayout()
