@@ -215,6 +215,21 @@ load their direct children first; clients can lazily call
 returns read-only connector file contents for previews. Qt and web expose a
 folder refresh action for mounted remote folders.
 
+A read-only Discord connector can browse a bot account's visible servers,
+channels, and recent channel messages:
+
+```bash
+export DISCORD_BOT_TOKEN="..."
+export DISCORD_GUILD_IDS="123456789012345678"  # optional comma-separated allowlist
+python3 -m connectors.discord_connector --port 9101 --message-limit 50
+```
+
+Create a remote alias node with host `127.0.0.1`, port `9101`, and remote node
+`/`. The connector exposes `contacts/bot.md` plus
+`conversations/guilds/<guild>/#channel` transcript previews. The bot must be
+invited to the server with permission to view channels and read message history;
+normal guild message text also depends on Discord's Message Content Intent.
+
 ## Run The Web UI
 
 The React browser client lives in the `web` submodule and talks directly to the
