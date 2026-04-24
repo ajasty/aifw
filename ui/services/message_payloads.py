@@ -60,6 +60,8 @@ def message_visual_role(message: Message) -> str:
         return "user"
     if participant_kind == "agent":
         return "assistant"
+    if message.role == "agent":
+        return "assistant"
     return message.role
 
 
@@ -68,6 +70,8 @@ def message_display_role(message: Message) -> str:
     if participant_kind == "human":
         return "Human"
     if participant_kind == "agent":
+        return "Agent"
+    if message.role == "agent":
         return "Agent"
     return str(message.role or "message").capitalize()
 
@@ -92,6 +96,8 @@ def _participant_identity(message: Message) -> tuple[str, str]:
     participant_name = str(structured.get("participant_name") or "").strip()
     if participant_kind in {"human", "agent"}:
         return participant_kind, participant_name
+    if message.role == "agent":
+        return "agent", participant_name or message.agent_name_snapshot or "Agent"
     return "", ""
 
 
@@ -102,4 +108,3 @@ __all__ = [
     "message_markdown_for_payload",
     "message_visual_role",
 ]
-

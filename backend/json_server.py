@@ -22,11 +22,11 @@ from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
-from backend.auth import reset_current_user, set_current_user
+from backend.auth import hash_password, normalize_login_name, reset_current_user, set_current_user
 from backend.container import BackendServices, build_backend_services
 from backend.logging_utils import configure_backend_logging, get_backend_logger
 from backend.metrics import build_api_metrics_snapshot
-from backend.data.db import DatabaseConfig
+from backend.data.db import DatabaseConfig, utc_now
 from backend.data.repositories.change_event_repository import ChangeEventRepository
 from executors.memory_executor import MEMORY_TOOL_NAMES
 from executors.repo_memory.controller_policy import REPO_MEMORY_PROMPT_BLOCK
@@ -53,6 +53,8 @@ from backend.models.category_settings import CategorySettings
 from backend.models.tree_node import TreeNode
 from backend.models.tool_request import ExecutorRegistration, ToolRequest
 from backend.models.user import User
+from lib.workspace_protocol.codec import workspace_browse_result_from_dict
+from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, Message
 from backend.llm_backends.factory import ProviderConfig
 from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
@@ -71,6 +73,8 @@ from lib.node_refs import backend_authority, local_sql_node_id, maybe_local_sql_
 from .serializers import (
     serialize_agent,
     serialize_agent_instance,
+    serialize_agent_registration,
+    serialize_agent_response_request,
     serialize_executor_registration,
     serialize_category_settings,
     serialize_category_summary,
@@ -103,6 +107,12 @@ DIRECT_MEDIA_URL_RE = re.compile(
 )
 IMAGE_CACHE_KEY_RE = re.compile(r"^[a-f0-9]{64}\.(?:gif|jpe?g|png|webp|avif)$", re.IGNORECASE)
 IMAGE_CACHE_MAX_STORE_BYTES = 16 * 1024 * 1024
+DEFAULT_AGENT_SQUELCH = 0.5
+CONNECTOR_NODE_PREFIX = "connector:"
+CONNECTOR_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_INTERFACE_UPLOAD_CHUNK_BYTES = 64 * 1024
+MAX_INTERFACE_UPLOAD_CHUNK_BYTES = 256 * 1024
+MAX_INTERFACE_UPLOAD_BYTES = 64 * 1024 * 1024
 VISIBILITY_INVALIDATION_REASONS = frozenset(
     {
         "permission_added",
@@ -151,6 +161,43 @@ class ClientSession:
     last_seen_monotonic: float = field(default_factory=time.monotonic)
 
 
+@dataclass(slots=True)
+class AgentConnectorRegistration:
+    client_id: str
+    user_id: int
+    login_name: str
+    display_name: str
+    name: str
+    admin_agent_login: str
+    agent_login_names: list[str]
+    registered_at: str
+    last_heartbeat_at: str
+
+
+@dataclass(slots=True)
+class WorkspaceConnectorRegistration:
+    client_id: str
+    user_id: int
+    login_name: str
+    display_name: str
+    name: str
+    mount_node_id: str
+    mount_title: str
+    root_child_count: int
+    supported_methods: list[str]
+    metadata_json: dict[str, object]
+    registered_at: str
+    last_heartbeat_at: str
+
+
+@dataclass(slots=True)
+class PendingConnectorRequest:
+    request_id: str
+    client_id: str
+    method: str
+    response_queue: queue.Queue[dict[str, object]]
+
+
 class WorkspaceJSONServer:
     def __init__(
         self,
@@ -169,6 +216,14 @@ class WorkspaceJSONServer:
         self._clients_lock = threading.Lock()
         self._executors: dict[str, ExecutorRegistration] = {}
         self._executors_lock = threading.Lock()
+        self._agent_registrations: dict[str, AgentRegistration] = {}
+        self._agent_registrations_lock = threading.Lock()
+        self._agent_connectors: dict[str, AgentConnectorRegistration] = {}
+        self._agent_connectors_lock = threading.Lock()
+        self._workspace_connectors: dict[str, WorkspaceConnectorRegistration] = {}
+        self._workspace_connectors_lock = threading.Lock()
+        self._pending_connector_requests: dict[str, PendingConnectorRequest] = {}
+        self._pending_connector_requests_lock = threading.Lock()
         self._streams: dict[str, ActiveStream] = {}
         self._streams_lock = threading.Lock()
         self._summary_jobs_by_conversation: dict[int, str] = {}
@@ -390,6 +445,13 @@ class WorkspaceJSONServer:
     def unregister_client(self, client_id: str) -> None:
         with self._clients_lock:
             self._clients.pop(client_id, None)
+        with self._agent_registrations_lock:
+            self._agent_registrations.pop(client_id, None)
+        with self._agent_connectors_lock:
+            self._agent_connectors.pop(client_id, None)
+        with self._workspace_connectors_lock:
+            self._workspace_connectors.pop(client_id, None)
+        self._fail_pending_connector_requests_for_client(client_id)
         with self._executors_lock:
             executor = self._executors.pop(client_id, None)
         if executor is not None:
@@ -702,7 +764,7 @@ class WorkspaceJSONServer:
         data: dict[str, object],
         session: ClientSession | None,
     ) -> bool:
-        if event.startswith("tool."):
+        if event.startswith("tool.") or event.startswith("agent.") or event.startswith("chat."):
             conversation_id = self._event_conversation_id(data)
             if conversation_id is None:
                 return True
@@ -725,6 +787,12 @@ class WorkspaceJSONServer:
         direct = _coerce_int(data.get("conversation_id"))
         if direct is not None:
             return direct
+        response_request = data.get("response_request")
+        if isinstance(response_request, dict):
+            return _coerce_int(response_request.get("conversation_id"))
+        message = data.get("message")
+        if isinstance(message, dict):
+            return _coerce_int(message.get("conversation_id"))
         tool_request = data.get("tool_request")
         if isinstance(tool_request, dict):
             return _coerce_int(tool_request.get("conversation_id"))
@@ -756,7 +824,13 @@ class WorkspaceJSONServer:
                 ids.add(user_id)
         return ids
 
-    def _session_can_access_conversation(self, session: ClientSession | None, conversation_id: int) -> bool:
+    def _session_can_access_conversation(
+        self,
+        session: ClientSession | None,
+        conversation_id: int,
+        *,
+        right: str = "browse",
+    ) -> bool:
         conversation = self.backend.conversation_repository.get(conversation_id)
         if conversation is None:
             return False
@@ -769,7 +843,23 @@ class WorkspaceJSONServer:
             user,
             project,
             path,
-            right="browse",
+            right=right,
+        )
+
+    def _session_can_moderate_conversation(self, session: ClientSession | None, conversation_id: int) -> bool:
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return False
+        user = self._refresh_session_user(session) if session is not None else None
+        project = self.backend.project_repository.get(conversation.project_id)
+        if project is None:
+            return False
+        path = self._build_raw_node_path(conversation.tree_node_id)
+        return WorkspaceAccessPolicy(self.backend.database).user_can_moderate_conversation_path(
+            user,
+            project,
+            path,
+            conversation,
         )
 
     def _session_can_access_node(self, session: ClientSession | None, node_id: int) -> bool:
@@ -933,8 +1023,9 @@ class WorkspaceJSONServer:
             if method == "agents.consult":
                 return self._agents_consult(params)
             if method == "workspace.load":
+                snapshot = self.backend.workspace_service.load_workspace()
                 return serialize_workspace_snapshot(
-                    self.backend.workspace_service.load_workspace(),
+                    self._workspace_snapshot_with_connectors(snapshot),
                     node_authority=self.node_authority,
                 )
             if method == "workspace.list":
@@ -943,6 +1034,14 @@ class WorkspaceJSONServer:
                     node_authority=self.node_authority,
                 )
             if method == "workspace.list_node_children":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    return {
+                        "tree_nodes": [
+                            serialize_tree_node(node, node_authority=self.node_authority)
+                            for node in self._workspace_connector_list_node_children(connector_ref)
+                        ]
+                    }
                 children = self.backend.workspace_service.list_node_children(
                     self._node_or_ref_param(params, "node_id")
                 )
@@ -953,9 +1052,138 @@ class WorkspaceJSONServer:
                     ]
                 }
             if method == "workspace.read_file":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.read_file",
+                        {"max_bytes": int(params.get("max_bytes") or 65536)},
+                    )
                 return self.backend.workspace_service.read_file(
                     self._node_or_ref_param(params, "node_id"),
                     max_bytes=int(params.get("max_bytes") or 65536),
+                )
+            if method == "workspace.read_interface":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(connector_ref, "workspace.read_interface", {})
+                return self.backend.workspace_service.read_interface(
+                    self._node_or_ref_param(params, "node_id"),
+                )
+            if method == "workspace.read_interface_updates":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    request_params: dict[str, object] = {}
+                    since_state_token = _optional_str(params.get("since_state_token"))
+                    timeout_seconds = _optional_float(params.get("timeout_seconds"))
+                    if since_state_token:
+                        request_params["since_state_token"] = since_state_token
+                    if timeout_seconds is not None:
+                        request_params["timeout_seconds"] = timeout_seconds
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.read_interface_updates",
+                        request_params,
+                        timeout_seconds=timeout_seconds,
+                    )
+                return self.backend.workspace_service.read_interface_updates(
+                    self._node_or_ref_param(params, "node_id"),
+                    since_state_token=_optional_str(params.get("since_state_token")),
+                    timeout_seconds=_optional_float(params.get("timeout_seconds")),
+                )
+            if method == "workspace.update_interface":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    request_params = {"changes": _list_of_dict(params.get("changes"))}
+                    base_state_token = _optional_str(params.get("base_state_token"))
+                    client_mutation_id = _optional_str(params.get("client_mutation_id"))
+                    if base_state_token:
+                        request_params["base_state_token"] = base_state_token
+                    if client_mutation_id:
+                        request_params["client_mutation_id"] = client_mutation_id
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.update_interface",
+                        request_params,
+                    )
+                return self.backend.workspace_service.update_interface(
+                    self._node_or_ref_param(params, "node_id"),
+                    changes=_list_of_dict(params.get("changes")),
+                    base_state_token=_optional_str(params.get("base_state_token")),
+                    client_mutation_id=_optional_str(params.get("client_mutation_id")),
+                )
+            if method == "workspace.invoke_interface_action":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                if connector_ref is not None:
+                    request_params = {
+                        "action_id": _require_str(params, "action_id"),
+                        "arguments_json": _require_dict(params, "arguments_json") if "arguments_json" in params else {},
+                    }
+                    base_state_token = _optional_str(params.get("base_state_token"))
+                    if base_state_token:
+                        request_params["base_state_token"] = base_state_token
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.invoke_interface_action",
+                        request_params,
+                    )
+                return self.backend.workspace_service.invoke_interface_action(
+                    self._node_or_ref_param(params, "node_id"),
+                    action_id=_require_str(params, "action_id"),
+                    arguments_json=_require_dict(params, "arguments_json") if "arguments_json" in params else {},
+                    base_state_token=_optional_str(params.get("base_state_token")),
+                )
+            if method == "workspace.begin_interface_upload":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                request_params = _interface_upload_begin_params(params)
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.begin_interface_upload",
+                        request_params,
+                    )
+                return self.backend.workspace_service.begin_interface_upload(
+                    self._node_or_ref_param(params, "node_id"),
+                    **request_params,
+                )
+            if method == "workspace.upload_interface_file_chunk":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                request_params = _interface_upload_chunk_params(params)
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.upload_interface_file_chunk",
+                        request_params,
+                    )
+                return self.backend.workspace_service.upload_interface_file_chunk(
+                    self._node_or_ref_param(params, "node_id"),
+                    **request_params,
+                )
+            if method == "workspace.finish_interface_upload":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                request_params = _interface_upload_finish_params(params)
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.finish_interface_upload",
+                        request_params,
+                    )
+                return self.backend.workspace_service.finish_interface_upload(
+                    self._node_or_ref_param(params, "node_id"),
+                    **request_params,
+                )
+            if method == "workspace.cancel_interface_upload":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                request_params = _interface_upload_cancel_params(params)
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.cancel_interface_upload",
+                        request_params,
+                    )
+                return self.backend.workspace_service.cancel_interface_upload(
+                    self._node_or_ref_param(params, "node_id"),
+                    **request_params,
                 )
             if method == "workspace.get_state_token":
                 return {"token": self.backend.workspace_service.get_state_token()}
@@ -1060,6 +1288,19 @@ class WorkspaceJSONServer:
                     serialize_executor_registration(executor, node_authority=self.node_authority)
                     for executor in self._list_executors_for_snapshot(conversation_id)
                 ]
+                snapshot["agent_registrations"] = [
+                    serialize_agent_registration(registration)
+                    for registration in self._list_agent_registrations_for_snapshot(conversation_id)
+                ]
+                snapshot["agent_response_requests"] = [
+                    serialize_agent_response_request(response_request)
+                    for response_request in self.backend.agent_response_request_repository.list_by_conversation(
+                        conversation_id,
+                        statuses={"pending", "accepted"},
+                        limit=100,
+                    )
+                ]
+                snapshot["can_moderate"] = self._session_can_moderate_conversation(session, conversation_id)
                 snapshot["state_token"] = self._conversation_state_token(
                     conversation_id,
                     base_token=str(snapshot.get("state_token") or ""),
@@ -1102,6 +1343,44 @@ class WorkspaceJSONServer:
                 return self._executor_heartbeat(client_id, params)
             if method == "executor.unregister":
                 return self._executor_unregister(client_id)
+            if method == "agent.register":
+                return self._agent_register(client_id, params)
+            if method == "agent.unregister":
+                return self._agent_unregister(client_id)
+            if method == "agent.heartbeat":
+                return self._agent_heartbeat(client_id)
+            if method == "agent_connector.register":
+                return self._agent_connector_register(client_id, params)
+            if method == "agent_connector.unregister":
+                return self._agent_connector_unregister(client_id)
+            if method == "agent_connector.heartbeat":
+                return self._agent_connector_heartbeat(client_id, params)
+            if method == "agent_connector.provision_agent_login":
+                return self._agent_connector_provision_agent_login(client_id, params)
+            if method == "connector.register":
+                return self._workspace_connector_register(client_id, params)
+            if method == "connector.unregister":
+                return self._workspace_connector_unregister(client_id)
+            if method == "connector.heartbeat":
+                return self._workspace_connector_heartbeat(client_id, params)
+            if method == "connector.reply":
+                return self._workspace_connector_reply(client_id, params)
+            if method == "agent.response_request.create":
+                return self._agent_response_request_create(client_id, params)
+            if method == "agent.response_request.list":
+                return self._agent_response_request_list(client_id, params)
+            if method == "agent.response_request.accept":
+                return self._agent_response_request_accept(client_id, params)
+            if method == "agent.response_request.decline":
+                return self._agent_response_request_decline(client_id, params)
+            if method == "agent.speaking_permission.set":
+                return self._agent_speaking_permission_set(client_id, params)
+            if method == "agent.conversation_membership.set":
+                return self._agent_conversation_membership_set(client_id, params)
+            if method == "agent.raise_hand":
+                return self._agent_raise_hand(client_id, params)
+            if method == "agent.response.submit":
+                return self._agent_response_submit(client_id, params)
             if method == "tool.create_request":
                 return self._tool_create_request(client_id, params)
             if method == "tool.get_request":
@@ -1147,6 +1426,8 @@ class WorkspaceJSONServer:
             "executor.list_global",
             "executor.heartbeat",
             "executor.unregister",
+            "agent.unregister",
+            "agent_connector.unregister",
             "tool.get_request",
             "tool.list_requests",
             "tool.claim",
@@ -1179,6 +1460,7 @@ class WorkspaceJSONServer:
             "login_name": user.login_name,
             "display_name": user.display_name,
             "role": user.role,
+            "is_agent": user.is_agent,
             "disabled": user.disabled,
             "created_at": user.created_at,
             "updated_at": user.updated_at,
@@ -1199,6 +1481,7 @@ class WorkspaceJSONServer:
             "login_name": user.login_name if user is not None else "",
             "display_name": user.display_name if user is not None else "",
             "user_role": user.role if user is not None else "",
+            "is_agent": bool(user.is_agent) if user is not None else False,
             "user": self._serialize_user(user),
         }
 
@@ -1251,7 +1534,34 @@ class WorkspaceJSONServer:
                 for executor in executors
             )
         )
-        return f"{base}|executors:{len(executors)}:{executor_signature}"
+        agent_registrations = self._list_agent_registrations_for_snapshot(conversation_id)
+        agent_registration_signature = ",".join(
+            sorted(
+                (
+                    f"{registration.client_id}:{registration.user_id or 0}:{registration.login_name}:"
+                    f"{registration.display_name}:{int(registration.can_speak)}:{registration.squelch:.4f}:"
+                    f"{registration.last_heartbeat_at}"
+                )
+                for registration in agent_registrations
+            )
+        )
+        request_summary = self.backend.agent_response_request_repository.get_state_summary(
+            conversation_id,
+            statuses={"pending", "accepted"},
+        )
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        membership_count = 0
+        membership_updated_at = ""
+        if conversation is not None:
+            membership_count, membership_updated_at = (
+                self.backend.agent_conversation_membership_repository.get_state_summary(conversation.tree_node_id)
+            )
+        return (
+            f"{base}|executors:{len(executors)}:{executor_signature}"
+            f"|agent_registrations:{len(agent_registrations)}:{agent_registration_signature}"
+            f"|agent_response_requests:{request_summary[0]}:{request_summary[1]}:{request_summary[2]}"
+            f"|agent_memberships:{membership_count}:{membership_updated_at}"
+        )
 
     def _settings_update(self, params: dict[str, object]) -> dict[str, object]:
         if not self.backend.settings_service.current_user_is_admin():
@@ -1688,6 +1998,1182 @@ class WorkspaceJSONServer:
             "released_tool_request_ids": [request.id for request in released],
         }
 
+    def _agent_register(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.disabled or user.role != "agent":
+            raise PermissionError("Agent registration requires role=agent.")
+        timestamp = utc_now()
+        registration = AgentRegistration(
+            client_id=client_id,
+            user_id=user.id,
+            login_name=user.login_name,
+            display_name=str(params.get("display_name") or user.display_name or user.login_name).strip(),
+            can_speak=False,
+            squelch=DEFAULT_AGENT_SQUELCH,
+            supported_response_modes=_list_of_str(params.get("supported_response_modes")) or ["text"],
+            registered_at=timestamp,
+            last_heartbeat_at=timestamp,
+        )
+        with self._agent_registrations_lock:
+            self._agent_registrations[client_id] = registration
+        self.broadcast_event(
+            "workspace.changed",
+            {
+                "reason": "agent_connector_registered",
+                "client_id": client_id,
+                "user_id": user.id,
+            },
+            persist=False,
+        )
+        return {
+            "client_id": client_id,
+            "agent": serialize_agent_registration(registration),
+        }
+
+    def _agent_unregister(self, client_id: str) -> dict[str, object]:
+        with self._agent_registrations_lock:
+            registration = self._agent_registrations.pop(client_id, None)
+        if registration is not None:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "agent_connector_unregistered",
+                    "client_id": client_id,
+                    "user_id": registration.user_id,
+                },
+                persist=False,
+            )
+        return {
+            "client_id": client_id,
+            "unregistered": registration is not None,
+        }
+
+    def _agent_heartbeat(self, client_id: str) -> dict[str, object]:
+        registration = self._require_agent_registration(client_id)
+        refreshed = replace(registration, last_heartbeat_at=utc_now())
+        with self._agent_registrations_lock:
+            self._agent_registrations[client_id] = refreshed
+        return {"agent": serialize_agent_registration(refreshed)}
+
+    def _agent_connector_register(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.disabled or user.role != "agent_connector":
+            raise PermissionError("Agent connector registration requires an agent_connector account.")
+        timestamp = utc_now()
+        registration = AgentConnectorRegistration(
+            client_id=client_id,
+            user_id=user.id,
+            login_name=user.login_name,
+            display_name=user.display_name,
+            name=_optional_str(params.get("name")) or user.display_name or user.login_name,
+            admin_agent_login=_optional_str(params.get("admin_agent_login")) or "",
+            agent_login_names=_list_of_str(params.get("agent_login_names")),
+            registered_at=timestamp,
+            last_heartbeat_at=timestamp,
+        )
+        with self._agent_connectors_lock:
+            self._agent_connectors[client_id] = registration
+        self.broadcast_event(
+            "workspace.changed",
+            {
+                "reason": "agent_connector_registered",
+                "client_id": client_id,
+                "user_id": user.id,
+                "login_name": user.login_name,
+            },
+            persist=False,
+        )
+        return {
+            "client_id": client_id,
+            "agent_connector": serialize_dataclass(registration),
+        }
+
+    def _agent_connector_unregister(self, client_id: str) -> dict[str, object]:
+        with self._agent_connectors_lock:
+            registration = self._agent_connectors.pop(client_id, None)
+        if registration is not None:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "agent_connector_unregistered",
+                    "client_id": client_id,
+                    "user_id": registration.user_id,
+                    "login_name": registration.login_name,
+                },
+                persist=False,
+            )
+        return {
+            "client_id": client_id,
+            "unregistered": registration is not None,
+        }
+
+    def _agent_connector_heartbeat(self, client_id: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        with self._agent_connectors_lock:
+            registration = self._agent_connectors.get(client_id)
+        if registration is None:
+            raise PermissionError("Agent connector is not registered.")
+        updates: dict[str, object] = {"last_heartbeat_at": utc_now()}
+        params = params or {}
+        if "agent_login_names" in params:
+            updates["agent_login_names"] = _list_of_str(params.get("agent_login_names"))
+        if "admin_agent_login" in params:
+            updates["admin_agent_login"] = _optional_str(params.get("admin_agent_login")) or ""
+        refreshed = replace(registration, **updates)
+        with self._agent_connectors_lock:
+            self._agent_connectors[client_id] = refreshed
+        return {"agent_connector": serialize_dataclass(refreshed)}
+
+    def _agent_connector_provision_agent_login(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        registration = self._require_agent_connector_registration(client_id)
+        login_name = normalize_login_name(_require_str(params, "login_name"))
+        display_name = _optional_str(params.get("display_name")) or login_name
+        password = _require_str(params, "password")
+        existing = self.backend.user_repository.get_by_login_name(login_name)
+        created = False
+        password_updated = False
+        if existing is None:
+            user = self.backend.user_repository.create(
+                login_name=login_name,
+                display_name=display_name,
+                password_hash=hash_password(password),
+                role="agent",
+                disabled=False,
+            )
+            created = True
+            password_updated = True
+        else:
+            if existing.role != "agent":
+                raise PermissionError(
+                    f"Login {login_name!r} already exists with role={existing.role}; "
+                    "agent connectors may only provision role=agent accounts."
+                )
+            user = self.backend.user_repository.update_profile(
+                existing.id,
+                display_name=display_name,
+                role="agent",
+                disabled=False,
+            )
+            user = self.backend.user_repository.update_password_hash(user.id, hash_password(password))
+            password_updated = True
+        with self._agent_connectors_lock:
+            current = self._agent_connectors.get(client_id)
+            if current is not None and login_name not in current.agent_login_names:
+                self._agent_connectors[client_id] = replace(
+                    current,
+                    agent_login_names=[*current.agent_login_names, login_name],
+                    last_heartbeat_at=utc_now(),
+                )
+        self.broadcast_event(
+            "workspace.changed",
+            {
+                "reason": "user_created" if created else "user_role_changed",
+                "connector_login_name": registration.login_name,
+                "affected_user_ids": [user.id],
+            },
+        )
+        return {
+            "agent_login": {
+                "user_id": user.id,
+                "login_name": user.login_name,
+                "display_name": user.display_name,
+                "role": user.role,
+                "created": created,
+                "password_updated": password_updated,
+            },
+            "message": "backend agent login created" if created else "backend agent login updated",
+        }
+
+    def _workspace_connector_register(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if not self.backend.auth_service.no_auth:
+            if user is None or user.disabled or user.role not in {"admin", "connector"}:
+                raise PermissionError("Workspace connector registration requires a connector or admin account.")
+        if user is None:
+            raise PermissionError("Workspace connector registration requires an authenticated session.")
+        timestamp = utc_now()
+        connector_id = _connector_id_from_login(user.login_name)
+        name = _optional_str(params.get("name")) or user.display_name or user.login_name
+        mount_title = _optional_str(params.get("mount_title")) or _optional_str(params.get("title")) or name
+        metadata = _require_dict(params, "metadata_json") if "metadata_json" in params else {}
+        metadata.setdefault("connector", name)
+        metadata.setdefault("live_connector", True)
+        metadata.setdefault("read_only", True)
+        registration = WorkspaceConnectorRegistration(
+            client_id=client_id,
+            user_id=user.id,
+            login_name=user.login_name,
+            display_name=user.display_name,
+            name=name,
+            mount_node_id=_connector_mount_node_id(connector_id),
+            mount_title=mount_title,
+            root_child_count=max(0, _optional_int(params.get("root_child_count")) or 0),
+            supported_methods=_list_of_str(params.get("supported_methods")),
+            metadata_json=metadata,
+            registered_at=timestamp,
+            last_heartbeat_at=timestamp,
+        )
+        with self._workspace_connectors_lock:
+            self._workspace_connectors[client_id] = registration
+        self.broadcast_event(
+            "workspace.changed",
+            {
+                "reason": "connector_registered",
+                "client_id": client_id,
+                "user_id": user.id,
+                "login_name": user.login_name,
+                "node_id": registration.mount_node_id,
+            },
+            persist=False,
+        )
+        return {"client_id": client_id, "connector": serialize_dataclass(registration)}
+
+    def _workspace_connector_unregister(self, client_id: str) -> dict[str, object]:
+        with self._workspace_connectors_lock:
+            registration = self._workspace_connectors.pop(client_id, None)
+        self._fail_pending_connector_requests_for_client(client_id)
+        if registration is not None:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "connector_unregistered",
+                    "client_id": client_id,
+                    "user_id": registration.user_id,
+                    "login_name": registration.login_name,
+                    "node_id": registration.mount_node_id,
+                },
+                persist=False,
+            )
+        return {"client_id": client_id, "unregistered": registration is not None}
+
+    def _workspace_connector_heartbeat(self, client_id: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        registration = self._require_workspace_connector_registration(client_id)
+        params = params or {}
+        updates: dict[str, object] = {"last_heartbeat_at": utc_now()}
+        if "root_child_count" in params:
+            updates["root_child_count"] = max(0, _optional_int(params.get("root_child_count")) or 0)
+        if "supported_methods" in params:
+            updates["supported_methods"] = _list_of_str(params.get("supported_methods"))
+        if "mount_title" in params or "title" in params:
+            updates["mount_title"] = _optional_str(params.get("mount_title")) or _optional_str(params.get("title")) or registration.mount_title
+        refreshed = replace(registration, **updates)
+        with self._workspace_connectors_lock:
+            self._workspace_connectors[client_id] = refreshed
+        return {"connector": serialize_dataclass(refreshed)}
+
+    def _workspace_connector_reply(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        request_id = _require_str(params, "request_id")
+        with self._pending_connector_requests_lock:
+            pending = self._pending_connector_requests.pop(request_id, None)
+        if pending is None:
+            raise LookupError(f"Connector request {request_id} was not found.")
+        if pending.client_id != client_id:
+            raise PermissionError("Connector request belongs to a different connector session.")
+        ok = bool(params.get("ok", True))
+        if ok:
+            response = {
+                "ok": True,
+                "result": dict(params.get("result") or {}) if isinstance(params.get("result"), dict) else {},
+            }
+        else:
+            response = {
+                "ok": False,
+                "error": str(params.get("error") or "Connector request failed."),
+            }
+        pending.response_queue.put(response)
+        return {"request_id": request_id, "accepted": True}
+
+    def _workspace_snapshot_with_connectors(self, snapshot):
+        with self._workspace_connectors_lock:
+            connectors = list(self._workspace_connectors.values())
+        if not connectors:
+            return snapshot
+        project_id = snapshot.projects[0].id if snapshot.projects else 0
+        connector_nodes = [
+            self._workspace_connector_mount_node(connector, project_id=project_id, sort_order=900000 + index)
+            for index, connector in enumerate(sorted(connectors, key=lambda item: item.mount_title.lower()))
+        ]
+        return replace(snapshot, tree_nodes=[*snapshot.tree_nodes, *connector_nodes])
+
+    def _workspace_connector_mount_node(
+        self,
+        registration: WorkspaceConnectorRegistration,
+        *,
+        project_id: int,
+        sort_order: int,
+    ) -> TreeNode:
+        metadata = dict(registration.metadata_json)
+        metadata["connector_client_id"] = registration.client_id
+        metadata["connector_login_name"] = registration.login_name
+        metadata["remote_child_count"] = registration.root_child_count
+        return TreeNode(
+            id=registration.mount_node_id,
+            stable_id=f"live_{registration.mount_node_id}",
+            project_id=project_id,
+            parent_id=None,
+            node_type="category",
+            title=registration.mount_title,
+            sort_order=sort_order,
+            access_group_id=None,
+            remote_alias=None,
+            local_alias=None,
+            can_have_children=True,
+            can_have_messages=False,
+            is_conversation=False,
+            metadata_json=metadata,
+            created_at=registration.registered_at,
+            updated_at=registration.last_heartbeat_at,
+        )
+
+    def _workspace_connector_list_node_children(self, connector_ref: tuple[str, str]) -> list[TreeNode]:
+        connector_id, local_node_id = connector_ref
+        registration = self._require_workspace_connector_by_connector_id(connector_id)
+        params: dict[str, object] = {"path": "/"} if not local_node_id else {"node_id": local_node_id, "path": local_node_id}
+        payload = self._workspace_connector_request(registration, "workspace.list", params)
+        result = workspace_browse_result_from_dict(payload)
+        project_id = self._default_project_id()
+        parent_id = _connector_node_id(connector_id, local_node_id)
+        return [
+            self._workspace_connector_entry_to_tree_node(
+                connector_id=connector_id,
+                registration=registration,
+                parent_id=parent_id,
+                project_id=project_id,
+                sort_order=index,
+                entry=entry,
+            )
+            for index, entry in enumerate(result.entries)
+        ]
+
+    def _workspace_connector_request_node(
+        self,
+        connector_ref: tuple[str, str],
+        method: str,
+        params: dict[str, object],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        connector_id, local_node_id = connector_ref
+        registration = self._require_workspace_connector_by_connector_id(connector_id)
+        payload = self._workspace_connector_request(
+            registration,
+            method,
+            {"node_id": local_node_id, **params},
+            timeout_seconds=timeout_seconds,
+        )
+        return _qualify_connector_payload(
+            payload,
+            connector_id=connector_id,
+            node_authority=self.node_authority,
+        )
+
+    def _workspace_connector_request(
+        self,
+        registration: WorkspaceConnectorRegistration,
+        method: str,
+        params: dict[str, object],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        if registration.supported_methods and method not in registration.supported_methods:
+            raise RuntimeError(f"Connector {registration.name!r} does not support {method}.")
+        request_id = uuid.uuid4().hex
+        pending = PendingConnectorRequest(
+            request_id=request_id,
+            client_id=registration.client_id,
+            method=method,
+            response_queue=queue.Queue(maxsize=1),
+        )
+        with self._pending_connector_requests_lock:
+            self._pending_connector_requests[request_id] = pending
+        self.send_event(
+            registration.client_id,
+            "connector.request",
+            {
+                "request_id": request_id,
+                "method": method,
+                "params": params,
+            },
+        )
+        timeout = CONNECTOR_REQUEST_TIMEOUT_SECONDS
+        if timeout_seconds is not None:
+            timeout = max(timeout, float(timeout_seconds) + 2.0)
+        try:
+            response = pending.response_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            with self._pending_connector_requests_lock:
+                self._pending_connector_requests.pop(request_id, None)
+            raise TimeoutError(f"Connector {registration.name!r} did not reply to {method}.") from exc
+        if not bool(response.get("ok")):
+            raise RuntimeError(str(response.get("error") or f"Connector request failed: {method}"))
+        result = response.get("result")
+        return dict(result) if isinstance(result, dict) else {}
+
+    def _workspace_connector_entry_to_tree_node(
+        self,
+        *,
+        connector_id: str,
+        registration: WorkspaceConnectorRegistration,
+        parent_id: str,
+        project_id: int,
+        sort_order: int,
+        entry: object,
+    ) -> TreeNode:
+        local_node_id = str(getattr(entry, "node_id"))
+        node_id = _connector_node_id(connector_id, local_node_id)
+        metadata = {
+            "connector": registration.name,
+            "live_connector": True,
+            "read_only": True,
+            "path": str(getattr(entry, "path") or ""),
+            "remote_child_count": int(getattr(entry, "child_count") or 0),
+            "connector_login_name": registration.login_name,
+        }
+        return TreeNode(
+            id=node_id,
+            stable_id=f"live_{node_id}",
+            project_id=project_id,
+            parent_id=parent_id,
+            node_type=str(getattr(entry, "node_type") or "category"),
+            title=str(getattr(entry, "title") or local_node_id),
+            sort_order=sort_order,
+            access_group_id=None,
+            remote_alias=None,
+            local_alias=None,
+            can_have_children=bool(getattr(entry, "is_container") or False),
+            can_have_messages=str(getattr(entry, "node_type") or "") == "conversation",
+            is_conversation=str(getattr(entry, "node_type") or "") == "conversation",
+            metadata_json=metadata,
+            created_at="",
+            updated_at=registration.last_heartbeat_at,
+        )
+
+    def _default_project_id(self) -> int:
+        snapshot = self.backend.workspace_service.load_workspace()
+        return snapshot.projects[0].id if snapshot.projects else 0
+
+    def _require_workspace_connector_registration(self, client_id: str) -> WorkspaceConnectorRegistration:
+        with self._workspace_connectors_lock:
+            registration = self._workspace_connectors.get(client_id)
+        if registration is None:
+            raise PermissionError("Workspace connector is not registered.")
+        return registration
+
+    def _require_workspace_connector_by_connector_id(self, connector_id: str) -> WorkspaceConnectorRegistration:
+        with self._workspace_connectors_lock:
+            for registration in self._workspace_connectors.values():
+                if _connector_id_from_login(registration.login_name) == connector_id:
+                    return registration
+        raise LookupError(f"Workspace connector {connector_id!r} is not registered.")
+
+    def _fail_pending_connector_requests_for_client(self, client_id: str) -> None:
+        failed: list[PendingConnectorRequest] = []
+        with self._pending_connector_requests_lock:
+            for request_id, pending in list(self._pending_connector_requests.items()):
+                if pending.client_id == client_id:
+                    failed.append(self._pending_connector_requests.pop(request_id))
+        for pending in failed:
+            pending.response_queue.put(
+                {
+                    "ok": False,
+                    "error": "Connector disconnected before replying.",
+                }
+            )
+
+    def _agent_response_request_create(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_moderate_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        request_kind = _optional_str(params.get("request_kind")) or "direct"
+        target_user = self._resolve_agent_user(params, required=request_kind != "default_invite")
+        host_payload_json = _host_payload_param(params)
+        if host_payload_json and target_user is None:
+            raise ValueError("Host payload requests must target one concrete agent user.")
+        request = self._create_agent_response_request(
+            conversation_id=conversation_id,
+            target_user=target_user,
+            request_kind=request_kind,
+            status="accepted",
+            cause_request_id=_optional_str(params.get("cause_request_id")),
+            cause_message_id=_optional_int(params.get("cause_message_id")),
+            requested_by_client_id=client_id,
+            reason=str(params.get("reason") or ""),
+            host_payload_json=host_payload_json,
+            request_id=_optional_str(params.get("request_id")),
+        )
+        self._send_agent_response_request(request)
+        self.broadcast_event(
+            "agent.response_request.created",
+            {
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request": serialize_agent_response_request(request),
+            },
+        )
+        return {"response_request": serialize_agent_response_request(request)}
+
+    def _agent_response_request_accept(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        response_request = self._require_agent_response_request(params)
+        self._require_session_can_moderate_conversation(client_id, response_request.conversation_id)
+        if response_request.status == "accepted":
+            accepted = response_request
+        elif response_request.status == "pending":
+            accepted = self.backend.agent_response_request_repository.accept(response_request.id)
+            if accepted.request_kind == "raise_hand" and accepted.target_user_id is not None:
+                self._cancel_pending_raise_hands_for_agent(
+                    conversation_id=accepted.conversation_id,
+                    target_user_id=accepted.target_user_id,
+                    except_request_id=accepted.id,
+                    reason="agent_hand_unraised",
+                )
+            self._send_agent_response_request(accepted)
+            self._broadcast_agent_response_request_update(
+                accepted,
+                reason="agent_response_request_accepted",
+            )
+        else:
+            raise PermissionError(f"Response request {response_request.id} cannot be accepted from {response_request.status}.")
+        return {"response_request": serialize_agent_response_request(accepted)}
+
+    def _agent_response_request_decline(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        response_request = self._require_agent_response_request(params)
+        self._require_session_can_moderate_conversation(client_id, response_request.conversation_id)
+        if response_request.status == "declined":
+            declined = response_request
+        elif response_request.status == "pending":
+            declined = self.backend.agent_response_request_repository.decline(response_request.id)
+            self._broadcast_agent_response_request_update(
+                declined,
+                reason="agent_response_request_declined",
+            )
+        else:
+            raise PermissionError(f"Response request {response_request.id} cannot be declined from {response_request.status}.")
+        return {"response_request": serialize_agent_response_request(declined)}
+
+    def _agent_speaking_permission_set(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_moderate_conversation(client_id, conversation_id)
+        target_user = self._resolve_agent_user(params, required=True)
+        assert target_user is not None
+        granted = _require_bool(params, "can_speak")
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        current_squelch = self.backend.agent_conversation_membership_repository.get_squelch(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            default=DEFAULT_AGENT_SQUELCH,
+        )
+        squelch = _normalize_squelch(params.get("squelch"), default=current_squelch)
+        membership = self.backend.agent_conversation_membership_repository.set_membership(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            invited_by_user_id=self.backend.settings_service.get_current_user_id(),
+            can_hear=True,
+            can_speak=granted,
+            squelch=squelch,
+            source="speaking_permission",
+        )
+        accepted_requests = self._accept_pending_raise_hands_for_agent(
+            conversation_id=conversation_id,
+            target_user_id=target_user.id,
+        ) if granted else []
+        payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "target_user_id": target_user.id,
+            "can_speak": granted,
+            "can_hear": membership.can_hear,
+            "squelch": squelch,
+            "agent_instruction": _agent_squelch_instruction(squelch=squelch),
+        }
+        self.broadcast_event("agent.speaking_permission.changed", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_speaking_permission_updated",
+                **payload,
+            },
+        )
+        return {
+            "conversation_id": conversation_id,
+            "target_user_id": target_user.id,
+            "can_hear": membership.can_hear,
+            "can_speak": granted,
+            "squelch": squelch,
+            "accepted_response_requests": [
+                serialize_agent_response_request(response_request)
+                for response_request in accepted_requests
+            ],
+        }
+
+    def _agent_conversation_membership_set(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_moderate_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        target_user = self._resolve_agent_user(params, required=True)
+        assert target_user is not None
+        can_hear = bool(params.get("can_hear", True))
+        current_squelch = self.backend.agent_conversation_membership_repository.get_squelch(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            default=DEFAULT_AGENT_SQUELCH,
+        )
+        squelch = _normalize_squelch(params.get("squelch"), default=current_squelch)
+        can_speak = bool(params.get("can_speak", False))
+        if not can_hear:
+            removed = self.backend.agent_conversation_membership_repository.remove(
+                node_id=conversation.tree_node_id,
+                user_id=target_user.id,
+            )
+            self._cancel_pending_raise_hands_for_agent(
+                conversation_id,
+                target_user_id=target_user.id,
+                reason="agent_membership_removed",
+            )
+            payload = {
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id,
+                "target_user_id": target_user.id,
+                "can_hear": False,
+                "can_speak": False,
+                "squelch": squelch,
+            }
+            self.broadcast_event("agent.conversation_membership.changed", payload)
+            self.broadcast_event(
+                "conversation.changed",
+                {
+                    "reason": "agent_membership_removed",
+                    **payload,
+                },
+            )
+            return {**payload, "removed": removed}
+
+        membership = self.backend.agent_conversation_membership_repository.set_membership(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            invited_by_user_id=self.backend.settings_service.get_current_user_id(),
+            can_hear=True,
+            can_speak=can_speak,
+            squelch=squelch,
+            room_instructions=str(params.get("room_instructions") or params.get("instructions") or ""),
+            source=_optional_str(params.get("source")) or "manual",
+        )
+        accepted_requests = self._accept_pending_raise_hands_for_agent(
+            conversation_id=conversation_id,
+            target_user_id=target_user.id,
+        ) if membership.can_speak else []
+        payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "target_user_id": target_user.id,
+            "can_hear": membership.can_hear,
+            "can_speak": membership.can_speak,
+            "squelch": membership.squelch,
+            "room_instructions": membership.room_instructions,
+            "source": membership.source,
+            "agent_instruction": _agent_squelch_instruction(squelch=membership.squelch),
+        }
+        self.broadcast_event("agent.conversation_membership.changed", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_membership_updated",
+                **payload,
+            },
+        )
+        return {
+            **payload,
+            "accepted_response_requests": [
+                serialize_agent_response_request(response_request)
+                for response_request in accepted_requests
+            ],
+        }
+
+    def _agent_response_request_list(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        requests = self.backend.agent_response_request_repository.list_by_conversation(
+            conversation_id,
+            statuses=set(_list_of_str(params.get("statuses"))) or None,
+            limit=_optional_int(params.get("limit")) or 100,
+        )
+        return {"response_requests": [serialize_agent_response_request(item) for item in requests]}
+
+    def _agent_raise_hand(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        registration = self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can raise a hand.")
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        if not self._agent_can_hear_conversation(registration, conversation_id):
+            raise PermissionError("Agent is not present in this conversation.")
+        status = "accepted" if self._agent_can_speak_in_conversation(registration, conversation_id) else "pending"
+        request = self._create_agent_response_request(
+            conversation_id=conversation_id,
+            target_user=user,
+            request_kind="raise_hand",
+            status=status,
+            cause_request_id=_optional_str(params.get("cause_request_id")),
+            cause_message_id=_optional_int(params.get("cause_message_id")),
+            requested_by_client_id=client_id,
+            reason=str(params.get("reason") or ""),
+            host_payload_json={},
+            request_id=_optional_str(params.get("request_id")),
+        )
+        event_name = "agent.response_requested" if status == "accepted" else "agent.hand_raised"
+        payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "response_request": serialize_agent_response_request(request),
+        }
+        if status == "accepted":
+            self._cancel_pending_raise_hands_for_agent(
+                conversation_id=conversation_id,
+                target_user_id=user.id,
+                except_request_id=request.id,
+                reason="agent_hand_unraised",
+            )
+            self._send_agent_response_request(request)
+            self.broadcast_event("agent.response_request.created", payload)
+        else:
+            self._cancel_pending_raise_hands_for_agent(
+                conversation_id=conversation_id,
+                target_user_id=user.id,
+                except_request_id=request.id,
+                reason="agent_hand_replaced",
+            )
+            self.broadcast_event(event_name, payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_response_request_created" if status == "accepted" else "agent_hand_raised",
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request_id": request.id,
+                "target_user_id": request.target_user_id,
+            },
+        )
+        return {"response_request": serialize_agent_response_request(request)}
+
+    def _agent_response_submit(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can submit agent responses.")
+        request_id = _require_str(params, "response_request_id")
+        response_request = self.backend.agent_response_request_repository.get(request_id)
+        if response_request is None:
+            raise LookupError(f"Agent response request {request_id} was not found")
+        if response_request.target_user_id is not None and response_request.target_user_id != user.id:
+            raise PermissionError("This response request belongs to a different agent.")
+        if response_request.status != "accepted":
+            raise PermissionError(f"Response request {request_id} is not accepted.")
+        self._require_session_can_access_conversation(client_id, response_request.conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {response_request.conversation_id} was not found")
+        text = _require_str(params, "text")
+        structured = {
+            "participant_kind": "agent",
+            "participant_role": "agent",
+            "participant_name": user.display_name or user.login_name,
+            "response_request_id": response_request.id,
+            "request_kind": response_request.request_kind,
+            "cause_request_id": response_request.cause_request_id,
+            "cause_message_id": response_request.cause_message_id,
+        }
+        message = self.backend.message_repository.create(
+            conversation_id=response_request.conversation_id,
+            role="agent",
+            content_markdown=text,
+            status="complete",
+            user_id=user.id,
+            content_structured_json=structured,
+        )
+        completed = self.backend.agent_response_request_repository.complete(
+            response_request.id,
+            response_message_id=message.id,
+        )
+        if completed.target_user_id is not None:
+            self._cancel_pending_raise_hands_for_agent(
+                conversation_id=completed.conversation_id,
+                target_user_id=completed.target_user_id,
+                except_request_id=completed.id,
+                reason="agent_hand_unraised",
+            )
+        self.backend.conversation_repository.touch(response_request.conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_message_submitted",
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "message_id": message.id,
+                "response_request_id": response_request.id,
+            },
+        )
+        self.broadcast_event(
+            "agent.response_completed",
+            {
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request": serialize_agent_response_request(completed),
+                "message": serialize_dataclass(message),
+            },
+        )
+        self._notify_agent_chat_message(
+            conversation_id=response_request.conversation_id,
+            message=message,
+            reason="agent_message_submitted",
+            cause_request_id=response_request.id,
+        )
+        return {
+            "response_request": serialize_agent_response_request(completed),
+            "message": serialize_dataclass(message),
+        }
+
+    def _require_agent_registration(self, client_id: str) -> AgentRegistration:
+        with self._agent_registrations_lock:
+            registration = self._agent_registrations.get(client_id)
+        if registration is None:
+            raise PermissionError("Agent connector is not registered.")
+        return registration
+
+    def _require_agent_connector_registration(self, client_id: str) -> AgentConnectorRegistration:
+        with self._agent_connectors_lock:
+            registration = self._agent_connectors.get(client_id)
+        if registration is None:
+            raise PermissionError("Agent connector is not registered.")
+        return registration
+
+    def _list_agent_registrations(self) -> list[AgentRegistration]:
+        with self._agent_registrations_lock:
+            return list(self._agent_registrations.values())
+
+    def _list_agent_registrations_for_snapshot(self, conversation_id: int) -> list[AgentRegistration]:
+        registrations: list[AgentRegistration] = []
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return []
+        memberships = self.backend.agent_conversation_membership_repository.list_by_node(
+            conversation.tree_node_id,
+            can_hear_only=True,
+        )
+        for registration in self._list_agent_registrations():
+            if not self._agent_registration_can_access_conversation(registration, conversation_id):
+                continue
+            if registration.user_id is None or registration.user_id not in memberships:
+                continue
+            membership = memberships[registration.user_id]
+            registrations.append(
+                replace(
+                    registration,
+                    can_speak=membership.can_speak,
+                    squelch=membership.squelch,
+                )
+            )
+        return sorted(
+            registrations,
+            key=lambda registration: (
+                registration.display_name.casefold(),
+                registration.login_name.casefold(),
+                registration.client_id,
+            ),
+        )
+
+    def _require_session_can_access_conversation(self, client_id: str, conversation_id: int) -> None:
+        session = self._require_client_session(client_id)
+        if not self._session_can_access_conversation(session, conversation_id):
+            raise PermissionError(f"Current session cannot access conversation {conversation_id}.")
+
+    def _require_session_can_moderate_conversation(self, client_id: str, conversation_id: int) -> None:
+        session = self._require_client_session(client_id)
+        if not self._session_can_moderate_conversation(session, conversation_id):
+            raise PermissionError(f"Current session cannot moderate conversation {conversation_id}.")
+
+    def _agent_can_speak_in_conversation(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> bool:
+        if registration.user_id is None:
+            return False
+        node_id = self._node_id_for_conversation(conversation_id)
+        if node_id is None:
+            return False
+        return self.backend.agent_conversation_membership_repository.can_speak(
+            node_id=node_id,
+            user_id=registration.user_id,
+        )
+
+    def _agent_squelch_for_conversation(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> float:
+        if registration.user_id is None:
+            return DEFAULT_AGENT_SQUELCH
+        node_id = self._node_id_for_conversation(conversation_id)
+        if node_id is None:
+            return DEFAULT_AGENT_SQUELCH
+        return self.backend.agent_conversation_membership_repository.get_squelch(
+            node_id=node_id,
+            user_id=registration.user_id,
+            default=DEFAULT_AGENT_SQUELCH,
+        )
+
+    def _agent_can_hear_conversation(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> bool:
+        if registration.user_id is None:
+            return False
+        node_id = self._node_id_for_conversation(conversation_id)
+        if node_id is None:
+            return False
+        return self.backend.agent_conversation_membership_repository.can_hear(
+            node_id=node_id,
+            user_id=registration.user_id,
+        )
+
+    def _agent_speaking_context_payload(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> dict[str, object]:
+        can_speak = self._agent_can_speak_in_conversation(registration, conversation_id)
+        squelch = self._agent_squelch_for_conversation(registration, conversation_id)
+        return {
+            "can_speak": can_speak,
+            "squelch": squelch,
+            "instruction": _agent_squelch_instruction(squelch=squelch),
+        }
+
+    def _agent_registration_can_access_conversation(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> bool:
+        return self._session_can_access_conversation(
+            self._get_client_session(registration.client_id),
+            conversation_id,
+        )
+
+    def _node_id_for_conversation(self, conversation_id: int) -> int | None:
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return None
+        return int(conversation.tree_node_id)
+
+    def _resolve_agent_user(self, params: dict[str, object], *, required: bool) -> User | None:
+        target_user: User | None = None
+        target_user_id = _optional_int(params.get("target_user_id"))
+        if target_user_id is not None:
+            target_user = self.backend.user_repository.get(target_user_id)
+            if target_user is None:
+                raise LookupError(f"Agent user {target_user_id} was not found")
+        target_login_name = _optional_str(params.get("target_login_name"))
+        if target_user is None and target_login_name:
+            target_user = self.backend.user_repository.get_by_login_name(target_login_name)
+            if target_user is None:
+                raise LookupError(f"Agent user {target_login_name!r} was not found")
+        if target_user is None:
+            if required:
+                raise ValueError("Agent response request requires target_user_id or target_login_name.")
+            return None
+        if target_user.disabled or target_user.role != "agent":
+            raise PermissionError("Agent response request target must be an enabled role=agent user.")
+        return target_user
+
+    def _require_agent_response_request(self, params: dict[str, object]) -> AgentResponseRequest:
+        request_id = _optional_str(params.get("response_request_id")) or _optional_str(params.get("request_id"))
+        if not request_id:
+            raise ValueError("Agent response request id is required.")
+        response_request = self.backend.agent_response_request_repository.get(request_id)
+        if response_request is None:
+            raise LookupError(f"Agent response request {request_id} was not found")
+        return response_request
+
+    def _accept_pending_raise_hands_for_agent(
+        self,
+        *,
+        conversation_id: int,
+        target_user_id: int,
+    ) -> list[AgentResponseRequest]:
+        accepted_requests: list[AgentResponseRequest] = []
+        pending_requests = [
+            response_request
+            for response_request in self.backend.agent_response_request_repository.list_by_conversation(
+                conversation_id,
+                statuses={"pending"},
+                limit=100,
+            )
+            if response_request.request_kind == "raise_hand" and response_request.target_user_id == target_user_id
+        ]
+        if not pending_requests:
+            return []
+        response_request = pending_requests[0]
+        accepted = self.backend.agent_response_request_repository.accept(response_request.id)
+        self._cancel_pending_raise_hands_for_agent(
+            conversation_id,
+            target_user_id=target_user_id,
+            except_request_id=accepted.id,
+            reason="agent_hand_unraised",
+        )
+        self._send_agent_response_request(accepted)
+        self._broadcast_agent_response_request_update(
+            accepted,
+            reason="agent_response_request_accepted",
+        )
+        accepted_requests.append(accepted)
+        return accepted_requests
+
+    def _cancel_pending_raise_hands_for_agent(
+        self,
+        conversation_id: int,
+        *,
+        target_user_id: int,
+        except_request_id: str | None = None,
+        reason: str,
+    ) -> list[AgentResponseRequest]:
+        cancelled = self.backend.agent_response_request_repository.cancel_pending_raise_hands_for_agent(
+            conversation_id=conversation_id,
+            target_user_id=target_user_id,
+            except_request_id=except_request_id,
+        )
+        for response_request in cancelled:
+            self._broadcast_agent_response_request_update(response_request, reason=reason)
+        return cancelled
+
+    def _create_agent_response_request(
+        self,
+        *,
+        conversation_id: int,
+        target_user: User | None,
+        request_kind: str,
+        status: str,
+        cause_request_id: str | None,
+        cause_message_id: int | None,
+        requested_by_client_id: str | None,
+        reason: str,
+        host_payload_json: dict[str, object],
+        request_id: str | None,
+    ) -> AgentResponseRequest:
+        return self.backend.agent_response_request_repository.create(
+            request_id=request_id or f"agentreq_{uuid.uuid4().hex}",
+            conversation_id=conversation_id,
+            target_user_id=target_user.id if target_user is not None else None,
+            target_login_name=target_user.login_name if target_user is not None else "",
+            target_display_name=target_user.display_name if target_user is not None else "",
+            request_kind=request_kind,
+            status=status,
+            cause_request_id=cause_request_id,
+            cause_message_id=cause_message_id,
+            requested_by_user_id=self.backend.settings_service.get_current_user_id(),
+            requested_by_client_id=requested_by_client_id,
+            reason=reason,
+            host_payload_json=host_payload_json,
+        )
+
+    def _broadcast_agent_response_request_update(
+        self,
+        response_request: AgentResponseRequest,
+        *,
+        reason: str,
+    ) -> None:
+        conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
+        payload = {
+            "conversation_id": response_request.conversation_id,
+            "node_id": conversation.tree_node_id if conversation is not None else None,
+            "response_request": serialize_agent_response_request(response_request),
+        }
+        self.broadcast_event("agent.response_request.updated", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": reason,
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id if conversation is not None else None,
+                "response_request_id": response_request.id,
+                "target_user_id": response_request.target_user_id,
+            },
+        )
+
+    def _send_agent_response_request(self, request: AgentResponseRequest) -> list[str]:
+        conversation = self.backend.conversation_service.get_conversation(request.conversation_id)
+        if conversation is None:
+            return []
+        payload = {
+            "conversation_id": request.conversation_id,
+            "node_id": conversation.tree_node_id,
+            "response_request": serialize_agent_response_request(request, include_host_payload=True),
+        }
+        sent_client_ids: list[str] = []
+        for registration in self._list_agent_registrations():
+            if request.target_user_id is not None and registration.user_id != request.target_user_id:
+                continue
+            if (
+                request.target_user_id is None
+                and request.target_login_name
+                and registration.login_name != request.target_login_name
+            ):
+                continue
+            if not self._agent_registration_can_access_conversation(registration, request.conversation_id):
+                continue
+            speaking_context = self._agent_speaking_context_payload(registration, request.conversation_id)
+            agent_payload = {
+                **payload,
+                "agent_speaking": speaking_context,
+                "agent_instruction": speaking_context["instruction"],
+            }
+            self.send_event(registration.client_id, "agent.response_requested", agent_payload)
+            sent_client_ids.append(registration.client_id)
+        return sent_client_ids
+
+    def _notify_agent_chat_message(
+        self,
+        *,
+        conversation_id: int,
+        message: Message,
+        reason: str,
+        cause_request_id: str | None = None,
+    ) -> None:
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        payload: dict[str, object] = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id if conversation is not None else None,
+            "message": serialize_dataclass(message),
+            "reason": reason,
+        }
+        if cause_request_id:
+            payload["cause_request_id"] = cause_request_id
+        for registration in self._list_agent_registrations():
+            if not self._agent_registration_can_access_conversation(registration, conversation_id):
+                continue
+            if not self._agent_can_hear_conversation(registration, conversation_id):
+                continue
+            speaking_context = self._agent_speaking_context_payload(registration, conversation_id)
+            agent_payload = {
+                **payload,
+                "agent_speaking": speaking_context,
+                "agent_instruction": speaking_context["instruction"],
+            }
+            self.send_event(registration.client_id, "chat.message", agent_payload)
+
     def _tool_create_request(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
@@ -1916,6 +3402,11 @@ class WorkspaceJSONServer:
                 "user_message_id": prepared.user_message.id,
             },
         )
+        self._notify_agent_chat_message(
+            conversation_id=conversation_id,
+            message=prepared.user_message,
+            reason="user_message",
+        )
 
         worker = threading.Thread(
             target=self._run_chat_stream,
@@ -1947,6 +3438,11 @@ class WorkspaceJSONServer:
                 "node_id": titled_conversation.tree_node_id,
                 "user_message_id": user_message.id,
             },
+        )
+        self._notify_agent_chat_message(
+            conversation_id=conversation_id,
+            message=user_message,
+            reason="message_appended",
         )
         return {
             "conversation_id": conversation_id,
@@ -3785,6 +5281,11 @@ class WorkspaceJSONServer:
                 "conversation.changed",
                 {"reason": "chat_completed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
             )
+            self._notify_agent_chat_message(
+                conversation_id=stream.conversation_id,
+                message=message,
+                reason="chat_completed",
+            )
         except UserCancelledError:
             if pending_delta:
                 self._flush_chat_delta(stream, pending_delta)
@@ -3811,6 +5312,11 @@ class WorkspaceJSONServer:
             self.broadcast_event(
                 "conversation.changed",
                 {"reason": "chat_cancelled", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
+            )
+            self._notify_agent_chat_message(
+                conversation_id=stream.conversation_id,
+                message=message,
+                reason="chat_cancelled",
             )
         except Exception as exc:
             if pending_delta:
@@ -3839,6 +5345,11 @@ class WorkspaceJSONServer:
                     "conversation.changed",
                     {"reason": "chat_completed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
                 )
+                self._notify_agent_chat_message(
+                    conversation_id=stream.conversation_id,
+                    message=message,
+                    reason="chat_completed",
+                )
                 return
             message = self.backend.chat_session_service.mark_assistant_error(
                 stream.conversation_id,
@@ -3864,6 +5375,11 @@ class WorkspaceJSONServer:
             self.broadcast_event(
                 "conversation.changed",
                 {"reason": "chat_failed", "conversation_id": stream.conversation_id, "node_id": tree_node_id},
+            )
+            self._notify_agent_chat_message(
+                conversation_id=stream.conversation_id,
+                message=message,
+                reason="chat_failed",
             )
         finally:
             self._finish_stream(stream)
@@ -4500,10 +6016,163 @@ def _resolve_upload_destination(*, path: str | None, filename: str | None) -> st
     raise ValueError("conversation.upload_file requires either path or filename.")
 
 
+def _require_non_negative_int(params: dict[str, object], name: str) -> int:
+    value = params.get(name)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer.")
+    parsed = _require_int(params, name)
+    if parsed < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return parsed
+
+
+def _optional_non_negative_int(value: object, *, name: str) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer.")
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return parsed
+
+
+def _interface_upload_requested_chunk_size(value: object) -> int:
+    requested = _optional_positive_int(value, name="requested_chunk_size")
+    if requested is None:
+        return DEFAULT_INTERFACE_UPLOAD_CHUNK_BYTES
+    return min(requested, MAX_INTERFACE_UPLOAD_CHUNK_BYTES)
+
+
+def _interface_upload_begin_params(params: dict[str, object]) -> dict[str, object]:
+    size_bytes = _require_non_negative_int(params, "size_bytes")
+    if size_bytes > MAX_INTERFACE_UPLOAD_BYTES:
+        raise ValueError(
+            f"Interface upload exceeds backend limit of {MAX_INTERFACE_UPLOAD_BYTES} bytes."
+        )
+    result: dict[str, object] = {
+        "field_id": _require_str(params, "field_id"),
+        "filename": _require_str(params, "filename"),
+        "size_bytes": size_bytes,
+        "requested_chunk_size": _interface_upload_requested_chunk_size(
+            params.get("requested_chunk_size")
+        ),
+    }
+    content_type = _optional_str(params.get("content_type"))
+    if content_type:
+        result["content_type"] = content_type
+    base_state_token = _optional_str(params.get("base_state_token"))
+    if base_state_token:
+        result["base_state_token"] = base_state_token
+    client_upload_id = _optional_str(params.get("client_upload_id"))
+    if client_upload_id:
+        result["client_upload_id"] = client_upload_id
+    last_modified_ms = _optional_non_negative_int(
+        params.get("last_modified_ms"),
+        name="last_modified_ms",
+    )
+    if last_modified_ms is not None:
+        result["last_modified_ms"] = last_modified_ms
+    return result
+
+
+def _interface_upload_chunk_params(params: dict[str, object]) -> dict[str, object]:
+    data_base64 = _require_str(params, "data_base64")
+    try:
+        decoded = base64.b64decode(data_base64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error) as exc:
+        raise ValueError("workspace.upload_interface_file_chunk requires valid base64 data.") from exc
+    decoded_length = len(decoded)
+    if decoded_length <= 0:
+        raise ValueError("workspace.upload_interface_file_chunk requires a non-empty chunk.")
+    if decoded_length > MAX_INTERFACE_UPLOAD_CHUNK_BYTES:
+        raise ValueError(
+            f"Interface upload chunks must be at most {MAX_INTERFACE_UPLOAD_CHUNK_BYTES} bytes."
+        )
+    declared_length = _optional_non_negative_int(
+        params.get("chunk_byte_length"),
+        name="chunk_byte_length",
+    )
+    if declared_length is not None and declared_length != decoded_length:
+        raise ValueError("chunk_byte_length does not match decoded base64 data length.")
+    return {
+        "field_id": _require_str(params, "field_id"),
+        "upload_id": _require_str(params, "upload_id"),
+        "offset": _require_non_negative_int(params, "offset"),
+        "sequence": _require_non_negative_int(params, "sequence"),
+        "data_base64": data_base64,
+        "chunk_byte_length": decoded_length,
+    }
+
+
+def _interface_upload_finish_params(params: dict[str, object]) -> dict[str, object]:
+    total_bytes = _require_non_negative_int(params, "total_bytes")
+    if total_bytes > MAX_INTERFACE_UPLOAD_BYTES:
+        raise ValueError(
+            f"Interface upload exceeds backend limit of {MAX_INTERFACE_UPLOAD_BYTES} bytes."
+        )
+    result: dict[str, object] = {
+        "field_id": _require_str(params, "field_id"),
+        "upload_id": _require_str(params, "upload_id"),
+        "total_bytes": total_bytes,
+    }
+    base_state_token = _optional_str(params.get("base_state_token"))
+    if base_state_token:
+        result["base_state_token"] = base_state_token
+    return result
+
+
+def _interface_upload_cancel_params(params: dict[str, object]) -> dict[str, object]:
+    result: dict[str, object] = {
+        "field_id": _require_str(params, "field_id"),
+        "upload_id": _require_str(params, "upload_id"),
+    }
+    reason = _optional_str(params.get("reason"))
+    if reason:
+        result["reason"] = reason
+    return result
+
+
 def _optional_float(value: object) -> float | None:
     if value in {None, ""}:
         return None
     return float(value)
+
+
+def _normalize_squelch(value: object, *, default: float = DEFAULT_AGENT_SQUELCH) -> float:
+    if value is None or value == "":
+        parsed = float(default)
+    else:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            parsed = float(default)
+    if parsed != parsed:
+        parsed = float(default)
+    if parsed < 0.0:
+        return 0.0
+    if parsed > 1.0:
+        return 1.0
+    return parsed
+
+
+def _agent_squelch_instruction(*, squelch: float) -> str:
+    threshold = _normalize_squelch(squelch)
+    return (
+        f"Conversation squelch threshold: {threshold:.2f}. "
+        "For unsolicited turns, estimate your response value from 0.0 to 1.0. "
+        "If the value is greater than or equal to the threshold, call agent.raise_hand; otherwise stay quiet. "
+        "If you receive an explicit agent.response_requested event, respond normally."
+    )
+
+
+def _host_payload_param(params: dict[str, object]) -> dict[str, object]:
+    value = params.get("host_payload_json")
+    if value is None:
+        value = params.get("host_payload")
+    if value is None:
+        value = params.get("agent_host_payload")
+    return dict(value) if isinstance(value, dict) else {}
 
 
 def _require_dict(params: dict[str, object], name: str) -> dict[str, object]:
@@ -4532,6 +6201,73 @@ def _list_of_str(value: object) -> list[str]:
         if text:
             result.append(text)
     return result
+
+
+def _list_of_dict(value: object) -> list[dict[str, object]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Expected a list of objects.")
+    result: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("Expected a list of objects.")
+        result.append(dict(item))
+    return result
+
+
+def _connector_id_from_login(value: object) -> str:
+    normalized = normalize_login_name(str(value or ""))
+    normalized = re.sub(r"[^a-z0-9_.-]+", "-", normalized).strip("-")
+    if not normalized:
+        raise ValueError("Connector login name is required.")
+    return normalized
+
+
+def _connector_mount_node_id(connector_id: str) -> str:
+    return f"{CONNECTOR_NODE_PREFIX}{connector_id}"
+
+
+def _connector_node_id(connector_id: str, local_node_id: object) -> str:
+    local_text = str(local_node_id or "").strip().strip("/")
+    mount_id = _connector_mount_node_id(connector_id)
+    if not local_text:
+        return mount_id
+    if local_text == mount_id or local_text.startswith(f"{mount_id}/"):
+        return local_text
+    return f"{mount_id}/{local_text}"
+
+
+def _parse_connector_node_id(value: object) -> tuple[str, str] | None:
+    text = str(value or "").strip()
+    if not text.startswith(CONNECTOR_NODE_PREFIX) and "/" in text:
+        _authority, local_text = text.split("/", 1)
+        text = local_text.strip()
+    if not text.startswith(CONNECTOR_NODE_PREFIX):
+        return None
+    suffix = text[len(CONNECTOR_NODE_PREFIX):].strip("/")
+    if not suffix:
+        return None
+    connector_id, separator, local_node_id = suffix.partition("/")
+    if not connector_id:
+        return None
+    return connector_id, local_node_id if separator else ""
+
+
+def _qualify_connector_payload(
+    payload: dict[str, object],
+    *,
+    connector_id: str,
+    node_authority: str | None = None,
+) -> dict[str, object]:
+    normalized = dict(payload or {})
+    if normalized.get("node_id") is not None:
+        normalized["node_id"] = _connector_node_id(connector_id, normalized.get("node_id"))
+        normalized["node_id"] = qualify_node_id(normalized["node_id"], authority=node_authority)
+    if normalized.get("current_node_id") is not None:
+        normalized["current_node_id"] = _connector_node_id(connector_id, normalized.get("current_node_id"))
+        normalized["current_node_id"] = qualify_node_id(normalized["current_node_id"], authority=node_authority)
+    return normalized
 
 
 def _coerce_bool(value: object) -> bool:

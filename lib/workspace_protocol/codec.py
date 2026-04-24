@@ -22,6 +22,8 @@ from .contracts import (
 from .entities import (
     Agent,
     AgentInstance,
+    AgentRegistration,
+    AgentResponseRequest,
     CategorySettings,
     Conversation,
     ConversationSummary,
@@ -121,7 +123,16 @@ def serialize_conversation_snapshot(
         "summary": serialize_dataclass(snapshot.summary) if snapshot.summary is not None else None,
         "agents": [serialize_agent(agent) for agent in snapshot.agents],
         "agent_instances": [serialize_agent_instance(agent_instance) for agent_instance in snapshot.agent_instances],
+        "agent_registrations": [
+            serialize_agent_registration(registration)
+            for registration in snapshot.agent_registrations
+        ],
+        "agent_response_requests": [
+            serialize_agent_response_request(response_request)
+            for response_request in snapshot.agent_response_requests
+        ],
         "executors": [serialize_executor_registration(executor) for executor in snapshot.executors],
+        "can_moderate": snapshot.can_moderate,
         "effective_config": serialize_effective_config(snapshot.effective_config),
         "token_usage": serialize_token_usage(snapshot.token_usage),
         "state_token": snapshot.state_token,
@@ -169,6 +180,21 @@ def serialize_agent(agent: Agent) -> dict[str, object]:
 
 def serialize_agent_instance(agent_instance: AgentInstance) -> dict[str, object]:
     return serialize_dataclass(agent_instance)
+
+
+def serialize_agent_registration(registration: AgentRegistration) -> dict[str, object]:
+    return serialize_dataclass(registration)
+
+
+def serialize_agent_response_request(
+    response_request: AgentResponseRequest,
+    *,
+    include_host_payload: bool = False,
+) -> dict[str, object]:
+    payload = serialize_dataclass(response_request)
+    if not include_host_payload:
+        payload.pop("host_payload_json", None)
+    return payload
 
 
 def serialize_move_targets(
@@ -233,10 +259,46 @@ def agent_instance_from_dict(data: dict[str, object]) -> AgentInstance:
     return AgentInstance(**data)
 
 
+def agent_registration_from_dict(data: dict[str, object]) -> AgentRegistration:
+    payload = dict(data)
+    payload.setdefault("user_id", None)
+    payload.setdefault("login_name", "")
+    payload.setdefault("display_name", "")
+    payload.setdefault("can_speak", False)
+    payload.setdefault("squelch", 0.5)
+    payload.setdefault("supported_response_modes", [])
+    payload.setdefault("registered_at", "")
+    payload.setdefault("last_heartbeat_at", "")
+    return AgentRegistration(**payload)
+
+
+def agent_response_request_from_dict(data: dict[str, object]) -> AgentResponseRequest:
+    payload = dict(data)
+    payload.setdefault("target_user_id", None)
+    payload.setdefault("target_login_name", "")
+    payload.setdefault("target_display_name", "")
+    payload.setdefault("request_kind", "direct")
+    payload.setdefault("status", "pending")
+    payload.setdefault("cause_request_id", None)
+    payload.setdefault("cause_message_id", None)
+    payload.setdefault("requested_by_user_id", None)
+    payload.setdefault("requested_by_client_id", None)
+    payload.setdefault("response_message_id", None)
+    payload.setdefault("reason", "")
+    payload.setdefault("host_payload_json", {})
+    payload.setdefault("created_at", "")
+    payload.setdefault("updated_at", "")
+    return AgentResponseRequest(**payload)
+
+
 def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
     payload = dict(data)
     payload.setdefault("stable_id", "")
     payload.setdefault("access_group_id", None)
+    node_type = str(payload.get("node_type") or "")
+    payload.setdefault("can_have_children", node_type in {"project", "category", "conversation", "remote_alias"})
+    payload.setdefault("can_have_messages", node_type == "conversation")
+    payload.setdefault("is_conversation", node_type == "conversation")
     payload["remote_alias"] = remote_alias_from_dict(payload.get("remote_alias"))
     payload["local_alias"] = local_alias_from_dict(payload.get("local_alias"))
     return TreeNode(**payload)
@@ -263,6 +325,7 @@ def conversation_summary_from_dict(data: dict[str, object]) -> ConversationSumma
 def message_from_dict(data: dict[str, object]) -> Message:
     payload = dict(data)
     payload.setdefault("user_id", None)
+    payload.setdefault("node_id", None)
     return Message(**payload)
 
 
@@ -383,7 +446,13 @@ def conversation_snapshot_from_dict(data: dict[str, object]) -> ConversationSnap
         token_usage=conversation_token_usage_summary_from_dict(dict(data.get("token_usage", {}))),
         agents=[agent_from_dict(item) for item in data.get("agents", [])],
         agent_instances=[agent_instance_from_dict(item) for item in data.get("agent_instances", [])],
+        agent_registrations=[agent_registration_from_dict(item) for item in data.get("agent_registrations", [])],
+        agent_response_requests=[
+            agent_response_request_from_dict(item)
+            for item in data.get("agent_response_requests", [])
+        ],
         executors=[executor_registration_from_dict(item) for item in data.get("executors", [])],
+        can_moderate=bool(data.get("can_moderate", False)),
         state_token=str(data.get("state_token") or ""),
         global_state_token=str(data.get("global_state_token") or ""),
     )
@@ -406,6 +475,8 @@ __all__ = [
     "agent_consult_result_from_dict",
     "agent_from_dict",
     "agent_instance_from_dict",
+    "agent_registration_from_dict",
+    "agent_response_request_from_dict",
     "agent_token_usage_summary_from_dict",
     "category_settings_from_dict",
     "category_summary_from_dict",
@@ -423,6 +494,8 @@ __all__ = [
     "remote_alias_from_dict",
     "serialize_agent",
     "serialize_agent_instance",
+    "serialize_agent_registration",
+    "serialize_agent_response_request",
     "serialize_category_settings",
     "serialize_category_summary",
     "serialize_conversation",

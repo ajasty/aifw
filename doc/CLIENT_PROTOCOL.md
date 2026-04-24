@@ -54,10 +54,15 @@ Workspace-wide defaults, historically called global defaults in parts of the
 protocol, are stored on the hidden `top` project and then inherited through
 categories and conversations.
 
-Connectors are out-of-process backends that speak the same tree protocol. A
-local `remote_alias` node is a read-only graft point to a connector or another
-backend; local permissions control visibility of the graft point, and the remote
-backend controls access below it.
+Remote backends are peer workspace backends that speak the same tree protocol.
+A local `remote_alias` node is a read-only graft point to a remote backend;
+local permissions control visibility of the graft point, and the remote backend
+controls access below it. The target model is that UI clients resolve the alias
+and connect to the remote backend directly.
+
+Connectors are the reverse direction: an external process, service, or embedded
+device dials in to the main backend, registers nodes/capabilities, receives
+backend-routed requests over that session, and replies with JSON.
 
 Executor-advertised tools are conversation-scoped and automatic. Known executor
 tools are exposed whenever at least one matching executor is currently
@@ -121,7 +126,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `10`
+- Current protocol version: `12`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -140,7 +145,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=10`
+- `ws://127.0.0.1:8765/ws?protocol_version=12`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -168,13 +173,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":9}
+{"protocol_version":12}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":9}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":12}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -185,7 +190,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 9,
+    "protocol_version": 12,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -206,11 +211,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=9` implicitly creates a client session, and the first text
+`/ws?protocol_version=12` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":9}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":12}}
 ```
 
 Important behavior:
@@ -246,6 +251,28 @@ Version rules:
 The backend returns `protocol_version` in `GET /healthz`, `POST /session/open`,
 `server.ready`, `auth.status`, and `auth.login` so clients can display useful
 diagnostics.
+
+## Connector Protocol
+
+Dial-in workspace connectors use the same transports, envelopes, authentication
+flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
+separate connector-only protocol version.
+
+Current connector protocol version: `12`
+
+Connector startup flow:
+
+1. Open a session with `{"protocol_version": 12}` or connect to
+   `/ws?protocol_version=12`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 12`.
+3. Register the connector with `connector.register`.
+4. Receive backend-routed `connector.request` events on the same session.
+5. Answer each routed request with `connector.reply`.
+
+Connector-visible request, response, or event shape changes require the same
+version bump as UI-visible backend changes: increment
+`WORKSPACE_PROTOCOL_VERSION`, update this document, and update in-repo connector
+clients in the same change.
 
 ## Message Envelopes
 
@@ -543,6 +570,9 @@ authorized on both backend instances.
 `role` is one of:
 
 - `admin`
+- `agent`
+- `agent_connector`
+- `connector`
 - `executor`
 - `guest`
 - `user`
@@ -1039,14 +1069,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":9}
+{"protocol_version":12}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 9,
+  "protocol_version": 12,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1085,7 +1115,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 9,
+  "protocol_version": 12,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1095,7 +1125,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 9,
+  "protocol_version": 12,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1125,7 +1155,8 @@ Notes:
 - the backend is authoritative for `display_name` and `user_role`
 - on SQLite with `sqlite_allow_all_logins`, `password` may be blank and an
   unknown login name may be auto-created
-- normal authenticated roles are `admin`, `user`, and `executor`
+- normal human authenticated roles are `admin` and `user`; service roles are
+  `agent`, `agent_connector`, `connector`, and `executor`
 
 ### `auth.logout`
 
@@ -1231,6 +1262,139 @@ Result:
 {
   "client_id": "executor-client-id",
   "released_tool_request_ids": [12]
+}
+```
+
+### `connector.register`
+
+Registers the current authenticated session as a dial-in workspace connector.
+The session must already have passed the shared backend protocol-version
+handshake and must be logged in as a `connector` or `admin` account.
+
+Params:
+
+```json
+{
+  "name": "Lab Device",
+  "mount_title": "Lab Device",
+  "root_child_count": 3,
+  "supported_methods": [
+    "workspace.list",
+    "workspace.read_file",
+    "workspace.read_interface",
+    "workspace.read_interface_updates",
+    "workspace.update_interface",
+    "workspace.invoke_interface_action"
+  ],
+  "metadata_json": {
+    "device_model": "sensor-hub-v1"
+  }
+}
+```
+
+Result:
+
+```json
+{
+  "client_id": "connector-client-id",
+  "connector": {
+    "client_id": "connector-client-id",
+    "user_id": 7,
+    "login_name": "lab-device",
+    "display_name": "Lab Device",
+    "name": "Lab Device",
+    "mount_node_id": "connector:lab-device",
+    "mount_title": "Lab Device",
+    "root_child_count": 3,
+    "supported_methods": ["workspace.list", "workspace.read_interface"],
+    "metadata_json": {
+      "connector": "Lab Device",
+      "live_connector": true,
+      "read_only": true
+    },
+    "registered_at": "...",
+    "last_heartbeat_at": "..."
+  }
+}
+```
+
+### `connector.heartbeat`
+
+Refreshes connector liveness and may update lightweight registration metadata.
+
+Params:
+
+```json
+{
+  "root_child_count": 4,
+  "supported_methods": ["workspace.list", "workspace.read_interface"],
+  "mount_title": "Lab Device"
+}
+```
+
+Result:
+
+```json
+{
+  "connector": {
+    "...": "same shape as connector.register result connector"
+  }
+}
+```
+
+### `connector.unregister`
+
+Removes the live connector registration for the current session and fails any
+pending backend-routed connector requests for that session.
+
+Result:
+
+```json
+{
+  "client_id": "connector-client-id",
+  "unregistered": true
+}
+```
+
+### `connector.reply`
+
+Answers one `connector.request` event delivered by the backend. The connector
+must reply on the same session that received the request.
+
+Success params:
+
+```json
+{
+  "request_id": "req-123",
+  "ok": true,
+  "result": {
+    "node_id": "config/network",
+    "state_json": {
+      "values": {
+        "ssid": "lab-ap"
+      }
+    },
+    "state_token": "s1"
+  }
+}
+```
+
+Error params:
+
+```json
+{
+  "request_id": "req-123",
+  "ok": false,
+  "error": "Device is busy"
+}
+```
+
+Result:
+
+```json
+{
+  "request_id": "req-123",
+  "accepted": true
 }
 ```
 
@@ -1481,16 +1645,18 @@ Result:
 }
 ```
 
-The backend returns the remote endpoint. Local clients may also ask the main
-backend to browse or read mounted remote nodes through `workspace.list_node_children`
-and `workspace.read_file`; those methods route by NodeRef authority.
+The backend returns the remote endpoint. Remote backend nodes use absolute
+NodeRefs such as `127.0.0.1:9100/src/app.py` and route by NodeRef authority.
+Dial-in connector nodes use live IDs such as `connector:lab-device/config/network`
+and route through the connector's registered backend session.
 
 ### `workspace.list_node_children`
 
-Returns direct children for a local container or mounted remote container.
-Remote children keep their remote `host:port/node_id` identity and are not
-written into the local SQL database. Clients can call this repeatedly to refresh
-a mounted folder.
+Returns direct children for a local container, mounted remote-backend
+container, or live connector container. Remote backend children keep their
+`host:port/node_id` identity; live connector children keep their
+`connector:<connector-id>/<node_id>` identity. These children are not written
+into the local SQL database.
 
 Params:
 
@@ -1508,9 +1674,10 @@ Result:
 
 ### `workspace.read_file`
 
-Reads a read-only `file` node produced by a connector. The main backend routes
-absolute remote NodeRefs to the mounted connector after checking that the
-remote node is under a visible `remote_alias`.
+Reads a read-only `file` node produced by a mounted remote backend or live
+connector. Absolute remote NodeRefs route to the remote backend after checking
+that the node is under a visible `remote_alias`; live connector IDs route over
+the registered connector session.
 
 Params:
 
@@ -1530,6 +1697,125 @@ Result:
   "content": "print('hello')\n",
   "truncated": false,
   "read_only": true
+}
+```
+
+### `workspace.read_interface`
+
+Reads a connector-backed `interface` node. The connector owns both the
+descriptor JSON and the live state JSON.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network"
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "title": "Network Panel",
+  "path": "panel / network",
+  "descriptor_json": {
+    "fields": [
+      {"id": "ssid", "widget": "text", "label": "SSID"},
+      {"id": "dhcp", "widget": "checkbox", "label": "Use DHCP"}
+    ],
+    "actions": [
+      {"id": "apply", "label": "Apply", "style": "primary"}
+    ]
+  },
+  "state_json": {
+    "values": {"ssid": "lab-ap", "dhcp": true}
+  },
+  "state_token": "s1",
+  "read_only": false
+}
+```
+
+### `workspace.read_interface_updates`
+
+Long-polls incremental updates for a connector-backed `interface` node. The UI
+can merge `changes` into the current `state_json` without reloading the whole
+descriptor.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "since_state_token": "s1",
+  "timeout_seconds": 20
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "changes": [
+    {"field_id": "ssid", "value": "lab-ap-2"}
+  ],
+  "state_token": "s2"
+}
+```
+
+### `workspace.update_interface`
+
+Sends only changed fields back to a connector-backed `interface` node.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "base_state_token": "s2",
+  "client_mutation_id": "interface-7",
+  "changes": [
+    {"field_id": "ssid", "value": "lab-ap-3"}
+  ]
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "changes": [
+    {"field_id": "ssid", "value": "lab-ap-3"}
+  ],
+  "state_token": "s3"
+}
+```
+
+### `workspace.invoke_interface_action`
+
+Invokes a scripted action exposed by a connector-backed `interface` node.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "action_id": "apply",
+  "arguments_json": {},
+  "base_state_token": "s3"
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "action_result_json": {"ok": true},
+  "state_token": "s4"
 }
 ```
 
@@ -2729,13 +3015,32 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=9`.
+server after connecting to `/ws?protocol_version=12`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":9}
+{"client_id":"server-generated-id","protocol_version":12}
 ```
+
+### `connector.request`
+
+Delivered only to registered connector sessions. It asks the connector to handle
+a workspace request for one of its registered nodes.
+
+Data:
+
+```json
+{
+  "request_id": "req-123",
+  "method": "workspace.read_interface",
+  "params": {
+    "node_id": "config/network"
+  }
+}
+```
+
+The connector must answer with `connector.reply` on the same backend session.
 
 ### `settings.changed`
 
@@ -3240,7 +3545,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":9}`
+1. `POST /session/open` with `{"protocol_version":12}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -3249,7 +3554,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=9`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=12`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

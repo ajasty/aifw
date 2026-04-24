@@ -5,11 +5,13 @@ from typing import Any, Literal
 
 
 ToolRequestStatus = Literal["pending", "claimed", "complete", "error", "timed_out", "cancelled"]
-MessageRole = Literal["system", "user", "assistant", "tool"]
+AgentResponseRequestStatus = Literal["pending", "accepted", "declined", "completed", "expired", "cancelled"]
+AgentResponseRequestKind = Literal["direct", "raise_hand", "default_invite", "system"]
+MessageRole = Literal["system", "user", "agent", "assistant", "tool"]
 MessageStatus = Literal["complete", "streaming", "error"]
-NodeType = Literal["project", "category", "conversation", "remote_alias", "file"]
+NodeType = Literal["project", "category", "conversation", "remote_alias", "file", "interface"]
 NodeId = int | str
-UserRole = Literal["admin", "executor", "guest", "user"]
+UserRole = Literal["admin", "agent", "agent_connector", "connector", "executor", "guest", "user"]
 ConversationSummaryStatus = Literal["complete", "error"]
 
 
@@ -41,6 +43,7 @@ class User:
     disabled: bool
     created_at: str
     updated_at: str
+    is_agent: bool = False
 
 
 @dataclass(slots=True)
@@ -79,6 +82,53 @@ class ExecutorRegistration:
     supported_tools: list[str] = field(default_factory=list)
     registered_at: str = ""
     last_heartbeat_at: str = ""
+
+
+@dataclass(slots=True)
+class AgentRegistration:
+    client_id: str
+    user_id: int | None = None
+    login_name: str = ""
+    display_name: str = ""
+    can_speak: bool = False
+    squelch: float = 0.5
+    supported_response_modes: list[str] = field(default_factory=list)
+    registered_at: str = ""
+    last_heartbeat_at: str = ""
+
+
+@dataclass(slots=True)
+class AgentConversationMembership:
+    node_id: int
+    user_id: int
+    invited_by_user_id: int | None = None
+    can_hear: bool = True
+    can_speak: bool = False
+    squelch: float = 0.5
+    room_instructions: str = ""
+    source: str = "manual"
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(slots=True)
+class AgentResponseRequest:
+    id: str
+    conversation_id: int
+    target_user_id: int | None = None
+    target_login_name: str = ""
+    target_display_name: str = ""
+    request_kind: AgentResponseRequestKind = "direct"
+    status: AgentResponseRequestStatus = "pending"
+    cause_request_id: str | None = None
+    cause_message_id: int | None = None
+    requested_by_user_id: int | None = None
+    requested_by_client_id: str | None = None
+    response_message_id: int | None = None
+    reason: str = ""
+    host_payload_json: dict[str, Any] = field(default_factory=dict)
+    created_at: str = ""
+    updated_at: str = ""
 
 
 @dataclass(slots=True)
@@ -158,6 +208,7 @@ class Message:
     conversation_id: int
     role: MessageRole
     content_markdown: str
+    node_id: NodeId | None = None
     user_id: int | None = None
     agent_instance_id: int | None = None
     agent_name_snapshot: str | None = None
@@ -198,6 +249,9 @@ class TreeNode:
     stable_id: str = ""
     remote_alias: RemoteAlias | None = None
     local_alias: LocalAlias | None = None
+    can_have_children: bool = True
+    can_have_messages: bool = False
+    is_conversation: bool = False
     metadata_json: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
@@ -332,7 +386,12 @@ def _normalize_instruction_mode(value: object) -> str:
 
 __all__ = [
     "Agent",
+    "AgentConversationMembership",
     "AgentInstance",
+    "AgentRegistration",
+    "AgentResponseRequest",
+    "AgentResponseRequestKind",
+    "AgentResponseRequestStatus",
     "CATEGORY_SETTINGS_KEY",
     "CategorySettings",
     "Conversation",

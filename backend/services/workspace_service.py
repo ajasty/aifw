@@ -326,8 +326,8 @@ class WorkspaceService:
     def create_local_alias(self, parent_node_id: int, target_node_id: int, *, title: str | None = None) -> TreeNode:
         parent_node = self._require_container_node(parent_node_id, resolve_alias=False)
         target_node = self.get_node(target_node_id)
-        if target_node is None or target_node.node_type != "category":
-            raise LookupError(f"Category node {target_node_id} was not found")
+        if target_node is None or not target_node.can_have_children:
+            raise LookupError(f"Container node {target_node_id} was not found")
         if not self._node_has_effective_right(target_node, "browse"):
             raise PermissionError("You do not have access to this category.")
         alias_title = str(title or target_node.title or "Alias").strip() or "Alias"
@@ -483,8 +483,8 @@ class WorkspaceService:
             if current is None:
                 raise LookupError(f"Tree node {node.id} was not found")
             return current
-        if node.node_type == "category" and self._is_descendant(candidate_id=new_parent.id, ancestor_id=node.id):
-            raise ValueError("A category cannot be moved into itself or one of its descendants.")
+        if node.can_have_children and self._is_descendant(candidate_id=new_parent.id, ancestor_id=node.id):
+            raise ValueError("A container node cannot be moved into itself or one of its descendants.")
         return self._tree_repository.update_parent(node.id, new_parent.id)
 
     def get_category_drop_options(self, node_id: int, target_parent_id: int) -> CategoryDropOptions:
@@ -501,8 +501,8 @@ class WorkspaceService:
         if (
             node is not None
             and target_parent is not None
-            and node.node_type == "category"
-            and target_parent.node_type in {"project", "category"}
+            and node.can_have_children
+            and target_parent.can_have_children
             and node.id != target_parent.id
         ):
             can_alias = self._node_has_effective_right(node, "browse") and self._node_has_effective_right(
@@ -531,12 +531,12 @@ class WorkspaceService:
             if item.project_id == node.project_id
         ]
         invalid_ids = {node.id}
-        if node.node_type == "category":
+        if node.can_have_children:
             invalid_ids.update(self._collect_descendant_ids(node.id, tree_nodes))
 
         targets: list[MoveTarget] = []
         for candidate in tree_nodes:
-            if candidate.node_type not in {"project", "category"}:
+            if not candidate.can_have_children:
                 continue
             if candidate.id in invalid_ids or candidate.id == node.parent_id:
                 continue
@@ -554,7 +554,7 @@ class WorkspaceService:
         if node is None:
             return
         self._require_node_right(node.id, "write")
-        if node.node_type == "conversation":
+        if node.is_conversation:
             conversation = self._conversation_repository.get_by_tree_node_id(node_id)
             if conversation is not None:
                 self._conversation_repository.archive(conversation.id, True)
@@ -650,7 +650,7 @@ class WorkspaceService:
             container_label="/",
         )
         for segment in segments[1:]:
-            if current.node_type not in {"project", "category", "remote_alias"}:
+            if not current.can_have_children and current.remote_alias is None:
                 raise LookupError(f"Path '{requested_path}' cannot descend into '{current.title}'.")
             container_path = self._format_tree_path(self.get_node_path(current.id))
             if not container_path:
@@ -667,7 +667,7 @@ class WorkspaceService:
             )
 
         entries: list[WorkspaceBrowseEntry] = []
-        if current.node_type in {"project", "category", "remote_alias"}:
+        if current.can_have_children or current.remote_alias is not None:
             child_nodes = children_by_parent.get(current.id, [])
             if self._should_fetch_remote_children_for_browse(current, child_nodes):
                 child_nodes = self.list_node_children(current.id)
@@ -696,7 +696,7 @@ class WorkspaceService:
     def _should_fetch_remote_children_for_browse(node: TreeNode, children: list[TreeNode]) -> bool:
         if node.remote_alias is not None:
             return not children
-        if node.node_type != "category":
+        if not node.can_have_children:
             return False
         if not (node.metadata_json.get("connector") or node.metadata_json.get("remote_authority")):
             return False
@@ -731,6 +731,146 @@ class WorkspaceService:
             "workspace.read_file",
             {"node_id": format_node_ref(ref.authority, ref.node_id), "max_bytes": int(max_bytes)},
         )
+
+    def read_interface(self, node_id: object) -> dict[str, object]:
+        return self._remote_interface_request(node_id, "workspace.read_interface", {})
+
+    def read_interface_updates(
+        self,
+        node_id: object,
+        *,
+        since_state_token: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {}
+        if since_state_token is not None and str(since_state_token).strip():
+            params["since_state_token"] = str(since_state_token)
+        if timeout_seconds is not None:
+            params["timeout_seconds"] = max(0.0, float(timeout_seconds))
+        return self._remote_interface_request(
+            node_id,
+            "workspace.read_interface_updates",
+            params,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def update_interface(
+        self,
+        node_id: object,
+        *,
+        changes: list[dict[str, object]],
+        base_state_token: str | None = None,
+        client_mutation_id: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {"changes": [dict(item) for item in changes]}
+        if base_state_token is not None and str(base_state_token).strip():
+            params["base_state_token"] = str(base_state_token)
+        if client_mutation_id is not None and str(client_mutation_id).strip():
+            params["client_mutation_id"] = str(client_mutation_id)
+        return self._remote_interface_request(node_id, "workspace.update_interface", params)
+
+    def invoke_interface_action(
+        self,
+        node_id: object,
+        *,
+        action_id: str,
+        arguments_json: dict[str, object] | None = None,
+        base_state_token: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "action_id": str(action_id or "").strip(),
+            "arguments_json": dict(arguments_json or {}),
+        }
+        if base_state_token is not None and str(base_state_token).strip():
+            params["base_state_token"] = str(base_state_token)
+        return self._remote_interface_request(node_id, "workspace.invoke_interface_action", params)
+
+    def begin_interface_upload(
+        self,
+        node_id: object,
+        *,
+        field_id: str,
+        filename: str,
+        size_bytes: int,
+        requested_chunk_size: int,
+        content_type: str | None = None,
+        base_state_token: str | None = None,
+        client_upload_id: str | None = None,
+        last_modified_ms: int | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "field_id": field_id,
+            "filename": filename,
+            "size_bytes": int(size_bytes),
+            "requested_chunk_size": int(requested_chunk_size),
+        }
+        if content_type:
+            params["content_type"] = content_type
+        if base_state_token:
+            params["base_state_token"] = base_state_token
+        if client_upload_id:
+            params["client_upload_id"] = client_upload_id
+        if last_modified_ms is not None:
+            params["last_modified_ms"] = int(last_modified_ms)
+        return self._remote_interface_request(node_id, "workspace.begin_interface_upload", params)
+
+    def upload_interface_file_chunk(
+        self,
+        node_id: object,
+        *,
+        field_id: str,
+        upload_id: str,
+        offset: int,
+        sequence: int,
+        data_base64: str,
+        chunk_byte_length: int,
+    ) -> dict[str, object]:
+        return self._remote_interface_request(
+            node_id,
+            "workspace.upload_interface_file_chunk",
+            {
+                "field_id": field_id,
+                "upload_id": upload_id,
+                "offset": int(offset),
+                "sequence": int(sequence),
+                "data_base64": data_base64,
+                "chunk_byte_length": int(chunk_byte_length),
+            },
+        )
+
+    def finish_interface_upload(
+        self,
+        node_id: object,
+        *,
+        field_id: str,
+        upload_id: str,
+        total_bytes: int,
+        base_state_token: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "field_id": field_id,
+            "upload_id": upload_id,
+            "total_bytes": int(total_bytes),
+        }
+        if base_state_token:
+            params["base_state_token"] = base_state_token
+        return self._remote_interface_request(node_id, "workspace.finish_interface_upload", params)
+
+    def cancel_interface_upload(
+        self,
+        node_id: object,
+        *,
+        field_id: str,
+        upload_id: str,
+        reason: str | None = None,
+    ) -> dict[str, object]:
+        params: dict[str, object] = {
+            "field_id": field_id,
+            "upload_id": upload_id,
+        }
+        if reason:
+            params["reason"] = reason
+        return self._remote_interface_request(node_id, "workspace.cancel_interface_upload", params)
 
     def _tree_nodes_with_remote_alias_mounts(self, tree_nodes: list[TreeNode]) -> list[TreeNode]:
         nodes = list(tree_nodes)
@@ -806,6 +946,9 @@ class WorkspaceService:
                     access_group_id=None,
                     remote_alias=entry.remote_alias,
                     local_alias=entry.local_alias,
+                    can_have_children=bool(entry.is_container),
+                    can_have_messages=str(entry.node_type) == "conversation",
+                    is_conversation=str(entry.node_type) == "conversation",
                     metadata_json=metadata,
                     created_at="",
                     updated_at="",
@@ -840,10 +983,15 @@ class WorkspaceService:
         alias: RemoteAlias,
         method: str,
         params: dict[str, object],
+        *,
+        timeout_seconds: float | None = None,
     ) -> dict[str, object]:
         client = HTTPWorkspaceClientCore(host=alias.host, port=alias.port)
         try:
-            return client.request(method, params, timeout=REMOTE_ALIAS_LOAD_TIMEOUT_SECONDS)
+            timeout = REMOTE_ALIAS_LOAD_TIMEOUT_SECONDS
+            if timeout_seconds is not None:
+                timeout = max(timeout, float(timeout_seconds) + 2.0)
+            return client.request(method, params, timeout=timeout)
         except RuntimeError as exc:
             message = str(exc)
             if "Unknown method: workspace.read_file" in message:
@@ -851,9 +999,71 @@ class WorkspaceService:
                     "The connector does not support file previews yet. Restart the directory_connector process "
                     "so it picks up workspace.read_file."
                 ) from exc
+            if "Unknown method: workspace.read_interface" in message:
+                raise RuntimeError(
+                    "The connector does not support interface descriptors yet."
+                ) from exc
+            if "Unknown method: workspace.read_interface_updates" in message:
+                raise RuntimeError(
+                    "The connector does not support interface state updates yet."
+                ) from exc
+            if "Unknown method: workspace.update_interface" in message:
+                raise RuntimeError(
+                    "The connector does not support interface field updates yet."
+                ) from exc
+            if "Unknown method: workspace.invoke_interface_action" in message:
+                raise RuntimeError(
+                    "The connector does not support interface actions yet."
+                ) from exc
+            if "Unknown method: workspace.begin_interface_upload" in message:
+                raise RuntimeError(
+                    "The connector does not support interface file uploads yet."
+                ) from exc
+            if "Unknown method: workspace.upload_interface_file_chunk" in message:
+                raise RuntimeError(
+                    "The connector does not support interface file upload chunks yet."
+                ) from exc
+            if "Unknown method: workspace.finish_interface_upload" in message:
+                raise RuntimeError(
+                    "The connector does not support finishing interface file uploads yet."
+                ) from exc
+            if "Unknown method: workspace.cancel_interface_upload" in message:
+                raise RuntimeError(
+                    "The connector does not support cancelling interface file uploads yet."
+                ) from exc
             raise
         finally:
             client.close_session()
+
+    def _remote_interface_request(
+        self,
+        node_id: object,
+        method: str,
+        params: dict[str, object],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        if isinstance(node_id, int):
+            node = self.get_node(node_id)
+            if node is None:
+                raise LookupError(f"Tree node {node_id} was not found")
+            raise ValueError("Local interface nodes are not supported yet.")
+        ref = parse_node_ref(node_id)
+        _mount_node, alias = self._remote_alias_context_for_ref(ref)
+        payload = self._remote_request(
+            alias,
+            method,
+            {"node_id": format_node_ref(ref.authority, ref.node_id), **params},
+            timeout_seconds=timeout_seconds,
+        )
+        return self._qualify_interface_payload(payload, authority=ref.authority)
+
+    @staticmethod
+    def _qualify_interface_payload(payload: dict[str, object], *, authority: str) -> dict[str, object]:
+        normalized = dict(payload or {})
+        if normalized.get("node_id") is not None:
+            normalized["node_id"] = qualify_node_id(normalized.get("node_id"), authority=authority)
+        return normalized
 
     def _set_remote_alias_error(self, node: TreeNode, message: str) -> None:
         metadata = dict(node.metadata_json)
@@ -879,8 +1089,8 @@ class WorkspaceService:
             raise LookupError(f"Project {project_id} has no tree root")
         _, visible_nodes = self._visible_workspace(ensure_personal_project=False)
         tree_nodes = [node for node in visible_nodes if node.project_id == project_id]
-        category_count = sum(1 for node in tree_nodes if node.node_type == "category")
-        conversation_count = sum(1 for node in tree_nodes if node.node_type == "conversation")
+        category_count = sum(1 for node in tree_nodes if node.node_type == "category" and not node.is_conversation)
+        conversation_count = sum(1 for node in tree_nodes if node.is_conversation)
         global_settings = self._settings_service.get_global_settings()
         return ProjectSummary(
             project=project,
@@ -912,8 +1122,8 @@ class WorkspaceService:
         label: str = "",
     ) -> TreeNode:
         node = self._require_personal_node(node_id)
-        if node.node_type not in {"project", "category"}:
-            raise ValueError("Remote aliases can only be attached to project or category nodes.")
+        if not node.can_have_children:
+            raise ValueError("Remote aliases can only be attached to container nodes.")
         metadata = dict(node.metadata_json)
         metadata[REMOTE_ALIAS_METADATA_KEY] = remote_alias_metadata(host, port, path, label)
         return self._tree_repository.update_metadata(node.id, metadata)
@@ -943,9 +1153,9 @@ class WorkspaceService:
         for item in tree_nodes:
             if item.id not in descendants:
                 continue
-            if item.node_type == "category":
+            if item.node_type == "category" and not item.is_conversation:
                 child_category_count += 1
-            elif item.node_type == "conversation":
+            elif item.is_conversation:
                 child_conversation_count += 1
         return CategorySummary(
             node=node,
@@ -973,7 +1183,7 @@ class WorkspaceService:
             summary["project_summary"] = self.get_project_summary(node.project_id)
         if node.node_type == "category":
             summary["category_summary"] = self.get_category_summary(node.id)
-        if node.node_type == "conversation":
+        if node.is_conversation:
             conversation = self._conversation_repository.get_by_tree_node_id(node.id)
             messages = self._message_repository.list_by_conversation(conversation.id) if conversation else []
             summary["conversation"] = conversation
@@ -1236,6 +1446,9 @@ class WorkspaceService:
             node_type="conversation",
             title=title.strip() or "New Chat",
             metadata_json={},
+            can_have_children=True,
+            can_have_messages=True,
+            is_conversation=True,
         )
         conversation = self._conversation_repository.create(
             project_id=parent_node.project_id,
@@ -1269,18 +1482,8 @@ class WorkspaceService:
             raise LookupError(f"Tree node {selected_node_id} was not found")
         if resolve_alias:
             selected = self._resolve_local_alias_target(selected)
-        if selected.node_type == "conversation":
-            if selected.parent_id is None:
-                raise ValueError("Conversation nodes must have a parent container")
-            parent = self.get_node(selected.parent_id)
-            if parent is None:
-                raise LookupError(f"Parent node {selected.parent_id} was not found")
-            if resolve_alias:
-                parent = self._resolve_local_alias_target(parent)
-            self._require_node_right(parent.id, "write")
-            return parent
-        if selected.node_type not in {"project", "category"}:
-            raise ValueError("Nodes can only be created under the workspace root or a category.")
+        if not selected.can_have_children:
+            raise ValueError("Nodes can only be created under containers.")
         self._require_node_right(selected.id, "write")
         return selected
 
@@ -1322,8 +1525,8 @@ class WorkspaceService:
             self._require_node_right(hidden_root.id, "write")
             return hidden_root
         node = self._resolve_local_alias_target(node)
-        if node.node_type not in {"project", "category"}:
-            raise ValueError("Nodes can only be moved under the workspace root or a category.")
+        if not node.can_have_children:
+            raise ValueError("Nodes can only be moved under containers.")
         self._require_node_right(node.id, "write")
         return node
 
@@ -1424,8 +1627,8 @@ class WorkspaceService:
             node_type=node.node_type,
             title=node.title,
             path=path,
-            is_container=node.node_type in {"project", "category", "remote_alias"},
-            child_count=effective_child_count if node.node_type in {"project", "category", "remote_alias"} else 0,
+            is_container=node.can_have_children or node.remote_alias is not None,
+            child_count=effective_child_count if node.can_have_children or node.remote_alias is not None else 0,
             conversation_id=conversation.id if conversation is not None else None,
             remote_alias=node.remote_alias,
             local_alias=node.local_alias,

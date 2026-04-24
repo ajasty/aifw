@@ -25,6 +25,7 @@ class UserRepository:
         if not normalized_login:
             raise ValueError("login_name is required")
         clean_display_name = display_name.strip() or normalized_login
+        normalized_role = _normalize_role(role)
         with self._database.connection() as conn:
             cursor = conn.execute(
                 """
@@ -38,7 +39,7 @@ class UserRepository:
                     normalized_login,
                     clean_display_name,
                     password_hash,
-                    _normalize_role(role),
+                    normalized_role,
                     "[]",
                     1 if disabled else 0,
                     timestamp,
@@ -77,7 +78,7 @@ class UserRepository:
     def count_non_guest(self) -> int:
         with self._database.connection() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS item_count FROM users WHERE role IN ('admin', 'executor', 'user')"
+                "SELECT COUNT(*) AS item_count FROM users WHERE role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'user')"
             ).fetchone()
         return int(row["item_count"] or 0) if row is not None else 0
 
@@ -168,11 +169,18 @@ class UserRepository:
             disabled=bool(row["disabled"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            is_agent=_normalize_role(row["role"]) == "agent",
         )
 
 
 def _normalize_role(value: object) -> str:
     normalized = str(value or "").strip().lower()
+    if normalized == "agent":
+        return "agent"
+    if normalized in {"agent_connector", "agent-connector"}:
+        return "agent_connector"
+    if normalized == "connector":
+        return "connector"
     if normalized == "guest":
         return "guest"
     if normalized == "executor":

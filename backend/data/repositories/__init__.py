@@ -1,5 +1,8 @@
 from .agent_repository import AgentRepository
+from .agent_conversation_membership_repository import AgentConversationMembershipRepository
 from .agent_instance_repository import AgentInstanceRepository
+from .agent_response_request_repository import AgentResponseRequestRepository
+from .agent_speaking_permission_repository import AgentSpeakingPermissionRepository
 from .app_settings_repository import AppSettingsRepository
 from .conversation_repository import ConversationRepository
 from .message_repository import MessageRepository
@@ -8,7 +11,10 @@ from .tree_repository import TreeRepository
 
 __all__ = [
     "AgentRepository",
+    "AgentConversationMembershipRepository",
     "AgentInstanceRepository",
+    "AgentResponseRequestRepository",
+    "AgentSpeakingPermissionRepository",
     "AppSettingsRepository",
     "ConversationRepository",
     "MessageRepository",

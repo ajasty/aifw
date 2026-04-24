@@ -6,7 +6,10 @@ from pathlib import Path
 from lib.workspace_paths import get_app_paths
 from backend.data.db import Database, DatabaseConfig
 from backend.data.repositories.agent_instance_repository import AgentInstanceRepository
+from backend.data.repositories.agent_conversation_membership_repository import AgentConversationMembershipRepository
 from backend.data.repositories.agent_repository import AgentRepository
+from backend.data.repositories.agent_response_request_repository import AgentResponseRequestRepository
+from backend.data.repositories.agent_speaking_permission_repository import AgentSpeakingPermissionRepository
 from backend.data.repositories.app_settings_repository import AppSettingsRepository
 from backend.data.repositories.change_event_repository import ChangeEventRepository
 from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
@@ -40,7 +43,10 @@ class BackendServices:
     change_event_repository: ChangeEventRepository
     settings_service: BackendSettingsService
     agent_repository: AgentRepository
+    agent_conversation_membership_repository: AgentConversationMembershipRepository
     agent_instance_repository: AgentInstanceRepository
+    agent_response_request_repository: AgentResponseRequestRepository
+    agent_speaking_permission_repository: AgentSpeakingPermissionRepository
     agent_service: AgentService
     agent_address_service: AgentAddressService
     agent_consult_service: AgentConsultService
@@ -81,7 +87,10 @@ def build_backend_services(
     settings_repository = AppSettingsRepository(database)
     change_event_repository = ChangeEventRepository(database)
     agent_repository = AgentRepository(database)
+    agent_conversation_membership_repository = AgentConversationMembershipRepository(database)
     agent_instance_repository = AgentInstanceRepository(database)
+    agent_response_request_repository = AgentResponseRequestRepository(database)
+    agent_speaking_permission_repository = AgentSpeakingPermissionRepository(database)
     agent_service = AgentService(agent_repository)
     project_repository = ProjectRepository(database)
     settings_service = BackendSettingsService(settings_repository, user_repository, project_repository)
@@ -151,7 +160,10 @@ def build_backend_services(
         change_event_repository=change_event_repository,
         settings_service=settings_service,
         agent_repository=agent_repository,
+        agent_conversation_membership_repository=agent_conversation_membership_repository,
         agent_instance_repository=agent_instance_repository,
+        agent_response_request_repository=agent_response_request_repository,
+        agent_speaking_permission_repository=agent_speaking_permission_repository,
         agent_service=agent_service,
         agent_address_service=agent_address_service,
         agent_consult_service=agent_consult_service,

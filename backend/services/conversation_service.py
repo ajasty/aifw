@@ -105,6 +105,12 @@ class ConversationService:
             ),
             agents=agents,
             agent_instances=agent_instances,
+            can_moderate=self._current_user_can_access_conversation(
+                conversation=conversation,
+                project=project,
+                path=path,
+                right="moderate",
+            ),
             state_token=self.get_state_token(conversation_id),
         )
 
@@ -714,11 +720,34 @@ class ConversationService:
         if project is None:
             return False
         path = self._build_path(conversation.tree_node_id)
-        return WorkspaceAccessPolicy(self._database).user_can_access_node_path(
+        return self._current_user_can_access_conversation(
+            conversation=conversation,
+            project=project,
+            path=path,
+            right="browse",
+        )
+
+    def _current_user_can_access_conversation(
+        self,
+        *,
+        conversation: Conversation,
+        project: Project,
+        path: list[TreeNode],
+        right: str,
+    ) -> bool:
+        policy = WorkspaceAccessPolicy(self._database)
+        if right == "moderate":
+            return policy.user_can_moderate_conversation_path(
+                get_current_user(),
+                project,
+                path,
+                conversation,
+            )
+        return policy.user_can_access_node_path(
             get_current_user(),
             project,
             path,
-            right="browse",
+            right=right,
         )
 
     def _get_base_conversation_config(
@@ -1099,6 +1128,8 @@ class ConversationService:
             return "human", participant_name or "User"
         if participant_kind == "agent":
             return "agent", participant_name or (message.agent_name_snapshot or "Assistant")
+        if message.role == "agent":
+            return "agent", participant_name or (message.agent_name_snapshot or "Agent")
         if message.role == "assistant":
             return "agent", message.agent_name_snapshot or "Assistant"
         if message.role == "user":

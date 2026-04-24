@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from backend.auth import hash_password
+from backend.container import build_backend_services
+from backend.json_server import WorkspaceJSONServer
+from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
+
+
+def _auth_params(**values: object) -> dict[str, object]:
+    return {PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION, **values}
+
+
+class AgentConnectorTests(unittest.TestCase):
+    def test_registered_agent_must_join_before_hearing_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            admin = backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+
+            registered = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "can_speak": False},
+                },
+            )
+            self.assertEqual(registered["agent"]["user_id"], agent.id)
+            self.assertEqual(registered["agent"]["login_name"], "helper")
+            self.assertFalse(registered["agent"]["can_speak"])
+            self.assertEqual(registered["agent"]["squelch"], 0.5)
+            _drain(server, agent_client)
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "any agent listening?"},
+                },
+            )
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "chat.message")), 0)
+
+            membership = server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.conversation_membership.set",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "target_user_id": agent.id,
+                        "can_hear": True,
+                        "can_speak": False,
+                        "squelch": 0.5,
+                    },
+                },
+            )
+            self.assertTrue(membership["can_hear"])
+            self.assertFalse(membership["can_speak"])
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "any agent listening?"},
+                },
+            )
+            chat_events = _events_named(_drain(server, agent_client), "chat.message")
+            self.assertEqual(len(chat_events), 1)
+            message = chat_events[0]["data"]["message"]
+            self.assertEqual(message["role"], "user")
+            self.assertEqual(message["content_markdown"], "any agent listening?")
+            self.assertEqual(chat_events[0]["data"]["agent_speaking"]["squelch"], 0.5)
+            self.assertIn("squelch threshold", chat_events[0]["data"]["agent_instruction"])
+
+            raised = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "I can help"},
+                },
+            )
+            response_request = raised["response_request"]
+            self.assertEqual(response_request["request_kind"], "raise_hand")
+            self.assertEqual(response_request["status"], "pending")
+            self.assertEqual(response_request["target_user_id"], agent.id)
+
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    agent_client,
+                    {
+                        "method": "agent.response_request.accept",
+                        "params": {"response_request_id": response_request["id"]},
+                    },
+                )
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    agent_client,
+                    {
+                        "method": "agent.speaking_permission.set",
+                        "params": {
+                            "conversation_id": conversation_id,
+                            "target_user_id": agent.id,
+                            "can_speak": True,
+                        },
+                    },
+                )
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    agent_client,
+                    {
+                        "method": "agent.response.submit",
+                        "params": {"response_request_id": response_request["id"], "text": "not yet"},
+                    },
+                )
+
+            self.assertEqual(agent.id, response_request["requested_by_user_id"])
+
+    def test_direct_request_and_can_speak_raise_hand_create_agent_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            registered = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "can_speak": True},
+                },
+            )
+            self.assertFalse(registered["agent"]["can_speak"])
+            self.assertEqual(registered["agent"]["squelch"], 0.5)
+            _drain(server, agent_client)
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.conversation_membership.set",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "target_user_id": agent.id,
+                        "can_hear": True,
+                        "can_speak": False,
+                        "squelch": 0.5,
+                    },
+                },
+            )
+            _drain(server, agent_client)
+
+            direct = server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.response_request.create",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "target_user_id": agent.id,
+                        "cause_request_id": "root-request-1",
+                        "reason": "please answer",
+                        "host_payload": {
+                            "host": "agent_connector",
+                            "tool": "verify_agent",
+                            "arguments": {"login_name": "helper"},
+                        },
+                    },
+                },
+            )
+            response_request = direct["response_request"]
+            self.assertEqual(response_request["status"], "accepted")
+            self.assertEqual(response_request["target_user_id"], agent.id)
+            self.assertEqual(response_request["cause_request_id"], "root-request-1")
+            self.assertNotIn("host_payload_json", response_request)
+            snapshot_before_submit = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            self.assertNotIn("host_payload_json", snapshot_before_submit["agent_response_requests"][0])
+            response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+            self.assertEqual(response_events[0]["data"]["agent_speaking"]["squelch"], 0.5)
+            self.assertIn("agent.raise_hand", response_events[0]["data"]["agent_instruction"])
+            self.assertEqual(
+                response_events[0]["data"]["response_request"]["host_payload_json"],
+                {
+                    "host": "agent_connector",
+                    "tool": "verify_agent",
+                    "arguments": {"login_name": "helper"},
+                },
+            )
+
+            submitted = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.submit",
+                    "params": {
+                        "response_request_id": response_request["id"],
+                        "text": "Here is the agent response.",
+                    },
+                },
+            )
+            self.assertEqual(submitted["message"]["role"], "agent")
+            self.assertEqual(submitted["message"]["user_id"], agent.id)
+            self.assertEqual(submitted["message"]["content_structured_json"]["response_request_id"], response_request["id"])
+            self.assertEqual(submitted["response_request"]["status"], "completed")
+            self.assertEqual(submitted["response_request"]["response_message_id"], submitted["message"]["id"])
+            _drain(server, agent_client)
+
+            raised = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "one more thing"},
+                },
+            )
+            self.assertEqual(raised["response_request"]["status"], "pending")
+            self.assertEqual(raised["response_request"]["request_kind"], "raise_hand")
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "agent.response_requested")), 0)
+            raised_latest = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "actually, this is the latest hand"},
+                },
+            )
+            self.assertEqual(raised_latest["response_request"]["status"], "pending")
+            stale = backend.agent_response_request_repository.get(raised["response_request"]["id"])
+            self.assertIsNotNone(stale)
+            assert stale is not None
+            self.assertEqual(stale.status, "cancelled")
+            pending_snapshot = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            pending_raise_hands = [
+                request
+                for request in pending_snapshot["agent_response_requests"]
+                if request["request_kind"] == "raise_hand" and request["status"] == "pending"
+            ]
+            self.assertEqual([request["id"] for request in pending_raise_hands], [raised_latest["response_request"]["id"]])
+
+            accepted = server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.response_request.accept",
+                    "params": {"response_request_id": raised_latest["response_request"]["id"]},
+                },
+            )
+            self.assertEqual(accepted["response_request"]["status"], "accepted")
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "agent.response_requested")), 1)
+            _drain(server, agent_client)
+
+            speaking = server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.speaking_permission.set",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "target_user_id": agent.id,
+                        "can_speak": True,
+                        "squelch": 0.82,
+                    },
+                },
+            )
+            self.assertTrue(speaking["can_speak"])
+            self.assertEqual(speaking["squelch"], 0.82)
+            snapshot = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            self.assertTrue(snapshot["can_moderate"])
+            self.assertEqual(snapshot["agent_registrations"][0]["user_id"], agent.id)
+            self.assertTrue(snapshot["agent_registrations"][0]["can_speak"])
+            self.assertEqual(snapshot["agent_registrations"][0]["squelch"], 0.82)
+            _drain(server, agent_client)
+
+            raised_again = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "auto permission"},
+                },
+            )
+            self.assertEqual(raised_again["response_request"]["status"], "accepted")
+            self.assertEqual(raised_again["response_request"]["request_kind"], "raise_hand")
+            response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+            self.assertEqual(response_events[0]["data"]["agent_speaking"]["squelch"], 0.82)
+
+
+def _login(server: WorkspaceJSONServer, client_id: str, login_name: str, password: str) -> None:
+    server.dispatch(
+        client_id,
+        {"method": "auth.login", "params": _auth_params(login_name=login_name, password=password)},
+    )
+
+
+def _create_conversation(server: WorkspaceJSONServer, admin_client: str) -> int:
+    created = server.dispatch(
+        admin_client,
+        {
+            "method": "workspace.create_project",
+            "params": {"name": "Lab", "description": ""},
+        },
+    )
+    conversation_payload = server.dispatch(
+        admin_client,
+        {
+            "method": "workspace.create_conversation",
+            "params": {"selected_node_id": created["root_node"]["id"], "title": "agent poc"},
+        },
+    )
+    return int(conversation_payload["conversation"]["id"])
+
+
+def _drain(server: WorkspaceJSONServer, client_id: str) -> list[dict[str, object]]:
+    return server.poll_client_events(client_id, timeout_seconds=0.0)
+
+
+def _events_named(events: list[dict[str, object]], event_name: str) -> list[dict[str, object]]:
+    return [event for event in events if event.get("event") == event_name]
+
+
+if __name__ == "__main__":
+    unittest.main()

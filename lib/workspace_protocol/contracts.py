@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from .entities import (
     Agent,
     AgentInstance,
+    AgentRegistration,
+    AgentResponseRequest,
     CategorySettings,
     Conversation,
     ConversationSummary,
@@ -97,7 +99,10 @@ class ConversationSnapshot:
     token_usage: ConversationTokenUsageSummary = field(default_factory=ConversationTokenUsageSummary)
     agents: list[Agent] = field(default_factory=list)
     agent_instances: list[AgentInstance] = field(default_factory=list)
+    agent_registrations: list[AgentRegistration] = field(default_factory=list)
+    agent_response_requests: list[AgentResponseRequest] = field(default_factory=list)
     executors: list[ExecutorRegistration] = field(default_factory=list)
+    can_moderate: bool = False
     state_token: str = ""
     global_state_token: str = ""
 
@@ -203,6 +208,8 @@ class AgentAddressResult:
 __all__ = [
     "AgentAddressResult",
     "AgentConsultResult",
+    "AgentRegistration",
+    "AgentResponseRequest",
     "AgentTokenUsageSummary",
     "BackendGlobalSettings",
     "CategorySummary",

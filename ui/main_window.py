@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import json
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QItemSelectionModel, QPoint, QTimer, Qt
@@ -23,7 +24,6 @@ from PyQt6.QtWidgets import (
 
 from ui.app.config import APP_NAME, apply_theme
 from ui.render.markdown import render_markdown
-from ui.agent_editor_dock import AgentEditorDock
 from ui.chat_window import ChatWindow
 from ui.dialogs.category_settings_dialog import CategorySettingsDialog
 from ui.dialogs.conversation_settings_dialog import ConversationSettingsDialog
@@ -128,7 +128,6 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(self._splitter)
 
-        self._create_agent_editor_dock()
         self._create_actions()
         self._create_toolbar()
 
@@ -256,12 +255,6 @@ class MainWindow(QMainWindow):
         self._settings_action = QAction("Workspace Defaults", self)
         self._settings_action.triggered.connect(self._open_settings)
 
-        self._agent_editor_action = self._agent_editor_dock.toggleViewAction()
-        self._agent_editor_action.setText("Agent Editor")
-        self._agent_editor_action.setShortcut("Ctrl+Shift+A")
-        self._agent_editor_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
-        self.addAction(self._agent_editor_action)
-
         self._show_workspace_toolbar_action = QAction("Show Workspace Toolbar", self)
         self._show_workspace_toolbar_action.setShortcut("Ctrl+Shift+T")
         self._show_workspace_toolbar_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -269,11 +262,6 @@ class MainWindow(QMainWindow):
         self.addAction(self._show_workspace_toolbar_action)
 
         self.menuBar().hide()
-
-    def _create_agent_editor_dock(self) -> None:
-        self._agent_editor_dock = AgentEditorDock(services=self._services, parent=self)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._agent_editor_dock)
-        self._agent_editor_dock.hide()
 
     def _create_toolbar(self) -> None:
         self._workspace_toolbar = QToolBar("Workspace", self)
@@ -293,7 +281,6 @@ class MainWindow(QMainWindow):
         self._workspace_toolbar.addAction(self._delete_action)
         self._workspace_toolbar.addSeparator()
         self._workspace_toolbar.addAction(self._open_action)
-        self._workspace_toolbar.addAction(self._agent_editor_action)
         self._workspace_toolbar.addAction(self._settings_action)
         self.addToolBar(self._workspace_toolbar)
 
@@ -622,7 +609,7 @@ class MainWindow(QMainWindow):
         if node.node_type == "project":
             self._open_project_settings()
             return
-        if node.node_type == "conversation":
+        if node.is_conversation:
             self._open_conversation_settings()
             return
         if node.node_type == "remote_alias":
@@ -630,6 +617,13 @@ class MainWindow(QMainWindow):
             return
         if node.node_type == "file":
             QMessageBox.information(self, "File Selected", "File nodes are read-only.")
+            return
+        if node.node_type == "interface":
+            QMessageBox.information(
+                self,
+                "Interface Selected",
+                "Interactive interface editing is available in the web client. The desktop preview is read-only for now.",
+            )
             return
         if node.local_alias is not None:
             QMessageBox.information(self, "Alias Selected", "Aliases use the target category settings.")
@@ -747,7 +741,7 @@ class MainWindow(QMainWindow):
         node = self._current_node()
         if node is None:
             return
-        action = "archive" if node.node_type in {"conversation", "project"} else "delete"
+        action = "archive" if node.is_conversation or node.node_type == "project" else "delete"
         title = f"Confirm {action.title()}"
         message = f"Do you want to {action} '{node.title}'?"
         if QMessageBox.question(self, title, message) != QMessageBox.StandardButton.Yes:
@@ -907,7 +901,7 @@ class MainWindow(QMainWindow):
             if node.node_type == "project":
                 summary = self._services.workspace_service.get_project_summary(node.project_id)
                 self._preview.setHtml(self._project_summary_html(summary))
-            elif node.node_type == "conversation":
+            elif node.is_conversation:
                 conversation = self._services.workspace_service.get_conversation_for_node(node.id)
                 if conversation is None:
                     raise LookupError(f"Conversation for node {node.id} was not found")
@@ -917,6 +911,8 @@ class MainWindow(QMainWindow):
                 self._preview.setHtml(self._remote_alias_summary_html(node))
             elif node.node_type == "file":
                 self._preview.setHtml(self._file_summary_html(node))
+            elif node.node_type == "interface":
+                self._preview.setHtml(self._interface_summary_html(node))
             elif node.node_type == "category" and self._is_remote_tree_node(node):
                 self._preview.setHtml(self._connector_category_summary_html(node))
             elif node.local_alias is not None:
@@ -933,8 +929,9 @@ class MainWindow(QMainWindow):
         has_node = node is not None
         is_project = bool(node and node.node_type == "project")
         is_category = bool(node and node.node_type == "category")
-        is_conversation = bool(node and node.node_type == "conversation")
+        is_conversation = bool(node and node.is_conversation)
         is_file = bool(node and node.node_type == "file")
+        is_interface = bool(node and node.node_type == "interface")
         is_alias = bool(node and node.local_alias is not None)
         is_read_only = bool(node and (self._is_remote_tree_node(node) or node.metadata_json.get("read_only")))
         can_refresh_folder = bool(
@@ -944,22 +941,22 @@ class MainWindow(QMainWindow):
                 or (node.node_type == "category" and self._is_remote_tree_node(node))
             )
         )
-        can_contain_children = bool(node and node.node_type in {"project", "category"} and not is_read_only)
-        can_spawn_conversation = bool(node and node.node_type in {"project", "category", "conversation"} and not is_read_only)
+        can_contain_children = bool(node and node.can_have_children and not is_read_only)
+        can_spawn_conversation = bool(node and node.can_have_children and not is_read_only)
         can_create_remote_alias = node is None or bool(
-            node and node.node_type in {"project", "category", "conversation"} and not is_read_only
+            node and node.can_have_children and not is_read_only
         )
-        can_move = bool(node and node.node_type in {"category", "conversation", "remote_alias", "file"} and not self._is_remote_tree_node(node))
+        can_move = bool(node and node.node_type != "project" and not self._is_remote_tree_node(node))
 
         self._new_project_action.setEnabled(True)
-        self._new_category_action.setEnabled(can_contain_children or is_conversation)
+        self._new_category_action.setEnabled(can_contain_children)
         self._new_remote_alias_action.setEnabled(can_create_remote_alias)
         self._refresh_folder_action.setEnabled(can_refresh_folder)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
         self._category_settings_action.setEnabled(is_category and not is_alias)
         self._conversation_settings_action.setEnabled(is_conversation)
-        self._rename_action.setEnabled(has_node and not is_alias and not is_file)
+        self._rename_action.setEnabled(has_node and not is_alias and not is_file and not is_interface and not is_read_only)
         self._move_action.setEnabled(can_move)
         self._delete_action.setEnabled(has_node and not is_project)
         self._open_action.setEnabled(is_conversation)
@@ -968,7 +965,7 @@ class MainWindow(QMainWindow):
         self._preview_new_conversation_button.setVisible(can_spawn_conversation)
         self._preview_project_settings_button.setVisible(is_project)
         self._preview_category_settings_button.setVisible(is_category and not is_alias)
-        self._preview_new_category_button.setVisible(bool(node and node.node_type in {"project", "category"}))
+        self._preview_new_category_button.setVisible(can_contain_children)
         self._preview_new_remote_alias_button.setVisible(can_create_remote_alias)
         self._preview_refresh_folder_button.setVisible(can_refresh_folder)
         self._preview_move_button.setVisible(can_move)
@@ -990,23 +987,25 @@ class MainWindow(QMainWindow):
             menu.addAction(self._settings_action)
             menu.exec(self._tree_view.viewport().mapToGlobal(position))
             return
-        if node.node_type in {"project", "category"}:
+        if node.can_have_children and not is_conversation:
             menu.addAction(self._new_category_action)
             menu.addAction(self._new_remote_alias_action)
             menu.addAction(self._new_conversation_action)
             if self._refresh_folder_action.isEnabled():
                 menu.addAction(self._refresh_folder_action)
-        elif node.node_type == "conversation":
+        elif is_conversation:
             menu.addAction(self._open_action)
             menu.addAction(self._conversation_settings_action)
+            menu.addAction(self._new_category_action)
             menu.addAction(self._new_remote_alias_action)
+            menu.addAction(self._new_conversation_action)
         elif self._refresh_folder_action.isEnabled():
             menu.addAction(self._refresh_folder_action)
         if node.node_type == "project":
             menu.addAction(self._project_settings_action)
         if node.node_type == "category" and node.local_alias is None:
             menu.addAction(self._category_settings_action)
-        if node.node_type in {"category", "conversation", "remote_alias", "file"}:
+        if node.node_type != "project":
             menu.addAction(self._move_action)
         menu.addSeparator()
         menu.addAction(self._rename_action)
@@ -1096,8 +1095,6 @@ class MainWindow(QMainWindow):
         if event_name != "workspace.changed":
             return
 
-        if reason in {"agent_created", "agent_updated", "executor_registered", "executor_unregistered"}:
-            QTimer.singleShot(0, lambda: self._agent_editor_dock.refresh_agents(preserve_draft=True))
         if reason in {"agent_created", "agent_updated"}:
             self._schedule_selected_preview_refresh()
             return
@@ -1443,6 +1440,48 @@ class MainWindow(QMainWindow):
             f"<p><strong>Status:</strong> {html.escape(description)}</p>"
             f"{content_html}"
         )
+
+    def _interface_summary_html(self, node: "TreeNode") -> str:
+        path = str(node.metadata_json.get("path") or node.title)
+        connector = str(node.metadata_json.get("connector") or "remote").strip() or "remote"
+        try:
+            payload = self._services.workspace_service.read_interface(node.id)
+            descriptor = payload.get("descriptor_json")
+            state = payload.get("state_json")
+            state_token = str(payload.get("state_token") or "")
+            descriptor_html = (
+                "<pre style='white-space: pre-wrap; font-family: monospace; font-size: 12px; line-height: 1.45;'>"
+                f"{html.escape(json.dumps(descriptor, indent=2, sort_keys=True))}</pre>"
+                if descriptor is not None
+                else "<p>No descriptor returned.</p>"
+            )
+            state_html = (
+                "<pre style='white-space: pre-wrap; font-family: monospace; font-size: 12px; line-height: 1.45;'>"
+                f"{html.escape(json.dumps(state, indent=2, sort_keys=True))}</pre>"
+                if state is not None
+                else "<p>No state returned.</p>"
+            )
+            token_html = f"<p><strong>State token:</strong> {html.escape(state_token)}</p>" if state_token else ""
+            return (
+                f"<h2>{html.escape(node.title)}</h2>"
+                f"<p>{self._badge_html('Interface', accent='#2563eb')} "
+                f"{self._badge_html('Connector-backed', accent='#6b7280')}</p>"
+                f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+                f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"
+                f"{token_html}"
+                "<p><strong>Descriptor:</strong></p>"
+                f"{descriptor_html}"
+                "<p><strong>State:</strong></p>"
+                f"{state_html}"
+            )
+        except Exception as exc:
+            return (
+                f"<h2>{html.escape(node.title)}</h2>"
+                f"<p>{self._badge_html('Interface', accent='#2563eb')}</p>"
+                f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+                f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"
+                f"<p><strong>Load error:</strong> {html.escape(str(exc))}</p>"
+            )
 
     def _connector_category_summary_html(self, node: "TreeNode") -> str:
         path = str(node.metadata_json.get("path") or node.title)

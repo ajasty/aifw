@@ -201,6 +201,96 @@ class BackendAuthTests(unittest.TestCase):
             )
             self.assertEqual(payload["executor"]["name"], "builder-executor")
 
+    def test_agent_connector_register_requires_agent_connector_role(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            connector_user = backend.user_repository.create(
+                login_name="research-connector",
+                display_name="Research Connector",
+                password_hash=hash_password("connectorpw"),
+                role="agent_connector",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            user_client = server.open_client_session()
+            server.dispatch(
+                user_client,
+                {"method": "auth.login", "params": _auth_params(login_name="alice", password="pw123")},
+            )
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    user_client,
+                    {
+                        "method": "agent_connector.register",
+                        "params": {"name": "bad connector"},
+                    },
+                )
+
+            connector_client = server.open_client_session()
+            login = server.dispatch(
+                connector_client,
+                {
+                    "method": "auth.login",
+                    "params": _auth_params(login_name="research-connector", password="connectorpw"),
+                },
+            )
+            self.assertEqual(login["user_id"], connector_user.id)
+            self.assertEqual(login["user_role"], "agent_connector")
+            registered = server.dispatch(
+                connector_client,
+                {
+                    "method": "agent_connector.register",
+                    "params": {
+                        "name": "Research Connector",
+                        "admin_agent_login": "research-admin",
+                        "agent_login_names": ["research-admin"],
+                    },
+                },
+            )
+            self.assertEqual(registered["agent_connector"]["user_id"], connector_user.id)
+            self.assertEqual(registered["agent_connector"]["login_name"], "research-connector")
+            self.assertEqual(registered["agent_connector"]["admin_agent_login"], "research-admin")
+
+            heartbeat = server.dispatch(connector_client, {"method": "agent_connector.heartbeat", "params": {}})
+            self.assertEqual(heartbeat["agent_connector"]["login_name"], "research-connector")
+            provisioned = server.dispatch(
+                connector_client,
+                {
+                    "method": "agent_connector.provision_agent_login",
+                    "params": {
+                        "login_name": "Research-Agent",
+                        "display_name": "Research Agent",
+                        "password": "agentpw",
+                    },
+                },
+            )
+            agent_user = backend.user_repository.get_by_login_name("research-agent")
+            self.assertIsNotNone(agent_user)
+            assert agent_user is not None
+            self.assertEqual(provisioned["agent_login"]["login_name"], "research-agent")
+            self.assertEqual(provisioned["agent_login"]["role"], "agent")
+            self.assertTrue(provisioned["agent_login"]["created"])
+            self.assertTrue(verify_password("agentpw", backend.user_repository.get_password_hash("research-agent")))
+            refreshed = server.dispatch(
+                connector_client,
+                {
+                    "method": "agent_connector.heartbeat",
+                    "params": {"agent_login_names": ["research-admin", "research-agent"]},
+                },
+            )
+            self.assertEqual(
+                refreshed["agent_connector"]["agent_login_names"],
+                ["research-admin", "research-agent"],
+            )
+            unregistered = server.dispatch(connector_client, {"method": "agent_connector.unregister", "params": {}})
+            self.assertTrue(unregistered["unregistered"])
+
     def test_noauth_assigns_unique_guest_sessions_and_allows_guest_workspace_actions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)

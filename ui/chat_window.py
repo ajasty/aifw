@@ -29,7 +29,6 @@ from PyQt6.QtWidgets import (
 
 from ui.app.config import FAST_FLUSH_INTERVAL_MS, IDLE_REFRESH_INTERVAL_MS, apply_theme
 from client.model_codec import message_from_dict
-from backend.models.agent import Agent
 from ui.render.bridge import ChatBridge
 from ui.conversation_agents_pane import ConversationAgentsPane
 from ui.dialogs.conversation_settings_dialog import ConversationSettingsDialog
@@ -113,7 +112,6 @@ class ChatWindow(QMainWindow):
         self._summary_job_id: str | None = None
         self._summary_running = False
         self._last_auto_compress_trigger_key: str | None = None
-        self._global_agents: list[Agent] = []
         self._latest_snapshot: "ConversationSnapshot | None" = None
         self._last_conversation_state_token = ""
         self._last_global_state_token = ""
@@ -177,7 +175,7 @@ class ChatWindow(QMainWindow):
         self._tool_output_button.toggled.connect(self._toggle_tool_messages)
 
         self._summary_button = QPushButton("0/0")
-        self._summary_button.setToolTip("Generate and store a hidden chat summary with the configured summary agent")
+        self._summary_button.setToolTip("Generate and store a hidden chat summary")
         self._summary_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._summary_button.setFixedHeight(self._HEADER_BUTTON_HEIGHT)
         self._summary_button.setStyleSheet(self._summary_button_style(False))
@@ -259,14 +257,12 @@ class ChatWindow(QMainWindow):
 
         self._agents_pane = ConversationAgentsPane(self)
         self._agents_pane.hide()
-        self._agents_pane.add_agent_requested.connect(self._add_agent_to_conversation)
-        self._agents_pane.remove_agent_requested.connect(self._remove_agent_from_conversation)
-        self._agents_pane.activate_agent_requested.connect(self._activate_agent_for_conversation)
-        self._agents_pane.respond_as_agent_requested.connect(self._respond_as_agent_in_conversation)
-        self._agents_pane.summarize_agent_requested.connect(self._summarize_agent_work_in_conversation)
-        self._agents_pane.summary_settings_changed.connect(self._update_summary_settings)
         self._agents_pane.disable_executor_requested.connect(self._disable_executor_for_conversation)
         self._agents_pane.enable_executor_requested.connect(self._enable_executor_for_conversation)
+        self._agents_pane.allow_speaking_requested.connect(self._allow_agent_speaking_in_conversation)
+        self._agents_pane.set_agent_speaking_permission_requested.connect(
+            self._set_agent_speaking_permission_in_conversation
+        )
 
         chat_body = QWidget()
         chat_body_layout = QVBoxLayout(chat_body)
@@ -693,10 +689,8 @@ class ChatWindow(QMainWindow):
         tooltip = "Hide conversation participants" if checked else "Show conversation participants"
         self._agents_button.setToolTip(tooltip)
         self._agents_button.setAccessibleName(tooltip)
-        if checked:
-            self._refresh_global_agents()
-            if self._latest_snapshot is not None:
-                self._apply_agents_pane(self._latest_snapshot)
+        if checked and self._latest_snapshot is not None:
+            self._apply_agents_pane(self._latest_snapshot)
 
     def _apply_agents_pane(self, snapshot: "ConversationSnapshot") -> None:
         if not self._agents_pane.isVisible():
@@ -704,135 +698,46 @@ class ChatWindow(QMainWindow):
         self._agents_pane.set_state(
             user_display_name=self._services.settings_service.get_user_display_name(),
             executors=snapshot.executors,
-            current_agents=snapshot.agents,
-            agent_instances=snapshot.agent_instances,
-            all_agents=self._all_agents_for_picker(snapshot),
-            active_agent_id=snapshot.effective_config.active_agent_id,
-            auto_compress_enabled=snapshot.conversation.auto_compress_enabled,
-            auto_compress_threshold_chars=snapshot.conversation.auto_compress_threshold_chars,
-            summary_agent_id=snapshot.conversation.summary_agent_id,
+            agent_registrations=snapshot.agent_registrations,
+            agent_response_requests=snapshot.agent_response_requests,
+            can_manage_speaking=snapshot.can_moderate,
             busy=self._active_stream_id is not None,
         )
 
-    def _all_agents_for_picker(self, snapshot: "ConversationSnapshot") -> list[Agent]:
-        ordered: list[Agent] = []
-        for agent in [*self._global_agents, *snapshot.agents]:
-            if any(existing.id == agent.id for existing in ordered):
-                continue
-            ordered.append(agent)
-        return ordered
-
-    def _refresh_global_agents(self) -> None:
-        try:
-            self._global_agents = self._services.agent_service.list_agents(include_archived=False)
-        except Exception as exc:
-            QMessageBox.warning(self, "Unable to Load Agents", str(exc))
-            self._global_agents = []
-
-    def _add_agent_to_conversation(self, agent_id: int) -> None:
-        snapshot = self._require_snapshot_for_agents()
-        if snapshot is None:
+    def _allow_agent_speaking_in_conversation(self, response_request_id: str) -> None:
+        response_request_id = response_request_id.strip()
+        if not response_request_id:
             return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
-        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
-        if agent_id in ordered_agent_ids:
-            return
-        active_agent_id = snapshot.effective_config.active_agent_id or ordered_agent_ids[0]
-        ordered_agent_ids.append(agent_id)
-        self._apply_agent_roster_change(ordered_agent_ids, active_agent_id=active_agent_id)
-
-    def _remove_agent_from_conversation(self, agent_id: int) -> None:
-        snapshot = self._require_snapshot_for_agents()
-        if snapshot is None:
-            return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
-        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
-        if agent_id not in ordered_agent_ids:
-            return
-        if len(ordered_agent_ids) <= 1:
-            QMessageBox.information(self, "Agent Required", "A conversation must keep at least one agent.")
-            return
-        updated_agent_ids = [item for item in ordered_agent_ids if item != agent_id]
-        active_agent_id = snapshot.effective_config.active_agent_id
-        if active_agent_id == agent_id or active_agent_id is None:
-            active_agent_id = updated_agent_ids[0]
-        self._apply_agent_roster_change(updated_agent_ids, active_agent_id=active_agent_id)
-
-    def _activate_agent_for_conversation(self, agent_id: int) -> None:
-        snapshot = self._require_snapshot_for_agents()
-        if snapshot is None:
-            return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
-        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
-        if agent_id not in ordered_agent_ids:
-            return
-        self._apply_agent_roster_change(ordered_agent_ids, active_agent_id=agent_id)
-
-    def _respond_as_agent_in_conversation(self, agent_id: int) -> None:
-        snapshot = self._require_snapshot_for_agents()
-        if snapshot is None:
-            return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
-        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
-        if agent_id not in ordered_agent_ids:
+        accept_request = getattr(self._services.conversation_service, "accept_agent_response_request", None)
+        if accept_request is None:
+            QMessageBox.information(self, "Remote Backend Required", "Connected bots can only be moderated on a remote backend.")
             return
         try:
-            prepared = self._services.chat_session_service.respond_as_agent(
-                self._conversation_id,
-                agent_id=agent_id,
-            )
+            accept_request(response_request_id)
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Trigger Reply", str(exc))
+            QMessageBox.warning(self, "Unable to Allow Speaking", str(exc))
             return
-
-        self._active_stream_id = prepared.stream_id
         self.refresh_from_database(force_full=False)
-        self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
-        self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
-        self._update_composer_actions()
 
-    def _summarize_agent_work_in_conversation(self, agent_id: int) -> None:
-        snapshot = self._require_snapshot_for_agents()
-        if snapshot is None:
-            return
-        if self._active_stream_id is not None:
-            QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
-            return
-        ordered_agent_ids = [item.agent_id for item in snapshot.agent_instances]
-        if agent_id not in ordered_agent_ids:
+    def _set_agent_speaking_permission_in_conversation(
+        self,
+        target_user_id: int,
+        can_speak: bool,
+        squelch: float,
+    ) -> None:
+        set_permission = getattr(self._services.conversation_service, "set_agent_speaking_permission", None)
+        if set_permission is None:
+            QMessageBox.information(self, "Remote Backend Required", "Connected bots can only be moderated on a remote backend.")
             return
         try:
-            prepared = self._services.chat_session_service.summarize_agent(
+            set_permission(
                 self._conversation_id,
-                agent_id=agent_id,
+                target_user_id=target_user_id,
+                can_speak=can_speak,
+                squelch=squelch,
             )
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Summarize Agent Work", str(exc))
-            return
-
-        self._active_stream_id = prepared.stream_id
-        self.refresh_from_database(force_full=False)
-        self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
-        self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
-        self._update_composer_actions()
-
-    def _apply_agent_roster_change(self, agent_ids: list[int], *, active_agent_id: int) -> None:
-        try:
-            self._services.conversation_service.set_agent_roster(
-                self._conversation_id,
-                agent_ids=agent_ids,
-                active_agent_id=active_agent_id,
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Unable to Update Participants", str(exc))
+            QMessageBox.warning(self, "Unable to Update Bot Speaking", str(exc))
             return
         self.refresh_from_database(force_full=False)
 
@@ -843,7 +748,7 @@ class ChatWindow(QMainWindow):
         self._set_executor_enabled(executor_key, enabled=True)
 
     def _set_executor_enabled(self, executor_key: str, *, enabled: bool) -> None:
-        snapshot = self._require_snapshot_for_agents()
+        snapshot = self._require_snapshot_for_participants()
         if snapshot is None:
             return
         if self._active_stream_id is not None:
@@ -867,7 +772,7 @@ class ChatWindow(QMainWindow):
             return
         self.refresh_from_database(force_full=False)
 
-    def _require_snapshot_for_agents(self) -> "ConversationSnapshot | None":
+    def _require_snapshot_for_participants(self) -> "ConversationSnapshot | None":
         if self._latest_snapshot is not None:
             return self._latest_snapshot
         try:
@@ -885,30 +790,6 @@ class ChatWindow(QMainWindow):
         tooltip = "Hide latest tool and thinking output" if self._show_tool_messages else "Show latest tool and thinking output"
         self._tool_output_button.setToolTip(tooltip)
         self._tool_output_button.setAccessibleName(tooltip)
-
-    def _update_summary_settings(
-        self,
-        auto_compress_enabled: bool,
-        auto_compress_threshold_chars: int,
-        summary_agent_id: object,
-    ) -> None:
-        try:
-            normalized_agent_id = int(summary_agent_id) if summary_agent_id is not None else None
-        except (TypeError, ValueError):
-            normalized_agent_id = None
-        self._last_auto_compress_trigger_key = None
-        try:
-            self._services.conversation_service.update_summary_settings(
-                self._conversation_id,
-                auto_compress_enabled=auto_compress_enabled,
-                auto_compress_threshold_chars=auto_compress_threshold_chars,
-                summary_agent_id=normalized_agent_id,
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Summary Settings", str(exc))
-            self.refresh_from_database(force_full=False)
-            return
-        self.refresh_from_database(force_full=False)
 
     def _generate_conversation_summary(self) -> None:
         agent_id = None
@@ -1246,7 +1127,7 @@ class ChatWindow(QMainWindow):
         self._summary_button.setEnabled(True)
         if self._summary_running:
             tooltip = (
-                "Generating a hidden chat summary with the configured summary agent. "
+                "Generating a hidden chat summary. "
                 f"Current saved coverage: {summarized_count}/{total_count} model-visible messages. "
                 "Right-click to view or append to the saved output."
             )
@@ -1258,7 +1139,7 @@ class ChatWindow(QMainWindow):
             )
         else:
             tooltip = (
-                "Generate and store a hidden chat summary with the configured summary agent. "
+                "Generate and store a hidden chat summary. "
                 f"No saved coverage yet: {summarized_count}/{total_count} model-visible messages."
             )
         self._summary_button.setToolTip(tooltip)
@@ -1490,8 +1371,10 @@ class ChatWindow(QMainWindow):
             return
         if event_name == "workspace.changed":
             reason = str(data.get("reason") or "")
-            if reason in {"agent_created", "agent_updated"} and self._agents_pane.isVisible():
-                self._refresh_global_agents()
+            if reason in {"agent_connector_registered", "agent_connector_unregistered"}:
+                if self._agents_pane.isVisible():
+                    self.refresh_from_database(force_full=False)
+                return
             if reason in {"executor_registered", "executor_unregistered"}:
                 if self._executor_event_affects_current_conversation(data):
                     self.refresh_from_database(force_full=False)
@@ -1524,6 +1407,14 @@ class ChatWindow(QMainWindow):
                 self._summary_running = False
                 self._summary_job_id = None
                 self._set_status("Summary failed")
+            self.refresh_from_database(force_full=False)
+            return
+        if event_name in {
+            "agent.hand_raised",
+            "agent.response_request.created",
+            "agent.response_request.updated",
+            "agent.speaking_permission.changed",
+        } and conversation_id == self._conversation_id:
             self.refresh_from_database(force_full=False)
 
     def _executor_event_affects_current_conversation(self, data: dict[str, object]) -> bool:
@@ -1665,7 +1556,7 @@ class ChatWindow(QMainWindow):
     def _active_agent_id_for_request(self, *, load_if_missing: bool = True) -> int | None:
         snapshot = self._latest_snapshot
         if snapshot is None and load_if_missing:
-            snapshot = self._require_snapshot_for_agents()
+            snapshot = self._require_snapshot_for_participants()
         if snapshot is None:
             return None
         active_agent_id = snapshot.effective_config.active_agent_id
@@ -1680,7 +1571,7 @@ class ChatWindow(QMainWindow):
             return False
         snapshot = self._latest_snapshot
         if snapshot is None:
-            snapshot = self._require_snapshot_for_agents()
+            snapshot = self._require_snapshot_for_participants()
         if snapshot is None:
             return False
         return not self._services.conversation_service.has_other_human_participants(

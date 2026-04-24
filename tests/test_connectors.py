@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import base64
 import tempfile
+import queue
+import threading
 import unittest
 from pathlib import Path
 
+from backend.auth import hash_password
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
 from connectors.directory_connector import DirectoryConnector
@@ -218,6 +222,503 @@ class ConnectorTests(unittest.TestCase):
 
             self.assertEqual(payload["content"], "# Demo\n")
 
+    def test_remote_interface_nodes_proxy_descriptor_updates_and_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            server = WorkspaceJSONServer(("0.0.0.0", 8765), backend)
+            client_id = server.open_client_session()
+            backend.workspace_service.create_remote_alias(
+                0,
+                title="Device",
+                host="127.0.0.1",
+                port=9100,
+                remote_node_id="/",
+            )
+
+            def fake_remote_request(_alias, method, params, *, timeout_seconds=None):
+                del timeout_seconds
+                if method == "workspace.list":
+                    return {
+                        "requested_path": "/",
+                        "resolved_path": "/",
+                        "current_node_id": None,
+                        "current_node_type": "root",
+                        "entries": [
+                            {
+                                "node_id": "panel/network",
+                                "project_id": 1,
+                                "node_type": "interface",
+                                "title": "Network Panel",
+                                "path": "panel / network",
+                                "is_container": False,
+                                "child_count": 0,
+                                "conversation_id": None,
+                                "remote_alias": None,
+                                "local_alias": None,
+                            }
+                        ],
+                    }
+                if method == "workspace.read_interface":
+                    self.assertEqual(params["node_id"], "127.0.0.1:9100/panel/network")
+                    return {
+                        "node_id": "panel/network",
+                        "title": "Network Panel",
+                        "path": "panel / network",
+                        "descriptor_json": {
+                            "fields": [
+                                {"id": "ssid", "widget": "text", "label": "SSID"},
+                                {"id": "dhcp", "widget": "checkbox", "label": "Use DHCP"},
+                            ],
+                            "actions": [{"id": "apply", "label": "Apply", "style": "primary"}],
+                        },
+                        "state_json": {"values": {"ssid": "lab-ap", "dhcp": True}},
+                        "state_token": "s1",
+                    }
+                if method == "workspace.read_interface_updates":
+                    self.assertEqual(params["node_id"], "127.0.0.1:9100/panel/network")
+                    self.assertEqual(params["since_state_token"], "s1")
+                    self.assertEqual(params["timeout_seconds"], 5.0)
+                    return {
+                        "node_id": "panel/network",
+                        "changes": [{"field_id": "ssid", "value": "lab-ap-2"}],
+                        "state_token": "s2",
+                    }
+                if method == "workspace.update_interface":
+                    self.assertEqual(params["node_id"], "127.0.0.1:9100/panel/network")
+                    self.assertEqual(params["base_state_token"], "s2")
+                    self.assertEqual(params["changes"], [{"field_id": "ssid", "value": "lab-ap-3"}])
+                    return {
+                        "node_id": "panel/network",
+                        "changes": [{"field_id": "ssid", "value": "lab-ap-3"}],
+                        "state_token": "s3",
+                    }
+                if method == "workspace.invoke_interface_action":
+                    self.assertEqual(params["node_id"], "127.0.0.1:9100/panel/network")
+                    self.assertEqual(params["action_id"], "apply")
+                    self.assertEqual(params["arguments_json"], {})
+                    self.assertEqual(params["base_state_token"], "s3")
+                    return {
+                        "node_id": "panel/network",
+                        "action_result_json": {"ok": True},
+                        "state_token": "s4",
+                    }
+                raise AssertionError(f"Unexpected method: {method}")
+
+            backend.workspace_service._remote_request = fake_remote_request
+
+            snapshot = backend.workspace_service.load_workspace()
+            panel_node = next(node for node in snapshot.tree_nodes if node.node_type == "interface")
+            self.assertEqual(panel_node.title, "Network Panel")
+            self.assertEqual(panel_node.id, "127.0.0.1:9100/panel/network")
+
+            descriptor_payload = server.dispatch(
+                client_id,
+                {"method": "workspace.read_interface", "params": {"node_id": panel_node.id}},
+            )
+            self.assertEqual(descriptor_payload["node_id"], "127.0.0.1:9100/panel/network")
+            self.assertEqual(descriptor_payload["descriptor_json"]["fields"][0]["id"], "ssid")
+            self.assertEqual(descriptor_payload["state_json"]["values"]["ssid"], "lab-ap")
+
+            updates_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.read_interface_updates",
+                    "params": {
+                        "node_id": panel_node.id,
+                        "since_state_token": "s1",
+                        "timeout_seconds": 5.0,
+                    },
+                },
+            )
+            self.assertEqual(updates_payload["state_token"], "s2")
+            self.assertEqual(updates_payload["changes"][0]["value"], "lab-ap-2")
+
+            updated_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.update_interface",
+                    "params": {
+                        "node_id": panel_node.id,
+                        "base_state_token": "s2",
+                        "changes": [{"field_id": "ssid", "value": "lab-ap-3"}],
+                    },
+                },
+            )
+            self.assertEqual(updated_payload["state_token"], "s3")
+
+            action_payload = server.dispatch(
+                client_id,
+                {
+                    "method": "workspace.invoke_interface_action",
+                    "params": {
+                        "node_id": panel_node.id,
+                        "action_id": "apply",
+                        "arguments_json": {},
+                        "base_state_token": "s3",
+                    },
+                },
+            )
+            self.assertEqual(action_payload["state_token"], "s4")
+            self.assertTrue(action_payload["action_result_json"]["ok"])
+
+    def test_dial_in_connector_registers_nodes_and_handles_interface_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            connector_user = backend.user_repository.create(
+                login_name="device-connector",
+                display_name="Device Connector",
+                password_hash=hash_password("connectorpw"),
+                role="connector",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            ui_client = server.open_client_session()
+            server.dispatch(
+                ui_client,
+                {
+                    "method": "auth.login",
+                    "params": {
+                        PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION,
+                        "login_name": "alice",
+                        "password": "pw123",
+                    },
+                },
+            )
+            connector_client = server.open_client_session()
+            login = server.dispatch(
+                connector_client,
+                {
+                    "method": "auth.login",
+                    "params": {
+                        PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION,
+                        "login_name": "device-connector",
+                        "password": "connectorpw",
+                    },
+                },
+            )
+            self.assertEqual(login["user_id"], connector_user.id)
+            self.assertEqual(login["user_role"], "connector")
+
+            registered = server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.register",
+                    "params": {
+                        "name": "Lab Device",
+                        "mount_title": "Lab Device",
+                        "root_child_count": 1,
+                        "supported_methods": ["workspace.list", "workspace.read_interface"],
+                    },
+                },
+            )
+            mount_node_id = registered["connector"]["mount_node_id"]
+            self.assertEqual(mount_node_id, "connector:device-connector")
+            qualified_mount_node_id = f"{server.node_authority}/{mount_node_id}"
+
+            snapshot = server.dispatch(ui_client, {"method": "workspace.load", "params": {}})
+            mount_node = next(node for node in snapshot["tree_nodes"] if node["id"] == qualified_mount_node_id)
+            self.assertEqual(mount_node["title"], "Lab Device")
+            self.assertEqual(mount_node["node_type"], "category")
+
+            list_result = _dispatch_in_thread(
+                server,
+                ui_client,
+                {"method": "workspace.list_node_children", "params": {"node_id": qualified_mount_node_id}},
+            )
+            list_event = _next_connector_request(server, connector_client)
+            self.assertEqual(list_event["method"], "workspace.list")
+            self.assertEqual(list_event["params"], {"path": "/"})
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.reply",
+                    "params": {
+                        "request_id": list_event["request_id"],
+                        "ok": True,
+                        "result": {
+                            "requested_path": "/",
+                            "resolved_path": "/",
+                            "current_node_id": None,
+                            "current_node_type": "root",
+                            "entries": [
+                                {
+                                    "node_id": "network",
+                                    "project_id": 1,
+                                    "node_type": "interface",
+                                    "title": "Network",
+                                    "path": "Config / Network",
+                                    "is_container": False,
+                                    "child_count": 0,
+                                    "conversation_id": None,
+                                    "remote_alias": None,
+                                    "local_alias": None,
+                                }
+                            ],
+                        },
+                    },
+                },
+            )
+            listed = list_result.get(timeout=2.0)
+            child = listed["tree_nodes"][0]
+            self.assertEqual(child["id"], f"{server.node_authority}/connector:device-connector/network")
+            self.assertEqual(child["node_type"], "interface")
+
+            read_result = _dispatch_in_thread(
+                server,
+                ui_client,
+                {
+                    "method": "workspace.read_interface",
+                    "params": {"node_id": child["id"]},
+                },
+            )
+            read_event = _next_connector_request(server, connector_client)
+            self.assertEqual(read_event["method"], "workspace.read_interface")
+            self.assertEqual(read_event["params"], {"node_id": "network"})
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.reply",
+                    "params": {
+                        "request_id": read_event["request_id"],
+                        "ok": True,
+                        "result": {
+                            "node_id": "network",
+                            "descriptor_json": {
+                                "fields": [{"id": "ssid", "widget": "text", "label": "SSID"}],
+                                "actions": [{"id": "apply", "label": "Apply"}],
+                            },
+                            "state_json": {"values": {"ssid": "lab-ap"}},
+                            "state_token": "s1",
+                        },
+                    },
+                },
+            )
+            payload = read_result.get(timeout=2.0)
+            self.assertEqual(payload["node_id"], f"{server.node_authority}/connector:device-connector/network")
+            self.assertEqual(payload["state_json"]["values"]["ssid"], "lab-ap")
+
+    def test_dial_in_connector_handles_interface_file_upload_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("pw123"),
+                role="user",
+            )
+            backend.user_repository.create(
+                login_name="device-connector",
+                display_name="Device Connector",
+                password_hash=hash_password("connectorpw"),
+                role="connector",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            ui_client = server.open_client_session()
+            server.dispatch(
+                ui_client,
+                {
+                    "method": "auth.login",
+                    "params": {
+                        PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION,
+                        "login_name": "alice",
+                        "password": "pw123",
+                    },
+                },
+            )
+            connector_client = server.open_client_session()
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "auth.login",
+                    "params": {
+                        PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION,
+                        "login_name": "device-connector",
+                        "password": "connectorpw",
+                    },
+                },
+            )
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.register",
+                    "params": {
+                        "name": "Lab Device",
+                        "mount_title": "Lab Device",
+                        "root_child_count": 1,
+                        "supported_methods": [
+                            "workspace.begin_interface_upload",
+                            "workspace.upload_interface_file_chunk",
+                            "workspace.finish_interface_upload",
+                            "workspace.cancel_interface_upload",
+                        ],
+                    },
+                },
+            )
+            node_id = f"{server.node_authority}/connector:device-connector/network"
+
+            begin_result = _dispatch_in_thread(
+                server,
+                ui_client,
+                {
+                    "method": "workspace.begin_interface_upload",
+                    "params": {
+                        "node_id": node_id,
+                        "field_id": "firmware",
+                        "filename": "fw.bin",
+                        "size_bytes": 5,
+                        "content_type": "application/octet-stream",
+                        "requested_chunk_size": 65536,
+                        "base_state_token": "s1",
+                        "client_upload_id": "client-upload-1",
+                        "last_modified_ms": 1234,
+                    },
+                },
+            )
+            begin_event = _next_connector_request(server, connector_client)
+            self.assertEqual(begin_event["method"], "workspace.begin_interface_upload")
+            self.assertEqual(
+                begin_event["params"],
+                {
+                    "node_id": "network",
+                    "field_id": "firmware",
+                    "filename": "fw.bin",
+                    "size_bytes": 5,
+                    "content_type": "application/octet-stream",
+                    "requested_chunk_size": 65536,
+                    "base_state_token": "s1",
+                    "client_upload_id": "client-upload-1",
+                    "last_modified_ms": 1234,
+                },
+            )
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.reply",
+                    "params": {
+                        "request_id": begin_event["request_id"],
+                        "ok": True,
+                        "result": {
+                            "upload_id": "upload-1",
+                            "accepted": True,
+                            "chunk_size": 5,
+                            "throttle_ms": 10,
+                        },
+                    },
+                },
+            )
+            self.assertEqual(begin_result.get(timeout=2.0)["upload_id"], "upload-1")
+
+            chunk_data = base64.b64encode(b"hello").decode("ascii")
+            chunk_result = _dispatch_in_thread(
+                server,
+                ui_client,
+                {
+                    "method": "workspace.upload_interface_file_chunk",
+                    "params": {
+                        "node_id": node_id,
+                        "field_id": "firmware",
+                        "upload_id": "upload-1",
+                        "offset": 0,
+                        "sequence": 0,
+                        "data_base64": chunk_data,
+                        "chunk_byte_length": 5,
+                    },
+                },
+            )
+            chunk_event = _next_connector_request(server, connector_client)
+            self.assertEqual(chunk_event["method"], "workspace.upload_interface_file_chunk")
+            self.assertEqual(
+                chunk_event["params"],
+                {
+                    "node_id": "network",
+                    "field_id": "firmware",
+                    "upload_id": "upload-1",
+                    "offset": 0,
+                    "sequence": 0,
+                    "data_base64": chunk_data,
+                    "chunk_byte_length": 5,
+                },
+            )
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.reply",
+                    "params": {
+                        "request_id": chunk_event["request_id"],
+                        "ok": True,
+                        "result": {
+                            "upload_id": "upload-1",
+                            "accepted": True,
+                            "bytes_received": 5,
+                            "throttle_ms": 1,
+                        },
+                    },
+                },
+            )
+            self.assertEqual(chunk_result.get(timeout=2.0)["bytes_received"], 5)
+
+            finish_result = _dispatch_in_thread(
+                server,
+                ui_client,
+                {
+                    "method": "workspace.finish_interface_upload",
+                    "params": {
+                        "node_id": node_id,
+                        "field_id": "firmware",
+                        "upload_id": "upload-1",
+                        "total_bytes": 5,
+                        "base_state_token": "s1",
+                    },
+                },
+            )
+            finish_event = _next_connector_request(server, connector_client)
+            self.assertEqual(finish_event["method"], "workspace.finish_interface_upload")
+            self.assertEqual(
+                finish_event["params"],
+                {
+                    "node_id": "network",
+                    "field_id": "firmware",
+                    "upload_id": "upload-1",
+                    "total_bytes": 5,
+                    "base_state_token": "s1",
+                },
+            )
+            server.dispatch(
+                connector_client,
+                {
+                    "method": "connector.reply",
+                    "params": {
+                        "request_id": finish_event["request_id"],
+                        "ok": True,
+                        "result": {
+                            "node_id": "network",
+                            "state_json": {
+                                "values": {
+                                    "uploads": {
+                                        "firmware": {
+                                            "filename": "fw.bin",
+                                            "size_bytes": 5,
+                                            "status": "stored",
+                                        }
+                                    }
+                                }
+                            },
+                            "state_token": "s2",
+                        },
+                    },
+                },
+            )
+            payload = finish_result.get(timeout=2.0)
+            self.assertEqual(payload["node_id"], node_id)
+            self.assertEqual(payload["state_json"]["values"]["uploads"]["firmware"]["status"], "stored")
+
     def test_directory_connector_exposes_directories_and_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -278,6 +779,48 @@ class ConnectorTests(unittest.TestCase):
         preview = connector.dispatch("workspace.read_file", {"node_id": contacts_listing["entries"][0]["node_id"]})
         self.assertIn("AIFW Bot", preview["content"])
         self.assertIn("Discord user ID: `999`", preview["content"])
+
+
+def _dispatch_in_thread(
+    server: WorkspaceJSONServer,
+    client_id: str,
+    request: dict[str, object],
+) -> queue.Queue[dict[str, object]]:
+    result_queue: queue.Queue[dict[str, object]] = queue.Queue(maxsize=1)
+
+    def _run() -> None:
+        try:
+            result_queue.put(server.dispatch(client_id, request))
+        except BaseException as exc:
+            result_queue.put({"__error__": exc})
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    return _RaisingQueue(result_queue, thread)
+
+
+def _next_connector_request(server: WorkspaceJSONServer, connector_client: str) -> dict[str, object]:
+    for _attempt in range(20):
+        for event in server.poll_client_events(connector_client, timeout_seconds=0.1):
+            if event.get("event") == "connector.request":
+                data = event.get("data")
+                if isinstance(data, dict):
+                    return data
+    raise AssertionError("Timed out waiting for connector.request event.")
+
+
+class _RaisingQueue(queue.Queue):
+    def __init__(self, inner: queue.Queue[dict[str, object]], thread: threading.Thread) -> None:
+        super().__init__(maxsize=1)
+        self._inner = inner
+        self._thread = thread
+
+    def get(self, *args, **kwargs):  # type: ignore[override]
+        payload = self._inner.get(*args, **kwargs)
+        self._thread.join(timeout=1.0)
+        if "__error__" in payload:
+            raise payload["__error__"]
+        return payload
 
 
 if __name__ == "__main__":

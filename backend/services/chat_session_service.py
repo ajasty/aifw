@@ -557,7 +557,12 @@ class ChatSessionService:
             content = message.content_markdown.strip()
             if not content:
                 continue
-            request_items.append({"role": message.role, "content": cls._format_message_for_model(message)})
+            request_items.append(
+                {
+                    "role": cls._provider_role_for_message(message),
+                    "content": cls._format_message_for_model(message),
+                }
+            )
         return request_items
 
     @staticmethod
@@ -693,11 +698,22 @@ class ChatSessionService:
             return "human", participant_name or "User"
         if participant_kind == "agent":
             return "agent", participant_name or (message.agent_name_snapshot or "Assistant")
+        if message.role == "agent":
+            return "agent", participant_name or (message.agent_name_snapshot or "Agent")
         if message.role == "assistant":
             return "agent", message.agent_name_snapshot or "Assistant"
         if message.role == "user":
             return "human", "User"
         return "", participant_name
+
+    @classmethod
+    def _provider_role_for_message(cls, message: Message) -> str:
+        participant_kind, _participant_name = cls._participant_identity(message)
+        if participant_kind == "agent" or message.role == "agent":
+            return "assistant"
+        if message.role in {"system", "user", "assistant", "tool"}:
+            return message.role
+        return "user"
 
     @staticmethod
     def _build_error_note(error_text: str) -> str:

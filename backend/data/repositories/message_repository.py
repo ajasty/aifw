@@ -19,23 +19,26 @@ class MessageRepository:
         role: str,
         content_markdown: str,
         status: str,
+        node_id: int | None = None,
         user_id: int | None = None,
         agent_instance_id: int | None = None,
         agent_name_snapshot: str | None = None,
         content_structured_json: dict[str, Any] | None = None,
     ) -> Message:
         timestamp = utc_now()
+        resolved_node_id = node_id if node_id is not None else self._node_id_for_conversation(conversation_id)
         with self._database.connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO messages (
-                    conversation_id, role, content_markdown, user_id, agent_instance_id, agent_name_snapshot,
+                    conversation_id, node_id, role, content_markdown, user_id, agent_instance_id, agent_name_snapshot,
                     content_structured_json, status, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
+                    resolved_node_id,
                     role,
                     content_markdown,
                     user_id,
@@ -52,14 +55,16 @@ class MessageRepository:
         return self._row_to_message(row)
 
     def list_by_conversation(self, conversation_id: int) -> list[Message]:
+        node_id = self._node_id_for_conversation(conversation_id)
         with self._database.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE conversation_id = ?
+                WHERE node_id = ?
+                   OR (node_id IS NULL AND conversation_id = ?)
                 ORDER BY created_at ASC, id ASC
                 """,
-                (conversation_id,),
+                (node_id, conversation_id),
             ).fetchall()
         return [self._row_to_message(row) for row in rows]
 
@@ -152,6 +157,7 @@ class MessageRepository:
         return self._row_to_message(row)
 
     def get_conversation_state_summary(self, conversation_id: int) -> tuple[int, str, int]:
+        node_id = self._node_id_for_conversation(conversation_id)
         with self._database.connection() as conn:
             row = conn.execute(
                 """
@@ -160,9 +166,10 @@ class MessageRepository:
                     COALESCE(MAX(updated_at), '') AS max_updated_at,
                     COALESCE(MAX(id), 0) AS max_id
                 FROM messages
-                WHERE conversation_id = ?
+                WHERE node_id = ?
+                   OR (node_id IS NULL AND conversation_id = ?)
                 """,
-                (conversation_id,),
+                (node_id, conversation_id),
             ).fetchone()
         if row is None:
             return 0, "", 0
@@ -178,6 +185,7 @@ class MessageRepository:
         return Message(
             id=int(row["id"]),
             conversation_id=int(row["conversation_id"]),
+            node_id=int(row["node_id"]) if _row_get(row, "node_id") is not None else None,
             role=str(row["role"]),
             content_markdown=str(row["content_markdown"] or ""),
             user_id=int(row["user_id"]) if row["user_id"] is not None else None,
@@ -188,3 +196,24 @@ class MessageRepository:
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
+
+    def _node_id_for_conversation(self, conversation_id: int) -> int:
+        with self._database.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT tree_node_id
+                FROM conversations
+                WHERE id = ?
+                """,
+                (int(conversation_id),),
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        return int(row["tree_node_id"])
+
+
+def _row_get(row: sqlite3.Row, name: str):
+    try:
+        return row[name]
+    except (KeyError, IndexError):
+        return None

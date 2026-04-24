@@ -60,16 +60,27 @@ class TreeRepository:
         node_type: str,
         title: str,
         metadata_json: dict[str, Any] | None = None,
+        can_have_children: bool | None = None,
+        can_have_messages: bool | None = None,
+        is_conversation: bool | None = None,
     ) -> TreeNode:
         timestamp = utc_now()
         sort_order = self.next_sort_order(project_id=project_id, parent_id=parent_id)
+        flags = _node_flags_for_type(
+            node_type,
+            can_have_children=can_have_children,
+            can_have_messages=can_have_messages,
+            is_conversation=is_conversation,
+        )
         with self._database.connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO tree_nodes (
-                    stable_id, project_id, parent_id, node_type, title, sort_order, metadata_json, created_at, updated_at
+                    stable_id, project_id, parent_id, node_type, title, sort_order,
+                    can_have_children, can_have_messages, is_conversation,
+                    metadata_json, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     self._next_stable_id(conn),
@@ -78,6 +89,9 @@ class TreeRepository:
                     node_type,
                     title,
                     sort_order,
+                    1 if flags["can_have_children"] else 0,
+                    1 if flags["can_have_messages"] else 0,
+                    1 if flags["is_conversation"] else 0,
                     json.dumps(metadata_json or {}, sort_keys=True),
                     timestamp,
                     timestamp,
@@ -187,6 +201,9 @@ class TreeRepository:
             node_type=str(row["node_type"]),
             title=str(row["title"]),
             sort_order=int(row["sort_order"]),
+            can_have_children=_row_bool(row, "can_have_children", default=_default_can_have_children(str(row["node_type"]))),
+            can_have_messages=_row_bool(row, "can_have_messages", default=str(row["node_type"]) == "conversation"),
+            is_conversation=_row_bool(row, "is_conversation", default=str(row["node_type"]) == "conversation"),
             remote_alias=normalize_remote_alias(
                 metadata.get(REMOTE_ALIAS_METADATA_KEY),
                 mount_node_id=node_id,
@@ -208,3 +225,28 @@ def _row_has_key(row: sqlite3.Row, key: str) -> bool:
         return key in row.keys()
     except AttributeError:
         return key in row
+
+
+def _row_bool(row: sqlite3.Row, key: str, *, default: bool) -> bool:
+    if not _row_has_key(row, key) or row[key] is None:
+        return default
+    return bool(row[key])
+
+
+def _default_can_have_children(node_type: str) -> bool:
+    return node_type in {"project", "category", "conversation", "remote_alias"}
+
+
+def _node_flags_for_type(
+    node_type: str,
+    *,
+    can_have_children: bool | None,
+    can_have_messages: bool | None,
+    is_conversation: bool | None,
+) -> dict[str, bool]:
+    inferred_conversation = node_type == "conversation"
+    return {
+        "can_have_children": _default_can_have_children(node_type) if can_have_children is None else can_have_children,
+        "can_have_messages": inferred_conversation if can_have_messages is None else can_have_messages,
+        "is_conversation": inferred_conversation if is_conversation is None else is_conversation,
+    }

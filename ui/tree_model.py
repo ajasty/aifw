@@ -175,9 +175,9 @@ class WorkspaceTreeModel(QAbstractItemModel):
         if node is None:
             return flags
         is_read_only = bool(node.metadata_json.get("read_only"))
-        if node.node_type == "category" and node.local_alias is None and not is_read_only:
+        if node.can_have_children and node.local_alias is None and not is_read_only:
             flags |= Qt.ItemFlag.ItemIsDragEnabled
-        if node.node_type in {"project", "category"} and not is_read_only:
+        if node.can_have_children and not is_read_only:
             flags |= Qt.ItemFlag.ItemIsDropEnabled
         return flags
 
@@ -196,7 +196,7 @@ class WorkspaceTreeModel(QAbstractItemModel):
             if not index.isValid() or index.column() != 0:
                 continue
             node = self.node_from_index(index)
-            if node is None or node.node_type != "category" or node.local_alias is not None:
+            if node is None or not node.can_have_children or node.local_alias is not None:
                 continue
             mime_data.setData(self.MIME_NODE_ID, str(node.id).encode("utf-8"))
             break
@@ -223,7 +223,7 @@ class WorkspaceTreeModel(QAbstractItemModel):
             return False
         if bool(target_node.metadata_json.get("read_only")):
             return False
-        return target_node.node_type in {"project", "category"} and source_node_id != target_node.id
+        return target_node.can_have_children and source_node_id != target_node.id
 
     def dropMimeData(
         self,
@@ -487,4 +487,5 @@ class WorkspaceTreeModel(QAbstractItemModel):
             "conversation": style.standardIcon(QStyle.StandardPixmap.SP_FileIcon),
             "remote_alias": style.standardIcon(QStyle.StandardPixmap.SP_DriveNetIcon),
             "file": style.standardIcon(QStyle.StandardPixmap.SP_FileIcon),
+            "interface": style.standardIcon(QStyle.StandardPixmap.SP_ComputerIcon),
         }

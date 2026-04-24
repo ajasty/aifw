@@ -13,7 +13,6 @@ from ui.app.config import (
 )
 from client.process_manager import BackendServerProcessManager
 from client.remote_services import (
-    RemoteAgentService,
     RemoteBackendSettingsService,
     RemoteChatSessionService,
     RemoteConversationService,
@@ -41,7 +40,6 @@ class AppServices:
     backend_process_manager: BackendServerProcessManager
     settings_service: SettingsService
     window_state_service: WindowStateService
-    agent_service: object
     workspace_service: object
     conversation_service: object
     chat_session_service: object
@@ -77,7 +75,6 @@ def create_main_window(app: QApplication) -> MainWindow:
         raise RuntimeError(f"Failed to initialize backend using {config_path}: {exc}") from exc
     settings_service.configure_backend(remote_backend_settings)
     window_state_service = WindowStateService()
-    agent_service = RemoteAgentService(connection)
     workspace_service = RemoteWorkspaceService(connection)
     conversation_service = RemoteConversationService(connection, settings_service)
     chat_session_service = RemoteChatSessionService(connection)
@@ -92,7 +89,6 @@ def create_main_window(app: QApplication) -> MainWindow:
         backend_process_manager=process_manager,
         settings_service=settings_service,
         window_state_service=window_state_service,
-        agent_service=agent_service,
         workspace_service=workspace_service,
         conversation_service=conversation_service,
         chat_session_service=chat_session_service,

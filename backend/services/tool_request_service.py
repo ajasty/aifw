@@ -503,9 +503,9 @@ class ToolRequestService:
             node = self._tree_repository.get(int(target_node_id))
             if node is None:
                 raise LookupError(f"Workspace target node {target_node_id} was not found")
-            if node.node_type not in {"project", "category", "conversation"}:
+            if not node.can_have_children and not node.is_conversation:
                 raise ValueError(f"Executors cannot attach to node type '{node.node_type}'.")
-            if node.node_type == "conversation":
+            if node.is_conversation:
                 conversation = self._conversation_repository.get_by_tree_node_id(node.id)
                 if conversation is None:
                     raise LookupError(f"Conversation target node {node.id} was not found")

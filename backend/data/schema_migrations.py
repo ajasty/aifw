@@ -6,7 +6,7 @@ import json
 from lib.stable_ids import generate_stable_id
 
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 6
 TOP_PROJECT_NAME = "top"
 CATEGORY_SETTINGS_KEY = "category_settings"
 
@@ -33,6 +33,18 @@ def run_schema_migrations(conn: object, *, backend: str) -> None:
             _upgrade_2_to_3(conn, backend=backend)
             version = 3
             continue
+        if version == 3:
+            _upgrade_3_to_4(conn, backend=backend)
+            version = 4
+            continue
+        if version == 4:
+            _upgrade_4_to_5(conn, backend=backend)
+            version = 5
+            continue
+        if version == 5:
+            _upgrade_5_to_6(conn, backend=backend)
+            version = 6
+            continue
         raise RuntimeError(f"No migration path from schema version {version}.")
 
 
@@ -55,6 +67,27 @@ def _upgrade_2_to_3(conn: object, *, backend: str) -> None:
     _set_schema_version(conn, 3)
 
 
+def _upgrade_3_to_4(conn: object, *, backend: str) -> None:
+    del backend
+    _backfill_node_capability_flags(conn)
+    _backfill_message_node_ids(conn)
+    _backfill_agent_conversation_memberships(conn)
+    _set_schema_version(conn, 4)
+
+
+def _upgrade_4_to_5(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        _relax_sqlite_tree_node_type_check_for_interface(conn)
+    _backfill_node_capability_flags(conn)
+    _set_schema_version(conn, 5)
+
+
+def _upgrade_5_to_6(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        _relax_sqlite_user_role_check_for_connector(conn)
+    _set_schema_version(conn, 6)
+
+
 def _relax_sqlite_tree_node_type_check(conn: object) -> None:
     conn.execute("PRAGMA writable_schema = ON")
     conn.execute(
@@ -68,6 +101,42 @@ def _relax_sqlite_tree_node_type_check(conn: object) -> None:
         WHERE type = 'table'
           AND name = 'tree_nodes'
           AND sql LIKE "%CHECK(node_type IN ('project', 'category', 'conversation'))%"
+        """
+    )
+    conn.execute("PRAGMA writable_schema = OFF")
+
+
+def _relax_sqlite_tree_node_type_check_for_interface(conn: object) -> None:
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(
+        """
+        UPDATE sqlite_schema
+        SET sql = replace(
+            sql,
+            "CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file'))",
+            "CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file', 'interface'))"
+        )
+        WHERE type = 'table'
+          AND name = 'tree_nodes'
+          AND sql LIKE "%CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file'))%"
+        """
+    )
+    conn.execute("PRAGMA writable_schema = OFF")
+
+
+def _relax_sqlite_user_role_check_for_connector(conn: object) -> None:
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(
+        """
+        UPDATE sqlite_schema
+        SET sql = replace(
+            sql,
+            "CHECK(role IN ('admin', 'agent', 'agent_connector', 'executor', 'guest', 'user'))",
+            "CHECK(role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'guest', 'user'))"
+        )
+        WHERE type = 'table'
+          AND name = 'users'
+          AND sql LIKE "%CHECK(role IN ('admin', 'agent', 'agent_connector', 'executor', 'guest', 'user'))%"
         """
     )
     conn.execute("PRAGMA writable_schema = OFF")
@@ -313,6 +382,101 @@ def _collect_subtree_ids(conn: object, root_id: int) -> set[int]:
         collected.add(node_id)
         stack.extend(children_by_parent.get(node_id, []))
     return collected
+
+
+def _backfill_node_capability_flags(conn: object) -> None:
+    timestamp = _timestamp()
+    conn.execute(
+        """
+        UPDATE tree_nodes
+        SET
+            can_have_children = CASE
+                WHEN node_type IN ('project', 'category', 'conversation', 'remote_alias') THEN 1
+                ELSE 0
+            END,
+            can_have_messages = CASE WHEN node_type = 'conversation' THEN 1 ELSE 0 END,
+            is_conversation = CASE WHEN node_type = 'conversation' THEN 1 ELSE 0 END,
+            updated_at = ?
+        WHERE
+            can_have_children IS NULL
+            OR can_have_messages IS NULL
+            OR is_conversation IS NULL
+            OR (node_type = 'conversation' AND (can_have_messages = 0 OR is_conversation = 0))
+            OR (node_type IN ('project', 'category', 'remote_alias') AND can_have_children = 0)
+            OR (node_type IN ('file', 'interface') AND can_have_children != 0)
+        """,
+        (timestamp,),
+    )
+
+
+def _backfill_message_node_ids(conn: object) -> None:
+    conn.execute(
+        """
+        UPDATE messages
+        SET node_id = (
+            SELECT conversations.tree_node_id
+            FROM conversations
+            WHERE conversations.id = messages.conversation_id
+        )
+        WHERE node_id IS NULL OR node_id = 0
+        """
+    )
+
+
+def _backfill_agent_conversation_memberships(conn: object) -> None:
+    timestamp = _timestamp()
+    rows = conn.execute(
+        """
+        SELECT
+            asp.conversation_id,
+            asp.user_id,
+            asp.granted_by_user_id,
+            asp.squelch,
+            c.tree_node_id
+        FROM agent_speaking_permissions asp
+        JOIN conversations c ON c.id = asp.conversation_id
+        """
+    ).fetchall()
+    for row in rows:
+        node_id = _optional_int(_row_value(row, "tree_node_id"))
+        user_id = _optional_int(_row_value(row, "user_id"))
+        if node_id is None or user_id is None:
+            continue
+        existing = conn.execute(
+            """
+            SELECT node_id
+            FROM agent_conversation_memberships
+            WHERE node_id = ? AND user_id = ?
+            """,
+            (node_id, user_id),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE agent_conversation_memberships
+                SET can_hear = 1, can_speak = 1, squelch = ?, updated_at = ?
+                WHERE node_id = ? AND user_id = ?
+                """,
+                (_row_value(row, "squelch") or 0.5, timestamp, node_id, user_id),
+            )
+            continue
+        conn.execute(
+            """
+            INSERT INTO agent_conversation_memberships (
+                node_id, user_id, invited_by_user_id, can_hear, can_speak, squelch,
+                room_instructions, source, created_at, updated_at
+            )
+            VALUES (?, ?, ?, 1, 1, ?, '', 'speaking_permission_migration', ?, ?)
+            """,
+            (
+                node_id,
+                user_id,
+                _optional_int(_row_value(row, "granted_by_user_id")),
+                _row_value(row, "squelch") or 0.5,
+                timestamp,
+                timestamp,
+            ),
+        )
 
 
 def _project_root_category_metadata(*, project: object, root: object) -> dict[str, object]:

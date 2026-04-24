@@ -96,6 +96,35 @@ class WorkspaceAccessPolicy:
             return True
         return any(self.user_can_access_node(user, node, right=right) for node in path_items)
 
+    def user_can_moderate_conversation_path(
+        self,
+        user: User | None,
+        project: Project | None,
+        path: Iterable[TreeNode],
+        conversation: Any,
+    ) -> bool:
+        if project is None or project.archived or user is None or user.disabled:
+            return False
+        if user.role == "admin":
+            return True
+        user_id = getattr(user, "id", None)
+        if user_id is not None and getattr(conversation, "created_by_user_id", None) == user_id:
+            return True
+        if user_id is not None and project.created_by_user_id == user_id:
+            return True
+        if user_owns_personal_project(project, user_id):
+            return True
+        path_items = list(path)
+        target_group_ids = {
+            group_id
+            for group_id in (
+                getattr(project, "access_group_id", None),
+                *(getattr(node, "access_group_id", None) for node in path_items),
+            )
+            if group_id is not None
+        }
+        return self.user_has_any_target_group_right(user, target_group_ids, "moderate")
+
     def user_has_any_target_group_right(
         self,
         user: User | None,

@@ -112,10 +112,8 @@ Project Layout
   - `settings_service.py`: client-only QSettings preferences
   - `window_state_service.py`: window geometry/open-window restore state
 - `ui/`
-  - `main_window.py`: workspace tree, preview pane, workspace toolbar, agent
-    editor dock
+  - `main_window.py`: workspace tree, preview pane, workspace toolbar
   - `chat_window.py`: chat UI, status/header, transcript, participants pane
-  - `agent_editor_dock.py`: global agent library/editor
   - `conversation_agents_pane.py`: right-side participants pane for one
     conversation
   - `dialogs/`: root-category/category/conversation/workspace settings dialogs
@@ -813,8 +811,6 @@ Main window:
 - right-side preview pane for workspace/category/conversation summaries
 - menu bar intentionally hidden
 - primary command surface is the `Workspace` toolbar
-- includes an `Agent Editor` action and right-side dock
-- the agent editor is global, not per-conversation
 - the toolbar can still be restored if hidden
 
 Workspace defaults dialog:
@@ -828,12 +824,6 @@ Workspace defaults dialog:
   - restore windows
   - default inheritance
   - auto titles
-
-Agent editor dock:
-- edits global `Agent` definitions
-- supports create, update, archive/restore
-- blank model/profile/thinking/temperature fields mean inherit the conversation
-  base config when that agent is active
 
 Chat window:
 - one top-level window per conversation
@@ -859,11 +849,9 @@ Participants pane:
 - right-side pane showing:
   - top non-removable human participant
   - any matching executors for the conversation
-  - agent participants
-- double-clicking an agent makes it active
-- when more than one agent is present, a `Reply as Selected` button can manually
-  trigger the selected agent's next turn using the current transcript state
-- add/remove/manual reply is disabled while a response is in progress
+  - connected `agent_connector` bots
+- executor enable/disable and connector-bot speaking moderation are disabled
+  while a response is in progress
 
 Conversation settings dialog:
 - still edits the conversation base layer
@@ -888,8 +876,6 @@ Hidden chat summaries:
 - summaries are stored in `conversation_summaries`, not as visible messages
 - future prompt construction sends the latest complete summary plus messages
   newer than `through_message_id`
-- visible per-agent `Summarize Work` remains separate and still creates a normal
-  assistant message
 
 API Usage Metric
 ----------------

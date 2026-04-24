@@ -1,6 +1,8 @@
 from lib.workspace_protocol.codec import (
     serialize_agent,
     serialize_agent_instance,
+    serialize_agent_registration,
+    serialize_agent_response_request,
     serialize_category_settings,
     serialize_category_summary,
     serialize_conversation,
@@ -21,6 +23,8 @@ from lib.workspace_protocol.codec import (
 __all__ = [
     "serialize_agent",
     "serialize_agent_instance",
+    "serialize_agent_registration",
+    "serialize_agent_response_request",
     "serialize_category_settings",
     "serialize_category_summary",
     "serialize_conversation",

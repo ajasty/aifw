@@ -13,7 +13,7 @@ from backend.models.conversation_summary import ConversationSummary
 from backend.models.message import Message
 from backend.models.project import Project
 from backend.models.tree_node import TreeNode
-from lib.workspace_protocol.entities import RemoteAlias
+from lib.workspace_protocol.entities import AgentResponseRequest, RemoteAlias
 from ui.services.message_payloads import build_message_payload as build_rendered_message_payload
 from lib.workspace_protocol.contracts import (
     AgentAddressResult,
@@ -40,6 +40,7 @@ from .model_codec import (
     conversation_snapshot_from_dict,
     effective_config_from_dict,
     message_from_dict,
+    agent_response_request_from_dict,
     executor_registration_from_dict,
     move_targets_from_dict,
     project_from_dict,
@@ -235,6 +236,55 @@ class RemoteWorkspaceService:
 
     def read_file(self, node_id: object, *, max_bytes: int = 65536) -> dict[str, object]:
         return self._connection.request("workspace.read_file", {"node_id": node_id, "max_bytes": max_bytes})
+
+    def read_interface(self, node_id: object) -> dict[str, object]:
+        return self._connection.request("workspace.read_interface", {"node_id": node_id})
+
+    def read_interface_updates(
+        self,
+        node_id: object,
+        *,
+        since_state_token: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {"node_id": node_id}
+        if since_state_token is not None:
+            payload["since_state_token"] = since_state_token
+        if timeout_seconds is not None:
+            payload["timeout_seconds"] = timeout_seconds
+        return self._connection.request("workspace.read_interface_updates", payload)
+
+    def update_interface(
+        self,
+        node_id: object,
+        *,
+        changes: list[dict[str, object]],
+        base_state_token: str | None = None,
+        client_mutation_id: str | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {"node_id": node_id, "changes": [dict(item) for item in changes]}
+        if base_state_token is not None:
+            payload["base_state_token"] = base_state_token
+        if client_mutation_id is not None:
+            payload["client_mutation_id"] = client_mutation_id
+        return self._connection.request("workspace.update_interface", payload)
+
+    def invoke_interface_action(
+        self,
+        node_id: object,
+        *,
+        action_id: str,
+        arguments_json: dict[str, object] | None = None,
+        base_state_token: str | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "node_id": node_id,
+            "action_id": action_id,
+            "arguments_json": dict(arguments_json or {}),
+        }
+        if base_state_token is not None:
+            payload["base_state_token"] = base_state_token
+        return self._connection.request("workspace.invoke_interface_action", payload)
 
     def get_state_token(self) -> str:
         payload = self._connection.request("workspace.get_state_token")
@@ -722,6 +772,94 @@ class RemoteConversationService:
             disabled_executor_keys=disabled_executor_keys,
         )
 
+    def accept_agent_response_request(self, response_request_id: str) -> AgentResponseRequest:
+        payload = self._connection.request(
+            "agent.response_request.accept",
+            {"response_request_id": response_request_id},
+        )
+        return agent_response_request_from_dict(dict(payload["response_request"]))
+
+    def create_agent_response_request(
+        self,
+        conversation_id: int,
+        *,
+        target_user_id: int | None = None,
+        target_login_name: str = "",
+        reason: str = "",
+        host_payload: dict[str, object] | None = None,
+        cause_request_id: str | None = None,
+        cause_message_id: int | None = None,
+    ) -> AgentResponseRequest:
+        params: dict[str, object] = {
+            "conversation_id": int(conversation_id),
+            "reason": reason,
+        }
+        if target_user_id is not None:
+            params["target_user_id"] = int(target_user_id)
+        if target_login_name:
+            params["target_login_name"] = target_login_name
+        if host_payload:
+            params["host_payload"] = dict(host_payload)
+        if cause_request_id:
+            params["cause_request_id"] = cause_request_id
+        if cause_message_id is not None:
+            params["cause_message_id"] = int(cause_message_id)
+        payload = self._connection.request("agent.response_request.create", params)
+        return agent_response_request_from_dict(dict(payload["response_request"]))
+
+    def decline_agent_response_request(self, response_request_id: str) -> AgentResponseRequest:
+        payload = self._connection.request(
+            "agent.response_request.decline",
+            {"response_request_id": response_request_id},
+        )
+        return agent_response_request_from_dict(dict(payload["response_request"]))
+
+    def set_agent_speaking_permission(
+        self,
+        conversation_id: int,
+        *,
+        target_user_id: int,
+        can_speak: bool,
+        squelch: float = 0.5,
+    ) -> dict[str, object]:
+        return dict(
+            self._connection.request(
+                "agent.speaking_permission.set",
+                {
+                    "conversation_id": conversation_id,
+                    "target_user_id": target_user_id,
+                    "can_speak": can_speak,
+                    "squelch": squelch,
+                },
+            )
+        )
+
+    def set_agent_conversation_membership(
+        self,
+        conversation_id: int,
+        *,
+        target_user_id: int,
+        can_hear: bool = True,
+        can_speak: bool = False,
+        squelch: float = 0.5,
+        room_instructions: str = "",
+        source: str = "manual",
+    ) -> dict[str, object]:
+        return dict(
+            self._connection.request(
+                "agent.conversation_membership.set",
+                {
+                    "conversation_id": conversation_id,
+                    "target_user_id": target_user_id,
+                    "can_hear": can_hear,
+                    "can_speak": can_speak,
+                    "squelch": squelch,
+                    "room_instructions": room_instructions,
+                    "source": source,
+                },
+            )
+        )
+
     def auto_title_from_first_user_message(self, conversation_id: int, user_text: str) -> Conversation:
         snapshot = self.get_snapshot(conversation_id)
         if not self._settings_service.should_auto_generate_titles():
@@ -914,6 +1052,8 @@ class RemoteConversationService:
             return "human", participant_name or "User"
         if participant_kind == "agent":
             return "agent", participant_name or (message.agent_name_snapshot or "Assistant")
+        if message.role == "agent":
+            return "agent", participant_name or (message.agent_name_snapshot or "Agent")
         if message.role == "assistant":
             return "agent", message.agent_name_snapshot or "Assistant"
         if message.role == "user":

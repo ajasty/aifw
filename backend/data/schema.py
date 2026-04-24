@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS users (
     login_name TEXT NOT NULL,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+    role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'guest', 'user')),
     access_group_ids_json TEXT NOT NULL DEFAULT '[]',
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -96,9 +96,12 @@ CREATE TABLE IF NOT EXISTS tree_nodes (
     project_id INTEGER NOT NULL,
     parent_id INTEGER NULL,
     access_group_id INTEGER NULL,
-    node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file')),
+    node_type TEXT NOT NULL CHECK(node_type IN ('project', 'category', 'conversation', 'remote_alias', 'file', 'interface')),
     title TEXT NOT NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    can_have_children INTEGER NOT NULL DEFAULT 1,
+    can_have_messages INTEGER NOT NULL DEFAULT 0,
+    is_conversation INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -175,7 +178,8 @@ CREATE TABLE IF NOT EXISTS agent_instances (
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id INTEGER NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('system', 'user', 'assistant', 'tool')),
+    node_id INTEGER NULL,
+    role TEXT NOT NULL CHECK(role IN ('system', 'user', 'agent', 'assistant', 'tool')),
     content_markdown TEXT NOT NULL DEFAULT '',
     user_id INTEGER NULL,
     agent_instance_id INTEGER NULL,
@@ -185,6 +189,7 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
@@ -202,6 +207,59 @@ CREATE TABLE IF NOT EXISTS conversation_summaries (
     updated_at TEXT NOT NULL,
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
     FOREIGN KEY(created_by_agent_id) REFERENCES agents(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_response_requests (
+    id TEXT PRIMARY KEY,
+    conversation_id INTEGER NOT NULL,
+    target_user_id INTEGER NULL,
+    target_login_name TEXT NOT NULL DEFAULT '',
+    target_display_name TEXT NOT NULL DEFAULT '',
+    request_kind TEXT NOT NULL CHECK(request_kind IN ('direct', 'raise_hand', 'default_invite', 'system')),
+    status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'declined', 'completed', 'expired', 'cancelled')),
+    cause_request_id TEXT NULL,
+    cause_message_id INTEGER NULL,
+    requested_by_user_id INTEGER NULL,
+    requested_by_client_id TEXT NULL,
+    response_message_id INTEGER NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    host_payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(target_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(response_message_id) REFERENCES messages(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_speaking_permissions (
+    conversation_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    granted_by_user_id INTEGER NULL,
+    squelch REAL NOT NULL DEFAULT 0.5,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(conversation_id, user_id),
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(granted_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_conversation_memberships (
+    node_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    invited_by_user_id INTEGER NULL,
+    can_hear INTEGER NOT NULL DEFAULT 1,
+    can_speak INTEGER NOT NULL DEFAULT 0,
+    squelch REAL NOT NULL DEFAULT 0.5,
+    room_instructions TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(node_id, user_id),
+    FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(invited_by_user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -299,11 +357,29 @@ ON agent_instances(conversation_id, is_active, id);
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
 ON messages(conversation_id, created_at, id);
 
+CREATE INDEX IF NOT EXISTS idx_messages_node_created
+ON messages(node_id, created_at, id);
+
 CREATE INDEX IF NOT EXISTS idx_messages_user
 ON messages(user_id, created_at, id);
 
 CREATE INDEX IF NOT EXISTS idx_conversation_summaries_conversation
 ON conversation_summaries(conversation_id, updated_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_response_requests_conversation
+ON agent_response_requests(conversation_id, updated_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_response_requests_target_status
+ON agent_response_requests(target_user_id, status, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_agent_speaking_permissions_user
+ON agent_speaking_permissions(user_id, conversation_id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_conversation_memberships_user
+ON agent_conversation_memberships(user_id, node_id);
+
+CREATE INDEX IF NOT EXISTS idx_agent_conversation_memberships_hear
+ON agent_conversation_memberships(node_id, can_hear, user_id);
 
 CREATE INDEX IF NOT EXISTS idx_app_settings_updated
 ON app_settings(updated_at);
@@ -430,6 +506,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         node_type VARCHAR(32) NOT NULL,
         title VARCHAR(255) NOT NULL,
         sort_order BIGINT NOT NULL DEFAULT 0,
+        can_have_children TINYINT(1) NOT NULL DEFAULT 1,
+        can_have_messages TINYINT(1) NOT NULL DEFAULT 0,
+        is_conversation TINYINT(1) NOT NULL DEFAULT 0,
         metadata_json LONGTEXT NULL,
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
@@ -516,6 +595,7 @@ MYSQL_SCHEMA_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS messages (
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         conversation_id BIGINT NOT NULL,
+        node_id BIGINT NULL,
         role VARCHAR(32) NOT NULL,
         content_markdown LONGTEXT NULL,
         user_id BIGINT NULL,
@@ -527,6 +607,8 @@ MYSQL_SCHEMA_STATEMENTS = [
         updated_at VARCHAR(64) NOT NULL,
         CONSTRAINT fk_messages_conversation
             FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_messages_node
+            FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
         CONSTRAINT fk_messages_user
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -548,6 +630,72 @@ MYSQL_SCHEMA_STATEMENTS = [
             FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
         CONSTRAINT fk_conversation_summaries_created_by_agent
             FOREIGN KEY (created_by_agent_id) REFERENCES agents(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_response_requests (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        conversation_id BIGINT NOT NULL,
+        target_user_id BIGINT NULL,
+        target_login_name VARCHAR(191) NOT NULL DEFAULT '',
+        target_display_name VARCHAR(255) NOT NULL DEFAULT '',
+        request_kind VARCHAR(32) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        cause_request_id VARCHAR(64) NULL,
+        cause_message_id BIGINT NULL,
+        requested_by_user_id BIGINT NULL,
+        requested_by_client_id VARCHAR(64) NULL,
+        response_message_id BIGINT NULL,
+        reason LONGTEXT NULL,
+        host_payload_json LONGTEXT NULL,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        CONSTRAINT fk_agent_response_requests_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_response_requests_target_user
+            FOREIGN KEY (target_user_id) REFERENCES users(id) ON DELETE SET NULL,
+        CONSTRAINT fk_agent_response_requests_requested_by_user
+            FOREIGN KEY (requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL,
+        CONSTRAINT fk_agent_response_requests_response_message
+            FOREIGN KEY (response_message_id) REFERENCES messages(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_speaking_permissions (
+        conversation_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        granted_by_user_id BIGINT NULL,
+        squelch DOUBLE NOT NULL DEFAULT 0.5,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY (conversation_id, user_id),
+        CONSTRAINT fk_agent_speaking_permissions_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_speaking_permissions_user
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_speaking_permissions_granted_by
+            FOREIGN KEY (granted_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_conversation_memberships (
+        node_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        invited_by_user_id BIGINT NULL,
+        can_hear TINYINT(1) NOT NULL DEFAULT 1,
+        can_speak TINYINT(1) NOT NULL DEFAULT 0,
+        squelch DOUBLE NOT NULL DEFAULT 0.5,
+        room_instructions LONGTEXT NULL,
+        source VARCHAR(64) NOT NULL DEFAULT 'manual',
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY (node_id, user_id),
+        CONSTRAINT fk_agent_conversation_memberships_node
+            FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_conversation_memberships_user
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        CONSTRAINT fk_agent_conversation_memberships_invited_by
+            FOREIGN KEY (invited_by_user_id) REFERENCES users(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -617,8 +765,14 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_agent_instances_conversation_order": "CREATE INDEX idx_agent_instances_conversation_order ON agent_instances(conversation_id, sort_order, id)",
     "idx_agent_instances_active": "CREATE INDEX idx_agent_instances_active ON agent_instances(conversation_id, is_active, id)",
     "idx_messages_conversation_created": "CREATE INDEX idx_messages_conversation_created ON messages(conversation_id, created_at, id)",
+    "idx_messages_node_created": "CREATE INDEX idx_messages_node_created ON messages(node_id, created_at, id)",
     "idx_messages_user": "CREATE INDEX idx_messages_user ON messages(user_id, created_at, id)",
     "idx_conversation_summaries_conversation": "CREATE INDEX idx_conversation_summaries_conversation ON conversation_summaries(conversation_id, updated_at, id)",
+    "idx_agent_response_requests_conversation": "CREATE INDEX idx_agent_response_requests_conversation ON agent_response_requests(conversation_id, updated_at, id)",
+    "idx_agent_response_requests_target_status": "CREATE INDEX idx_agent_response_requests_target_status ON agent_response_requests(target_user_id, status, updated_at)",
+    "idx_agent_speaking_permissions_user": "CREATE INDEX idx_agent_speaking_permissions_user ON agent_speaking_permissions(user_id, conversation_id)",
+    "idx_agent_conversation_memberships_user": "CREATE INDEX idx_agent_conversation_memberships_user ON agent_conversation_memberships(user_id, node_id)",
+    "idx_agent_conversation_memberships_hear": "CREATE INDEX idx_agent_conversation_memberships_hear ON agent_conversation_memberships(node_id, can_hear, user_id)",
     "idx_app_settings_updated": "CREATE INDEX idx_app_settings_updated ON app_settings(updated_at)",
     "idx_change_events_created": "CREATE INDEX idx_change_events_created ON change_events(created_at, id)",
     "idx_tool_requests_conversation_status": "CREATE INDEX idx_tool_requests_conversation_status ON tool_requests(conversation_id, status, created_at, id)",
@@ -643,6 +797,7 @@ def apply_schema(conn: object, *, backend: str) -> None:
 def migrate_schema(conn: object, *, backend: str) -> None:
     if backend == "sqlite":
         _ensure_sqlite_user_role_support(conn)
+        _ensure_sqlite_message_role_support(conn)
         _ensure_sqlite_column(conn, "users", "access_group_ids_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_sqlite_column(conn, "projects", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "projects", "access_group_id", "INTEGER NULL")
@@ -661,6 +816,9 @@ def migrate_schema(conn: object, *, backend: str) -> None:
 
         _ensure_sqlite_column(conn, "tree_nodes", "access_group_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "tree_nodes", "stable_id", "TEXT NULL")
+        _ensure_sqlite_column(conn, "tree_nodes", "can_have_children", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_sqlite_column(conn, "tree_nodes", "can_have_messages", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "tree_nodes", "is_conversation", "INTEGER NOT NULL DEFAULT 0")
         ensure_tree_node_stable_ids(conn)
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_tree_nodes_stable_id ON tree_nodes(stable_id)")
 
@@ -703,10 +861,14 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "agent_instances", "updated_at", "TEXT NOT NULL DEFAULT ''")
 
         _ensure_sqlite_column(conn, "messages", "user_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "node_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
 
         _ensure_sqlite_column(conn, "conversation_summaries", "manual_append_markdown", "TEXT NOT NULL DEFAULT ''")
+
+        _ensure_sqlite_column(conn, "agent_response_requests", "host_payload_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_sqlite_column(conn, "agent_speaking_permissions", "squelch", "REAL NOT NULL DEFAULT 0.5")
 
         _ensure_sqlite_column(conn, "tool_requests", "conversation_id", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "tool_requests", "tool_name", "TEXT NOT NULL DEFAULT ''")
@@ -749,6 +911,9 @@ def migrate_schema(conn: object, *, backend: str) -> None:
 
         _ensure_mysql_column(conn, "tree_nodes", "access_group_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "tree_nodes", "stable_id", "VARCHAR(96) NULL")
+        _ensure_mysql_column(conn, "tree_nodes", "can_have_children", "TINYINT(1) NOT NULL DEFAULT 1")
+        _ensure_mysql_column(conn, "tree_nodes", "can_have_messages", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "tree_nodes", "is_conversation", "TINYINT(1) NOT NULL DEFAULT 0")
         ensure_tree_node_stable_ids(conn)
 
         _ensure_mysql_column(conn, "conversations", "created_by_user_id", "BIGINT NULL")
@@ -790,10 +955,14 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "agent_instances", "updated_at", "VARCHAR(64) NOT NULL")
 
         _ensure_mysql_column(conn, "messages", "user_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "messages", "node_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
 
         _ensure_mysql_column(conn, "conversation_summaries", "manual_append_markdown", "LONGTEXT NULL")
+
+        _ensure_mysql_column(conn, "agent_response_requests", "host_payload_json", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "agent_speaking_permissions", "squelch", "DOUBLE NOT NULL DEFAULT 0.5")
 
         _ensure_mysql_column(conn, "tool_requests", "conversation_id", "BIGINT NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "tool_name", "VARCHAR(191) NOT NULL")
@@ -827,7 +996,12 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             "idx_agents_archived",
             "idx_agent_instances_conversation_order",
             "idx_agent_instances_active",
+            "idx_messages_conversation_created",
+            "idx_messages_node_created",
             "idx_messages_user",
+            "idx_agent_speaking_permissions_user",
+            "idx_agent_conversation_memberships_user",
+            "idx_agent_conversation_memberships_hear",
             "idx_tool_requests_requested_by_user",
         ):
             _ensure_mysql_index(
@@ -979,7 +1153,13 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
         """
     ).fetchone()
     create_sql = str(row["sql"] or "") if row is not None else ""
-    if "guest" in create_sql and "executor" in create_sql:
+    if (
+        "'guest'" in create_sql
+        and "'executor'" in create_sql
+        and "'connector'" in create_sql
+        and "'agent'" in create_sql
+        and "'agent_connector'" in create_sql
+    ):
         return
     conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("ALTER TABLE users RENAME TO users__legacy")
@@ -990,7 +1170,7 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
             login_name TEXT NOT NULL,
             display_name TEXT NOT NULL,
             password_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('admin', 'executor', 'guest', 'user')),
+            role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'guest', 'user')),
             access_group_ids_json TEXT NOT NULL DEFAULT '[]',
             disabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
@@ -1025,6 +1205,56 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
         )
     conn.execute("DROP TABLE users__legacy")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name ON users(login_name)")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _ensure_sqlite_message_role_support(conn: object) -> None:
+    row = conn.execute(
+        """
+        SELECT sql
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'messages'
+        """
+    ).fetchone()
+    create_sql = str(row["sql"] or "") if row is not None else ""
+    if not create_sql or "'agent'" in create_sql:
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("ALTER TABLE messages RENAME TO messages__legacy")
+    conn.execute(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            node_id INTEGER NULL,
+            role TEXT NOT NULL CHECK(role IN ('system', 'user', 'agent', 'assistant', 'tool')),
+            content_markdown TEXT NOT NULL DEFAULT '',
+            user_id INTEGER NULL,
+            agent_instance_id INTEGER NULL,
+            agent_name_snapshot TEXT NULL,
+            content_structured_json TEXT NULL,
+            status TEXT NOT NULL CHECK(status IN ('complete', 'streaming', 'error')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+            FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, conversation_id, node_id, role, content_markdown, user_id, agent_instance_id,
+            agent_name_snapshot, content_structured_json, status, created_at, updated_at
+        )
+        SELECT
+            id, conversation_id, NULL, role, content_markdown, user_id, agent_instance_id,
+            agent_name_snapshot, content_structured_json, status, created_at, updated_at
+        FROM messages__legacy
+        """
+    )
+    conn.execute("DROP TABLE messages__legacy")
     conn.execute("PRAGMA foreign_keys = ON")
 
 

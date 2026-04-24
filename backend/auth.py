@@ -31,6 +31,18 @@ class AuthContext:
         return self.user is not None and self.user.role == "executor" and not self.user.disabled
 
     @property
+    def is_agent(self) -> bool:
+        return self.user is not None and self.user.role == "agent" and not self.user.disabled
+
+    @property
+    def is_agent_connector(self) -> bool:
+        return self.user is not None and self.user.role == "agent_connector" and not self.user.disabled
+
+    @property
+    def is_connector(self) -> bool:
+        return self.user is not None and self.user.role == "connector" and not self.user.disabled
+
+    @property
     def is_admin(self) -> bool:
         return self.user is not None and self.user.role == "admin" and not self.user.disabled
 

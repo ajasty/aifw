@@ -61,7 +61,11 @@ def main(argv: list[str] | None = None) -> int:
     create_parser = subparsers.add_parser("create", help="Create a login user")
     create_parser.add_argument("--login", required=True, help="Login name")
     create_parser.add_argument("--name", required=True, help="Display name")
-    create_parser.add_argument("--role", choices=("admin", "executor", "guest", "user"), default="user")
+    create_parser.add_argument(
+        "--role",
+        choices=("admin", "agent", "agent_connector", "connector", "executor", "guest", "user"),
+        default="user",
+    )
     create_parser.add_argument("--password", default="", help="Password. If omitted, prompt securely.")
 
     list_parser = subparsers.add_parser("list", help="List users")
