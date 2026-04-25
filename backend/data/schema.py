@@ -262,6 +262,18 @@ CREATE TABLE IF NOT EXISTS agent_conversation_memberships (
     FOREIGN KEY(invited_by_user_id) REFERENCES users(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS conversation_subscriptions (
+    node_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    last_event_id INTEGER NOT NULL DEFAULT 0,
+    last_seen_event_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(node_id, user_id),
+    FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -380,6 +392,12 @@ ON agent_conversation_memberships(user_id, node_id);
 
 CREATE INDEX IF NOT EXISTS idx_agent_conversation_memberships_hear
 ON agent_conversation_memberships(node_id, can_hear, user_id);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_user
+ON conversation_subscriptions(user_id, node_id);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_node
+ON conversation_subscriptions(node_id, user_id);
 
 CREATE INDEX IF NOT EXISTS idx_app_settings_updated
 ON app_settings(updated_at);
@@ -699,6 +717,21 @@ MYSQL_SCHEMA_STATEMENTS = [
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
+    CREATE TABLE IF NOT EXISTS conversation_subscriptions (
+        node_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL,
+        last_event_id BIGINT NOT NULL DEFAULT 0,
+        last_seen_event_id BIGINT NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY (node_id, user_id),
+        CONSTRAINT fk_conversation_subscriptions_node
+            FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversation_subscriptions_user
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
     CREATE TABLE IF NOT EXISTS app_settings (
         `key` VARCHAR(191) NOT NULL PRIMARY KEY,
         value_json LONGTEXT NOT NULL,
@@ -773,6 +806,8 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_agent_speaking_permissions_user": "CREATE INDEX idx_agent_speaking_permissions_user ON agent_speaking_permissions(user_id, conversation_id)",
     "idx_agent_conversation_memberships_user": "CREATE INDEX idx_agent_conversation_memberships_user ON agent_conversation_memberships(user_id, node_id)",
     "idx_agent_conversation_memberships_hear": "CREATE INDEX idx_agent_conversation_memberships_hear ON agent_conversation_memberships(node_id, can_hear, user_id)",
+    "idx_conversation_subscriptions_user": "CREATE INDEX idx_conversation_subscriptions_user ON conversation_subscriptions(user_id, node_id)",
+    "idx_conversation_subscriptions_node": "CREATE INDEX idx_conversation_subscriptions_node ON conversation_subscriptions(node_id, user_id)",
     "idx_app_settings_updated": "CREATE INDEX idx_app_settings_updated ON app_settings(updated_at)",
     "idx_change_events_created": "CREATE INDEX idx_change_events_created ON change_events(created_at, id)",
     "idx_tool_requests_conversation_status": "CREATE INDEX idx_tool_requests_conversation_status ON tool_requests(conversation_id, status, created_at, id)",
@@ -1002,6 +1037,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             "idx_agent_speaking_permissions_user",
             "idx_agent_conversation_memberships_user",
             "idx_agent_conversation_memberships_hear",
+            "idx_conversation_subscriptions_user",
+            "idx_conversation_subscriptions_node",
             "idx_tool_requests_requested_by_user",
         ):
             _ensure_mysql_index(

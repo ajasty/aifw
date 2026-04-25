@@ -282,8 +282,8 @@ def _bool_arg(value: object, *, default: bool) -> bool:
 
 def _role_text(value: object, *, default: str) -> str:
     role = str(value or default).strip().lower()
-    if role not in {"admin", "agent", "executor", "guest", "user"}:
-        raise RuntimeError("role must be one of: admin, agent, executor, guest, user.")
+    if role not in {"admin", "agent", "agent_connector", "connector", "executor", "guest", "user"}:
+        raise RuntimeError("role must be one of: admin, agent, agent_connector, connector, executor, guest, user.")
     return role
 
 

@@ -376,32 +376,41 @@ class ConversationService:
         conversation_id: int,
         *,
         title: str,
-        inherits_project_defaults: bool,
-        model_override: str | None,
-        response_profile_override: str | None,
-        reasoning_effort_override: str | None,
-        instruction_override: str | None,
-        temperature_override: float | None,
-        apply_global_agent_instructions: bool,
+        inherits_project_defaults: bool | None = None,
+        model_override: str | None = None,
+        response_profile_override: str | None = None,
+        reasoning_effort_override: str | None = None,
+        instruction_override: str | None = None,
+        temperature_override: float | None = None,
+        apply_global_agent_instructions: bool | None = None,
         allow_remote_file_tools: bool | None = None,
         disabled_executor_keys: list[str] | None = None,
     ) -> Conversation:
+        del (
+            inherits_project_defaults,
+            model_override,
+            response_profile_override,
+            reasoning_effort_override,
+            instruction_override,
+            temperature_override,
+            apply_global_agent_instructions,
+        )
         current = self._require_conversation(conversation_id)
         updated = self._conversation_repository.update_settings(
             conversation_id,
             title=title,
-            model_override=model_override,
-            response_profile_override=response_profile_override,
-            reasoning_effort_override=reasoning_effort_override,
-            instruction_override=instruction_override,
-            temperature_override=temperature_override,
-            inherits_project_defaults=inherits_project_defaults,
+            model_override=current.model_override,
+            response_profile_override=current.response_profile_override,
+            reasoning_effort_override=current.reasoning_effort_override,
+            instruction_override=current.instruction_override,
+            temperature_override=current.temperature_override,
+            inherits_project_defaults=current.inherits_project_defaults,
             allow_remote_file_tools=(
                 current.allow_remote_file_tools
                 if allow_remote_file_tools is None
                 else allow_remote_file_tools
             ),
-            apply_global_agent_instructions=apply_global_agent_instructions,
+            apply_global_agent_instructions=current.apply_global_agent_instructions,
             disabled_executor_keys=(
                 current.disabled_executor_keys
                 if disabled_executor_keys is None
@@ -519,26 +528,12 @@ class ConversationService:
             f"Project: {snapshot.project.name}",
             f"Path: {' / '.join(node.title for node in snapshot.path)}",
             f"Active agent: {effective.active_agent_name or 'None'}",
-            f"Model: {effective.model}",
-            f"Config source: {effective.source_label}",
         ]
-        if effective.response_profile:
-            lines.append(f"Response profile: {effective.response_profile}")
-        if effective.reasoning_supported and effective.reasoning_effort:
-            lines.append(f"Thinking level: {effective.reasoning_effort}")
-        elif effective.reasoning_requested:
-            lines.append("Thinking level: not supported by this model")
-        if effective.temperature is not None:
-            lines.append(f"Temperature: {effective.temperature:g}")
         if effective.context_window is not None:
             lines.append(f"Context size override: {effective.context_window}")
         connected_tools = self._connected_executor_tools(snapshot.executors)
         if connected_tools:
             lines.append(f"Connected executor tools: {', '.join(connected_tools)}")
-        if effective.applied_category_titles:
-            lines.append(f"Category defaults: {' / '.join(effective.applied_category_titles)}")
-        if effective.instruction_text.strip():
-            lines.extend(["", "## Instructions", "", effective.instruction_text.strip()])
         lines.append("")
         for message in snapshot.messages:
             speaker = message.role.title()
@@ -766,39 +761,20 @@ class ConversationService:
         if project is None:
             raise LookupError(f"Project {conversation.project_id} was not found")
         path = path or self._build_path(conversation.tree_node_id)
-        if conversation.inherits_project_defaults:
-            return self.get_inherited_defaults_config(
-                conversation_id,
-                conversation=conversation,
-                project=project,
-                path=path,
-            )
-
         global_settings = self._settings_service.get_global_settings()
-        model = conversation.model_override or global_settings.default_model
-        response_profile = conversation.response_profile_override or global_settings.default_response_profile
-        explicit_reasoning_effort = conversation.reasoning_effort_override or global_settings.default_reasoning_effort
-        instruction_text = conversation.instruction_override or global_settings.default_instruction_text
-        temperature = (
-            conversation.temperature_override
-            if conversation.temperature_override is not None
-            else global_settings.default_temperature
-        )
+        model = global_settings.default_model
+        temperature = global_settings.default_temperature
         reasoning_supported = self.model_supports_reasoning_effort(model)
-        resolved_reasoning_effort = explicit_reasoning_effort or self.profile_to_reasoning_effort(response_profile)
-        reasoning_requested = bool(explicit_reasoning_effort or response_profile)
-        if not reasoning_supported:
-            resolved_reasoning_effort = None
         return EffectiveConversationConfig(
             model=model,
-            response_profile=response_profile,
-            reasoning_effort=resolved_reasoning_effort,
-            reasoning_requested=reasoning_requested,
-            instruction_text=instruction_text,
+            response_profile=None,
+            reasoning_effort=None,
+            reasoning_requested=False,
+            instruction_text="",
             temperature=temperature,
-            inherits_project_defaults=conversation.inherits_project_defaults,
+            inherits_project_defaults=False,
             allow_remote_file_tools=conversation.allow_remote_file_tools,
-            source_label="Overrides",
+            source_label="Agent defaults",
             reasoning_supported=reasoning_supported,
             applied_category_titles=(),
             context_window=None,
@@ -845,9 +821,9 @@ class ConversationService:
             return base_config
 
         model = active_agent.model or base_config.model
-        response_profile = active_agent.response_profile or base_config.response_profile
-        reasoning_effort = base_config.reasoning_effort
-        reasoning_requested = base_config.reasoning_requested
+        response_profile = active_agent.response_profile
+        reasoning_effort = None
+        reasoning_requested = False
         if active_agent.reasoning_effort:
             reasoning_effort = active_agent.reasoning_effort
             reasoning_requested = True
@@ -855,13 +831,7 @@ class ConversationService:
             reasoning_effort = self.profile_to_reasoning_effort(response_profile)
             reasoning_requested = True
 
-        instruction_text = base_config.instruction_text
-        if active_agent.instruction_text.strip():
-            instruction_text = self._merge_instruction_text(
-                instruction_text,
-                active_agent.instruction_text,
-                active_agent.instruction_mode,
-            )
+        instruction_text = active_agent.instruction_text.strip()
         temperature = active_agent.temperature if active_agent.temperature is not None else base_config.temperature
         context_window = active_agent.context_window if active_agent.context_window is not None else base_config.context_window
 
@@ -869,9 +839,7 @@ class ConversationService:
         if not reasoning_supported:
             reasoning_effort = None
 
-        source_label = base_config.source_label
-        if self._agent_changes_config(active_agent):
-            source_label = f"{base_config.source_label} + agent {active_agent.name}"
+        source_label = f"Agent {active_agent.name}" if self._agent_changes_config(active_agent) else base_config.source_label
 
         return EffectiveConversationConfig(
             model=model,
@@ -897,35 +865,8 @@ class ConversationService:
         *,
         conversation: Conversation,
     ) -> EffectiveConversationConfig:
-        global_settings = self._settings_service.get_global_settings()
-        agent_instructions = (getattr(global_settings, "agent_instructions", "") or "").strip()
-        if not conversation.apply_global_agent_instructions or not agent_instructions:
-            return config
-        if agent_instructions == config.instruction_text.strip():
-            return config
-
-        combined_instructions = (
-            f"{agent_instructions}\n\n{config.instruction_text.strip()}"
-            if config.instruction_text.strip()
-            else agent_instructions
-        )
-        return EffectiveConversationConfig(
-            model=config.model,
-            response_profile=config.response_profile,
-            reasoning_effort=config.reasoning_effort,
-            reasoning_requested=config.reasoning_requested,
-            instruction_text=combined_instructions,
-            temperature=config.temperature,
-            inherits_project_defaults=config.inherits_project_defaults,
-            allow_remote_file_tools=config.allow_remote_file_tools,
-            source_label=f"{config.source_label} + workspace agent instructions",
-            reasoning_supported=config.reasoning_supported,
-            applied_category_titles=config.applied_category_titles,
-            active_agent_id=config.active_agent_id,
-            active_agent_name=config.active_agent_name,
-            active_agent_instance_id=config.active_agent_instance_id,
-            context_window=config.context_window,
-        )
+        del conversation
+        return config
 
     @staticmethod
     def _agent_changes_config(agent: Agent) -> bool:

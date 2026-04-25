@@ -62,6 +62,11 @@ class AdminExecutorTests(unittest.TestCase):
                 {"login": "bob", "name": "Bob", "password": "secret", "role": "user"},
             )
             self.assertIn("created user", result["stdout"])
+            result = runner.execute(
+                "admin_create_user",
+                {"login": "sensor-hub", "name": "Sensor Hub", "password": "secret", "role": "connector"},
+            )
+            self.assertIn("created user", result["stdout"])
 
             runner.execute("admin_set_role", {"user_path": "bob", "role": "executor"})
             runner.execute("admin_set_password", {"user_path": "bob", "password": "new-secret"})
@@ -73,6 +78,8 @@ class AdminExecutorTests(unittest.TestCase):
             try:
                 bob = conn.execute("SELECT role, disabled FROM users WHERE login_name = 'bob'").fetchone()
                 self.assertEqual(bob, ("executor", 0))
+                connector = conn.execute("SELECT role, disabled FROM users WHERE login_name = 'sensor-hub'").fetchone()
+                self.assertEqual(connector, ("connector", 0))
                 metadata = conn.execute("SELECT metadata_json FROM tree_nodes WHERE id = 1").fetchone()[0]
             finally:
                 conn.close()

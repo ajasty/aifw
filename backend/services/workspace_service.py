@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from backend.auth import get_current_user
@@ -8,6 +9,7 @@ from backend.data.repositories.agent_instance_repository import AgentInstanceRep
 from backend.data.repositories.agent_repository import AgentRepository
 from backend.data.repositories.app_settings_repository import AppSettingsRepository
 from backend.data.repositories.conversation_repository import ConversationRepository
+from backend.data.repositories.conversation_subscription_repository import ConversationSubscriptionRepository
 from backend.data.repositories.message_repository import MessageRepository
 from backend.data.repositories.project_repository import ProjectRepository
 from backend.data.repositories.tree_repository import TreeRepository
@@ -61,6 +63,7 @@ class WorkspaceService:
         project_repository: ProjectRepository,
         tree_repository: TreeRepository,
         conversation_repository: ConversationRepository,
+        conversation_subscription_repository: ConversationSubscriptionRepository,
         message_repository: MessageRepository,
         settings_service: BackendSettingsService,
     ) -> None:
@@ -71,12 +74,14 @@ class WorkspaceService:
         self._project_repository = project_repository
         self._tree_repository = tree_repository
         self._conversation_repository = conversation_repository
+        self._conversation_subscription_repository = conversation_subscription_repository
         self._message_repository = message_repository
         self._settings_service = settings_service
 
     def load_workspace(self) -> WorkspaceSnapshot:
         projects, tree_nodes = self._visible_workspace(ensure_personal_project=True)
         tree_nodes = self._tree_nodes_with_remote_alias_mounts(tree_nodes)
+        tree_nodes = self._tree_nodes_with_subscriptions(tree_nodes)
         active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
@@ -93,14 +98,21 @@ class WorkspaceService:
         project_updated_at = max((project.updated_at for project in projects), default="")
         tree_count = len(tree_nodes)
         tree_updated_at = max((node.updated_at for node in tree_nodes), default="")
-        agent_count, agent_updated_at = self._agent_repository.get_state_summary()
         current_user_id = self._settings_service.get_current_user_id()
+        subscription_count = 0
+        subscription_updated_at = ""
+        if current_user_id is not None:
+            subscription_by_node = self._conversation_subscription_repository.list_for_user(current_user_id)
+            subscription_count = len(subscription_by_node)
+            subscription_updated_at = max((item.updated_at for item in subscription_by_node.values()), default="")
+        agent_count, agent_updated_at = self._agent_repository.get_state_summary()
         return "|".join(
             [
                 f"user:{current_user_id or ''}",
                 f"settings:{settings_count}:{settings_updated_at}",
                 f"projects:{project_count}:{project_updated_at}",
                 f"tree:{tree_count}:{tree_updated_at}",
+                f"subscriptions:{subscription_count}:{subscription_updated_at}",
                 f"agents:{agent_count}:{agent_updated_at}",
             ]
         )
@@ -357,37 +369,15 @@ class WorkspaceService:
         if project is None:
             raise LookupError(f"Project {parent_node.project_id} was not found")
 
-        global_settings = self._settings_service.get_global_settings()
-        inherits_project_defaults = project.inherit_by_default
-        model_override: str | None = None
-        response_profile_override: str | None = None
-        reasoning_effort_override: str | None = None
-        instruction_override: str | None = None
-        temperature_override: float | None = None
-        if not inherits_project_defaults:
-            model_override = project.default_model or global_settings.default_model
-            response_profile_override = project.default_response_profile or global_settings.default_response_profile
-            reasoning_effort_override = project.default_reasoning_effort or global_settings.default_reasoning_effort
-            instruction_override = self._merge_instruction_text(
-                global_settings.default_instruction_text,
-                project.instruction_text,
-                project.instruction_mode,
-            )
-            temperature_override = (
-                project.default_temperature
-                if project.default_temperature is not None
-                else global_settings.default_temperature
-            )
-
         return self._create_conversation_record(
             parent_node=parent_node,
             title=title,
-            model_override=model_override,
-            response_profile_override=response_profile_override,
-            reasoning_effort_override=reasoning_effort_override,
-            instruction_override=instruction_override,
-            temperature_override=temperature_override,
-            inherits_project_defaults=inherits_project_defaults,
+            model_override=None,
+            response_profile_override=None,
+            reasoning_effort_override=None,
+            instruction_override=None,
+            temperature_override=None,
+            inherits_project_defaults=True,
             allow_remote_file_tools=False,
         )
 
@@ -402,16 +392,17 @@ class WorkspaceService:
         system_prompt: str = "",
         temperature: float | None = None,
     ) -> tuple[TreeNode, Conversation]:
+        del model, response_profile, reasoning_effort, system_prompt, temperature
         parent_node = self._require_container_node(selected_node_id)
         return self._create_conversation_record(
             parent_node=parent_node,
             title=title,
-            model_override=model,
-            response_profile_override=response_profile,
-            reasoning_effort_override=reasoning_effort,
-            instruction_override=system_prompt,
-            temperature_override=temperature,
-            inherits_project_defaults=False,
+            model_override=None,
+            response_profile_override=None,
+            reasoning_effort_override=None,
+            instruction_override=None,
+            temperature_override=None,
+            inherits_project_defaults=True,
             allow_remote_file_tools=False,
         )
 
@@ -587,6 +578,32 @@ class WorkspaceService:
             return None
         return self._conversation_repository.get_by_tree_node_id(node_id)
 
+    def set_conversation_subscription(
+        self,
+        conversation_id: int,
+        *,
+        subscribed: bool,
+        current_event_id: int = 0,
+    ):
+        conversation = self._require_conversation_right(conversation_id, "browse")
+        user_id = self._require_current_user_id()
+        return self._conversation_subscription_repository.set_subscribed(
+            node_id=int(conversation.tree_node_id),
+            user_id=user_id,
+            subscribed=bool(subscribed),
+            current_event_id=current_event_id,
+        )
+
+    def mark_conversation_seen(self, conversation_id: int):
+        conversation = self._require_conversation_right(conversation_id, "browse")
+        user_id = self._settings_service.get_current_user_id()
+        if user_id is None:
+            return None
+        return self._conversation_subscription_repository.mark_seen(
+            node_id=int(conversation.tree_node_id),
+            user_id=user_id,
+        )
+
     def get_node_path(self, node_id: int) -> list[TreeNode]:
         path: list[TreeNode] = []
         current = self.get_node(node_id)
@@ -602,6 +619,7 @@ class WorkspaceService:
         requested_path = str(path or "/").strip() or "/"
         _, tree_nodes = self._visible_workspace(ensure_personal_project=True)
         tree_nodes = self._tree_nodes_with_remote_alias_mounts(tree_nodes)
+        tree_nodes = self._tree_nodes_with_subscriptions(tree_nodes)
         active_tree_node_ids = {node.id for node in tree_nodes}
         conversations = [
             conversation
@@ -712,6 +730,7 @@ class WorkspaceService:
             return self._list_remote_alias_children(local_node, local_node.remote_alias)
         if local_node is not None:
             _, tree_nodes = self._visible_workspace(ensure_personal_project=False)
+            tree_nodes = self._tree_nodes_with_subscriptions(tree_nodes)
             children = [node for node in tree_nodes if node.parent_id == local_node.id]
             return sorted(children, key=self._browse_sort_key)
         ref = parse_node_ref(node_id)
@@ -730,6 +749,67 @@ class WorkspaceService:
             alias,
             "workspace.read_file",
             {"node_id": format_node_ref(ref.authority, ref.node_id), "max_bytes": int(max_bytes)},
+        )
+
+    def write_file(self, node_id: object, *, content: str, max_bytes: int = 65536) -> dict[str, object]:
+        if isinstance(node_id, int):
+            node = self.get_node(node_id)
+            if node is None:
+                raise LookupError(f"Tree node {node_id} was not found")
+            raise ValueError("Local file nodes do not have a file writer yet.")
+        ref = parse_node_ref(node_id)
+        _mount_node, alias = self._require_remote_alias_write(ref)
+        return self._remote_request(
+            alias,
+            "workspace.write_file",
+            {
+                "node_id": format_node_ref(ref.authority, ref.node_id),
+                "content": content,
+                "max_bytes": int(max_bytes),
+            },
+        )
+
+    def create_remote_category(self, parent_node_id: object, *, title: str) -> dict[str, object]:
+        ref = parse_node_ref(parent_node_id)
+        _mount_node, alias = self._require_remote_alias_write(ref)
+        return self._remote_request(
+            alias,
+            "workspace.create_category",
+            {"selected_node_id": format_node_ref(ref.authority, ref.node_id), "title": title},
+        )
+
+    def update_remote_category_settings(self, node_id: object, *, title: str) -> dict[str, object]:
+        ref = parse_node_ref(node_id)
+        _mount_node, alias = self._require_remote_alias_write(ref)
+        return self._remote_request(
+            alias,
+            "workspace.update_category_settings",
+            {"node_id": format_node_ref(ref.authority, ref.node_id), "title": title},
+        )
+
+    def move_remote_node(self, node_id: object, new_parent_id: object) -> dict[str, object]:
+        source_ref = parse_node_ref(node_id)
+        target_ref = parse_node_ref(new_parent_id)
+        if source_ref.authority != target_ref.authority:
+            raise ValueError("Remote nodes can only be moved within the same remote backend.")
+        _mount_node, alias = self._require_remote_alias_write(source_ref)
+        self._require_remote_alias_write(target_ref)
+        return self._remote_request(
+            alias,
+            "workspace.move_node",
+            {
+                "node_id": format_node_ref(source_ref.authority, source_ref.node_id),
+                "new_parent_id": format_node_ref(target_ref.authority, target_ref.node_id),
+            },
+        )
+
+    def delete_remote_node(self, node_id: object) -> dict[str, object]:
+        ref = parse_node_ref(node_id)
+        _mount_node, alias = self._require_remote_alias_write(ref)
+        return self._remote_request(
+            alias,
+            "workspace.delete_node",
+            {"node_id": format_node_ref(ref.authority, ref.node_id)},
         )
 
     def read_interface(self, node_id: object) -> dict[str, object]:
@@ -885,6 +965,25 @@ class WorkspaceService:
             self._set_remote_alias_error(alias_node, "")
         return nodes
 
+    def _tree_nodes_with_subscriptions(self, tree_nodes: list[TreeNode]) -> list[TreeNode]:
+        user_id = self._settings_service.get_current_user_id()
+        if user_id is None:
+            return tree_nodes
+        node_ids = {
+            int(node.id)
+            for node in tree_nodes
+            if isinstance(node.id, int) and node.is_conversation
+        }
+        if not node_ids:
+            return tree_nodes
+        subscription_by_node = self._conversation_subscription_repository.list_for_user(user_id, node_ids=node_ids)
+        return [
+            replace(node, subscription=subscription_by_node.get(int(node.id)))
+            if isinstance(node.id, int) and node.is_conversation
+            else node
+            for node in tree_nodes
+        ]
+
     def _list_remote_alias_children(self, alias_node: TreeNode, alias: RemoteAlias) -> list[TreeNode]:
         remote_authority = backend_authority(alias.host, alias.port)
         params = (
@@ -927,13 +1026,14 @@ class WorkspaceService:
         nodes: list[TreeNode] = []
         for index, entry in enumerate(entries):
             node_id = qualify_node_id(entry.node_id, authority=remote_authority)
-            metadata = {
+            metadata = dict(entry.metadata_json or {})
+            metadata.setdefault("read_only", True)
+            metadata.update({
                 "connector": alias.label or f"{alias.host}:{alias.port}",
-                "read_only": True,
                 "path": entry.path,
                 "remote_child_count": int(entry.child_count or 0),
                 "remote_authority": remote_authority,
-            }
+            })
             nodes.append(
                 TreeNode(
                     id=node_id,
@@ -970,6 +1070,12 @@ class WorkspaceService:
                 return node, alias
         raise PermissionError(f"Remote node '{format_node_ref(ref.authority, ref.node_id)}' is not mounted here.")
 
+    def _require_remote_alias_write(self, ref: NodeRef) -> tuple[TreeNode, RemoteAlias]:
+        mount_node, alias = self._remote_alias_context_for_ref(ref)
+        if not self._node_has_effective_right(mount_node, "write"):
+            raise PermissionError("You do not have write access to this remote mount.")
+        return mount_node, alias
+
     @staticmethod
     def _remote_ref_is_under_alias(ref: NodeRef, alias: RemoteAlias) -> bool:
         mount_path = str(alias.path or "/").strip().lstrip("/")
@@ -998,6 +1104,27 @@ class WorkspaceService:
                 raise RuntimeError(
                     "The connector does not support file previews yet. Restart the directory_connector process "
                     "so it picks up workspace.read_file."
+                ) from exc
+            if "Unknown method: workspace.write_file" in message:
+                raise RuntimeError(
+                    "The connector does not support file writes yet. Restart the directory_connector process "
+                    "with --writable to enable workspace.write_file."
+                ) from exc
+            if "Unknown method: workspace.create_category" in message:
+                raise RuntimeError(
+                    "The connector does not support creating directories yet."
+                ) from exc
+            if "Unknown method: workspace.update_category_settings" in message:
+                raise RuntimeError(
+                    "The connector does not support renaming directories yet."
+                ) from exc
+            if "Unknown method: workspace.move_node" in message:
+                raise RuntimeError(
+                    "The connector does not support moving files or directories yet."
+                ) from exc
+            if "Unknown method: workspace.delete_node" in message:
+                raise RuntimeError(
+                    "The connector does not support deleting files or directories yet."
                 ) from exc
             if "Unknown method: workspace.read_interface" in message:
                 raise RuntimeError(
@@ -1472,7 +1599,21 @@ class WorkspaceService:
             agent_id=default_agent.id,
             is_active=True,
         )
+        current_user_id = self._settings_service.get_current_user_id()
+        if current_user_id is not None:
+            self._conversation_subscription_repository.set_subscribed(
+                node_id=tree_node.id,
+                user_id=current_user_id,
+                subscribed=True,
+                current_event_id=0,
+            )
         return tree_node, conversation
+
+    def _require_current_user_id(self) -> int:
+        user_id = self._settings_service.get_current_user_id()
+        if user_id is None:
+            raise PermissionError("Authentication is required to subscribe to conversations.")
+        return user_id
 
     def _require_container_node(self, selected_node_id: int, *, resolve_alias: bool = True) -> TreeNode:
         if self._is_root_parent_id(selected_node_id):
@@ -1632,6 +1773,7 @@ class WorkspaceService:
             conversation_id=conversation.id if conversation is not None else None,
             remote_alias=node.remote_alias,
             local_alias=node.local_alias,
+            metadata_json=dict(node.metadata_json or {}),
         )
 
     @staticmethod

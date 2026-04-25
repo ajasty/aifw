@@ -14,6 +14,7 @@ from backend.data.repositories.app_settings_repository import AppSettingsReposit
 from backend.data.repositories.change_event_repository import ChangeEventRepository
 from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from backend.data.repositories.conversation_repository import ConversationRepository
+from backend.data.repositories.conversation_subscription_repository import ConversationSubscriptionRepository
 from backend.data.repositories.message_repository import MessageRepository
 from backend.data.repositories.project_repository import ProjectRepository
 from backend.data.repositories.tool_request_repository import ToolRequestRepository
@@ -53,6 +54,7 @@ class BackendServices:
     project_repository: ProjectRepository
     tree_repository: TreeRepository
     conversation_repository: ConversationRepository
+    conversation_subscription_repository: ConversationSubscriptionRepository
     conversation_summary_repository: ConversationSummaryRepository
     message_repository: MessageRepository
     tool_request_repository: ToolRequestRepository
@@ -96,6 +98,7 @@ def build_backend_services(
     settings_service = BackendSettingsService(settings_repository, user_repository, project_repository)
     tree_repository = TreeRepository(database)
     conversation_repository = ConversationRepository(database)
+    conversation_subscription_repository = ConversationSubscriptionRepository(database)
     conversation_summary_repository = ConversationSummaryRepository(database)
     message_repository = MessageRepository(database)
     tool_request_repository = ToolRequestRepository(database)
@@ -108,6 +111,7 @@ def build_backend_services(
         project_repository,
         tree_repository,
         conversation_repository,
+        conversation_subscription_repository,
         message_repository,
         settings_service,
     )
@@ -170,6 +174,7 @@ def build_backend_services(
         project_repository=project_repository,
         tree_repository=tree_repository,
         conversation_repository=conversation_repository,
+        conversation_subscription_repository=conversation_subscription_repository,
         conversation_summary_repository=conversation_summary_repository,
         message_repository=message_repository,
         tool_request_repository=tool_request_repository,

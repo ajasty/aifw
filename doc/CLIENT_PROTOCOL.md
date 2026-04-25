@@ -19,6 +19,7 @@ The backend is the shared source of truth for:
 - conversations
 - global agents
 - per-conversation agent instances
+- per-user conversation subscriptions
 - messages
 - hidden conversation summaries
 - remote tool requests for executor clients
@@ -55,10 +56,10 @@ protocol, are stored on the hidden `top` project and then inherited through
 categories and conversations.
 
 Remote backends are peer workspace backends that speak the same tree protocol.
-A local `remote_alias` node is a read-only graft point to a remote backend;
-local permissions control visibility of the graft point, and the remote backend
-controls access below it. The target model is that UI clients resolve the alias
-and connect to the remote backend directly.
+A local `remote_alias` node is a local graft point to a remote backend; local
+permissions control visibility and write routing for the graft point, and the
+remote backend controls access below it. The target model is that UI clients
+resolve the alias and connect to the remote backend directly.
 
 Connectors are the reverse direction: an external process, service, or embedded
 device dials in to the main backend, registers nodes/capabilities, receives
@@ -126,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `12`
+- Current protocol version: `16`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -145,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=12`
+- `ws://127.0.0.1:8765/ws?protocol_version=16`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -173,13 +174,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":12}
+{"protocol_version":16}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":12}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":16}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -190,7 +191,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 12,
+    "protocol_version": 16,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -211,11 +212,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=12` implicitly creates a client session, and the first text
+`/ws?protocol_version=16` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":12}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":16}}
 ```
 
 Important behavior:
@@ -258,13 +259,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `12`
+Current connector protocol version: `16`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 12}` or connect to
-   `/ws?protocol_version=12`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 12`.
+1. Open a session with `{"protocol_version": 16}` or connect to
+   `/ws?protocol_version=16`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 16`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -340,6 +341,10 @@ With one shared backend instance:
 - all connected clients receive the same `settings.changed`
 - clients receive `workspace.changed` and `conversation.changed` only when the
   target is visible to the session at delivery time
+- persisted conversation subscriptions are tracked per user; subscribed
+  conversations surface unread update state in `workspace.load` and may add
+  `subscription_update_available` plus `subscription` to delivered conversation
+  update events
 - clients receive `workspace.visibility_changed` only when their visible tree may
   have changed because of a permission, role, or user-state update
 - all connected clients receive shared `tool.*` state events like `tool.claimed`
@@ -446,8 +451,9 @@ might refer to a node the user can no longer see. The safe client behavior is:
 - preserve a selected/open conversation only if the refreshed workspace still
   contains it
 
-For v1, clients do not subscribe to individual nodes. The backend fans events to
-connected sessions and checks visibility at delivery time.
+Subscriptions are independent from visibility. A user can only subscribe to a
+conversation they can browse, but losing visibility still prevents delivery even
+if a stale subscription row exists.
 
 ## Core Data Shapes
 
@@ -493,6 +499,7 @@ instruction behavior.
   "sort_order": 20,
   "remote_alias": null,
   "local_alias": null,
+  "subscription": null,
   "metadata_json": {},
   "created_at": "...",
   "updated_at": "..."
@@ -509,6 +516,22 @@ connecting to the remote backend.
 `local_alias` is `null` for ordinary nodes. When present, the node is a local
 shortcut to another category in the same workspace.
 
+`subscription` is present only for visible conversation nodes when the current
+user is subscribed:
+
+```json
+{
+  "node_id": 10,
+  "user_id": 3,
+  "subscribed": true,
+  "last_event_id": 42,
+  "last_seen_event_id": 39,
+  "has_updates": true,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
 `node_type` is one of:
 
 - `project`
@@ -518,7 +541,8 @@ shortcut to another category in the same workspace.
 - `file`
 
 `remote_alias` nodes are local graft points with `remote_alias` metadata. `file`
-nodes are read-only leaves produced by connector backends.
+nodes are leaves produced by connector backends and may be writable when their
+metadata and `workspace.read_file` payloads report `"read_only": false`.
 If a connector mount fails, clients should surface the failure on the preview
 for the alias node; the Qt client renders error text from `remote_alias_error`,
 `last_error`, or `error` in node metadata.
@@ -1069,14 +1093,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":12}
+{"protocol_version":16}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 12,
+  "protocol_version": 16,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1115,7 +1139,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 12,
+  "protocol_version": 16,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1125,7 +1149,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 12,
+  "protocol_version": 16,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1271,20 +1295,33 @@ Registers the current authenticated session as a dial-in workspace connector.
 The session must already have passed the shared backend protocol-version
 handshake and must be logged in as a `connector` or `admin` account.
 
+The connector may announce a backend workspace mount path. The backend derives
+the stable live mount ID from the authenticated connector login:
+`connector:<normalized-login>`, resolves the requested mount parent as the
+connector user, and rejects the registration unless that user can write there.
+Connector child node IDs are then formed under that mount, for example
+`connector:lab-device/config/network`; routed `connector.request` events strip
+the mount prefix before delivery to the connector.
+
 Params:
 
 ```json
 {
   "name": "Lab Device",
-  "mount_title": "Lab Device",
+  "mount_path": "Devices/Lab Device",
   "root_child_count": 3,
   "supported_methods": [
     "workspace.list",
     "workspace.read_file",
+    "workspace.write_file",
     "workspace.read_interface",
     "workspace.read_interface_updates",
     "workspace.update_interface",
-    "workspace.invoke_interface_action"
+    "workspace.invoke_interface_action",
+    "workspace.begin_interface_upload",
+    "workspace.upload_interface_file_chunk",
+    "workspace.finish_interface_upload",
+    "workspace.cancel_interface_upload"
   ],
   "metadata_json": {
     "device_model": "sensor-hub-v1"
@@ -1304,7 +1341,9 @@ Result:
     "display_name": "Lab Device",
     "name": "Lab Device",
     "mount_node_id": "connector:lab-device",
+    "mount_parent_id": 42,
     "mount_title": "Lab Device",
+    "mount_path": "Devices/Lab Device",
     "root_child_count": 3,
     "supported_methods": ["workspace.list", "workspace.read_interface"],
     "metadata_json": {
@@ -1318,6 +1357,12 @@ Result:
 }
 ```
 
+`mount_path` is optional. The final path segment becomes `mount_title`; the
+parent path must already exist and must be local to this backend. Connectors may
+also send `mount_parent_path`, `mount_parent_node_id`, or `mount_parent_id`
+with `mount_title`. If no mount path or parent is supplied, the backend falls
+back to a root-level live mount using `mount_title` or `name`.
+
 ### `connector.heartbeat`
 
 Refreshes connector liveness and may update lightweight registration metadata.
@@ -1328,7 +1373,7 @@ Params:
 {
   "root_child_count": 4,
   "supported_methods": ["workspace.list", "workspace.read_interface"],
-  "mount_title": "Lab Device"
+  "mount_path": "Devices/Lab Device"
 }
 ```
 
@@ -1674,10 +1719,10 @@ Result:
 
 ### `workspace.read_file`
 
-Reads a read-only `file` node produced by a mounted remote backend or live
-connector. Absolute remote NodeRefs route to the remote backend after checking
-that the node is under a visible `remote_alias`; live connector IDs route over
-the registered connector session.
+Reads a `file` node produced by a mounted remote backend or live connector.
+Absolute remote NodeRefs route to the remote backend after checking that the
+node is under a visible `remote_alias`; live connector IDs route over the
+registered connector session.
 
 Params:
 
@@ -1696,7 +1741,47 @@ Result:
   "path": "src / app.py",
   "content": "print('hello')\n",
   "truncated": false,
-  "read_only": true
+  "read_only": false,
+  "context_type": "source.python",
+  "mime_type": "text/x-python",
+  "language": "python",
+  "metadata_json": {
+    "context_type": "source.python",
+    "mime_type": "text/x-python",
+    "language": "python",
+    "is_text": true,
+    "text_encoding": "utf-8"
+  }
+}
+```
+
+### `workspace.write_file`
+
+Replaces a writable remote `file` node with UTF-8 text. The backend checks that
+the remote node is mounted locally and that the current user can write to the
+mount point before routing to the remote backend or live connector.
+
+Params:
+
+```json
+{
+  "node_id": "127.0.0.1:9100/src/app.py",
+  "content": "print('saved')\n",
+  "max_bytes": 1048576
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "127.0.0.1:9100/src/app.py",
+  "path": "src / app.py",
+  "content": "print('saved')\n",
+  "truncated": false,
+  "read_only": false,
+  "written": true,
+  "node": TreeNode
 }
 ```
 
@@ -1816,6 +1901,144 @@ Result:
   "node_id": "connector:lab-device/panel/network",
   "action_result_json": {"ok": true},
   "state_token": "s4"
+}
+```
+
+### `workspace.begin_interface_upload`
+
+Starts a single-file upload for a connector-backed `file` widget in an
+`interface` descriptor. The backend validates the declared size against its
+global upload limit, normalizes the requested chunk size, and routes the request
+to the connector. The connector may accept, refuse, lower the chunk size, or
+ask the UI to throttle between chunks.
+
+Current backend limits: `67108864` bytes per file, `65536` default chunk bytes,
+and `262144` maximum decoded chunk bytes.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "field_id": "firmware",
+  "filename": "firmware.bin",
+  "size_bytes": 524288,
+  "content_type": "application/octet-stream",
+  "requested_chunk_size": 65536,
+  "base_state_token": "s4",
+  "client_upload_id": "interface-upload-8",
+  "last_modified_ms": 1777046400000
+}
+```
+
+Result:
+
+```json
+{
+  "upload_id": "upload-123",
+  "accepted": true,
+  "chunk_size": 65536,
+  "throttle_ms": 0
+}
+```
+
+The connector can refuse with a failed `connector.reply`, or with a successful
+payload such as `{"accepted": false, "error": "Battery too low"}`.
+
+### `workspace.upload_interface_file_chunk`
+
+Uploads one base64-encoded file chunk to the connector. Chunk payloads are still
+JSON; the backend validates that `data_base64` is valid base64 and that the
+decoded chunk is within the backend chunk limit before forwarding it.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "field_id": "firmware",
+  "upload_id": "upload-123",
+  "offset": 0,
+  "sequence": 0,
+  "data_base64": "AAECAwQF...",
+  "chunk_byte_length": 65536
+}
+```
+
+Result:
+
+```json
+{
+  "upload_id": "upload-123",
+  "accepted": true,
+  "bytes_received": 65536,
+  "chunk_size": 65536,
+  "throttle_ms": 25
+}
+```
+
+`chunk_size` and `throttle_ms` in a chunk result apply to the next chunk.
+
+### `workspace.finish_interface_upload`
+
+Completes an upload after all chunks have been acknowledged. The connector
+commits or stages the uploaded file and may return normal interface state
+updates.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "field_id": "firmware",
+  "upload_id": "upload-123",
+  "total_bytes": 524288,
+  "base_state_token": "s4"
+}
+```
+
+Result:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "state_json": {
+    "values": {
+      "uploads": {
+        "firmware": {
+          "filename": "firmware.bin",
+          "size_bytes": 524288,
+          "status": "stored"
+        }
+      }
+    }
+  },
+  "state_token": "s5"
+}
+```
+
+### `workspace.cancel_interface_upload`
+
+Cancels a started upload. The UI calls this best-effort when a chunk or finish
+request fails after the connector has already returned an `upload_id`.
+
+Params:
+
+```json
+{
+  "node_id": "connector:lab-device/panel/network",
+  "field_id": "firmware",
+  "upload_id": "upload-123",
+  "reason": "User selected another file"
+}
+```
+
+Result:
+
+```json
+{
+  "upload_id": "upload-123",
+  "cancelled": true
 }
 ```
 
@@ -2240,6 +2463,60 @@ Result:
 
 This is a cheap invalidation token for one conversation, including its matching
 executor roster.
+
+### `conversation.subscription.set`
+
+Toggles whether the current authenticated user is subscribed to a visible
+conversation. Subscriptions apply to normal user accounts and role=`agent`
+bot accounts.
+
+Params:
+
+```json
+{"conversation_id": 100, "subscribed": true}
+```
+
+Result:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "subscribed": true,
+  "subscription": ConversationSubscription
+}
+```
+
+When `subscribed` is `false`, `subscription` is `null`.
+
+Broadcasts:
+
+- `conversation.subscription.changed` targeted to that user
+
+### `conversation.subscription.mark_read`
+
+Marks the current user's subscription as caught up to the latest backend event
+for that conversation. This is normally called when opening the conversation.
+
+Params:
+
+```json
+{"conversation_id": 100}
+```
+
+Result:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "subscribed": true,
+  "subscription": ConversationSubscription
+}
+```
+
+Unsubscribed conversations return `"subscribed": false` and
+`"subscription": null`.
 
 ### `conversation.get`
 
@@ -2687,6 +2964,44 @@ Broadcasts to all clients:
 - `conversation.changed` with `reason = "thinking_feedback"` when provider-supplied thinking feedback is stored
 - `conversation.changed` with `reason = "chat_completed"`, `chat_cancelled`, or `chat_failed`
 
+Backend chat commands are intercepted before message persistence. For protocol
+version 16, both `chat.send` and `chat.append_message` accept:
+
+```text
+!invite <botname>
+```
+
+The backend resolves `<botname>` against available role=`agent` sessions by
+login or display name, requires the bot to support text responses and to be able
+to access the conversation, then adds conversation membership with hear/speak
+enabled and subscribes that bot account.
+
+Successful command result:
+
+```json
+{
+  "command": "invite",
+  "conversation_id": 100,
+  "node_id": 25,
+  "target_user_id": 12,
+  "agent": AgentRegistration,
+  "membership": {
+    "conversation_id": 100,
+    "node_id": 25,
+    "target_user_id": 12,
+    "can_hear": true,
+    "can_speak": true,
+    "squelch": 0.5,
+    "source": "chat_invite"
+  },
+  "subscription": ConversationSubscription,
+  "message": "Invited Helper."
+}
+```
+
+Invite command failures are normal request errors, so only the requesting client
+receives them.
+
 ### `chat.respond_as_agent`
 
 Manually trigger the next assistant turn for a specific agent already present in
@@ -3015,12 +3330,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=12`.
+server after connecting to `/ws?protocol_version=16`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":12}
+{"client_id":"server-generated-id","protocol_version":16}
 ```
 
 ### `connector.request`
@@ -3204,6 +3519,7 @@ Current reason:
 - `chat_completed`
 - `chat_cancelled`
 - `chat_failed`
+- `agent_invited`
 - `participants_updated`
 - `executors_updated`
 - `agent_addressed`
@@ -3221,14 +3537,36 @@ Typical payload:
   "reason": "stream_delta",
   "conversation_id": 100,
   "node_id": 25,
-  "stream_id": "stream-uuid"
+  "stream_id": "stream-uuid",
+  "subscription_update_available": true,
+  "subscription": ConversationSubscription
 }
 ```
+
+The subscription fields are present only for subscribed sessions where this
+event made unread updates available.
 
 Recommended behavior:
 
 - if that conversation is visible, debounce a `conversation.get_snapshot`
 - do not assume the event carries the actual message delta
+
+### `conversation.subscription.changed`
+
+Targeted to connected sessions for the affected user when that user's
+conversation subscription changes or is marked read.
+
+Typical payload:
+
+```json
+{
+  "reason": "conversation_subscribed",
+  "conversation_id": 100,
+  "node_id": 25,
+  "subscribed": true,
+  "subscription": ConversationSubscription
+}
+```
 
 ### `chat.started`
 
@@ -3545,7 +3883,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":12}`
+1. `POST /session/open` with `{"protocol_version":16}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -3554,7 +3892,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=12`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=16`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

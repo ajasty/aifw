@@ -20,10 +20,86 @@ from executors.agent_connector import (
     parse_management_command_from_request_text,
     parse_management_command,
     parse_raise_hand_decision,
+    _should_consider_chat_message,
 )
 
 
 class OllamaAgentConnectorTests(unittest.TestCase):
+    def test_should_consider_chat_message_ignores_agent_authored_turns_by_default(self) -> None:
+        self.assertFalse(
+            _should_consider_chat_message(
+                {
+                    "role": "assistant",
+                    "content_markdown": "Built-in agent answer.",
+                    "content_structured_json": {
+                        "participant_kind": "agent",
+                        "participant_name": "Researcher",
+                    },
+                },
+                own_user_id=7,
+                respond_to_agent_messages=False,
+            )
+        )
+        self.assertFalse(
+            _should_consider_chat_message(
+                {
+                    "role": "assistant",
+                    "content_markdown": "Same named agent answer.",
+                    "content_structured_json": {
+                        "participant_kind": "agent",
+                        "participant_name": "Researcher",
+                    },
+                },
+                own_user_id=7,
+                own_login_name="research",
+                own_display_name="Researcher",
+                respond_to_agent_messages=True,
+            )
+        )
+        self.assertFalse(
+            _should_consider_chat_message(
+                {
+                    "role": "agent",
+                    "user_id": 7,
+                    "content_markdown": "External bot answer.",
+                },
+                own_user_id=7,
+                respond_to_agent_messages=True,
+            )
+        )
+        self.assertTrue(
+            _should_consider_chat_message(
+                {
+                    "role": "user",
+                    "content_markdown": "A human with the same display name.",
+                    "content_structured_json": {
+                        "participant_kind": "human",
+                        "participant_name": "Researcher",
+                    },
+                },
+                own_user_id=7,
+                own_login_name="research",
+                own_display_name="Researcher",
+                respond_to_agent_messages=True,
+            )
+        )
+        self.assertTrue(
+            _should_consider_chat_message(
+                {
+                    "role": "assistant",
+                    "content_markdown": "Built-in agent answer.",
+                    "content_structured_json": {
+                        "participant_kind": "agent",
+                        "participant_name": "Researcher",
+                    },
+                },
+                own_user_id=7,
+                own_login_name="helper",
+                own_display_name="Helper",
+                respond_to_agent_messages=True,
+            )
+        )
+
     def test_load_agent_connector_config_reads_yaml_agents(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -149,6 +225,30 @@ agents:
             self.assertEqual(filtered[0].owner_user_ids, ())
             self.assertEqual(store.list_enabled_agents(login_names={"missing"}), [])
 
+            store.update_agent_flags(login_name="helper", respond_to_agent_messages=True)
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="helper",
+                        display_name="Helper 3",
+                        model="mistral:7b",
+                    )
+                ]
+            )
+            self.assertTrue(store.get_agent_by_login("helper").respond_to_agent_messages)
+
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="helper",
+                        display_name="Helper 4",
+                        model="mistral:7b",
+                        respond_to_agent_messages=False,
+                    )
+                ]
+            )
+            self.assertFalse(store.get_agent_by_login("helper").respond_to_agent_messages)
+
     def test_parse_raise_hand_decision_respects_squelch(self) -> None:
         high_value = parse_raise_hand_decision(
             'thinking... {"speak": true, "score": 0.82, "reason": "I can answer the factual question."}',
@@ -181,6 +281,9 @@ agents:
         update = parse_management_command(
             '{"connector_action":"set_instructions","target_login_name":"helper","new_instructions":"Be warmer."}'
         )
+        settings = parse_management_command(
+            '{"action":"update_agent_settings","login_name":"helper","respond_to_agent_messages":true}'
+        )
         none = parse_management_command('{"action":"none"}')
         listed = parse_management_command('{"action":"list_agents"}')
         verified = parse_management_command('{"action":"verify_agent","login_name":"helper"}')
@@ -194,6 +297,9 @@ agents:
         self.assertEqual(update.action, "update_instructions")
         self.assertEqual(update.login_name, "helper")
         self.assertEqual(update.instructions, "Be warmer.")
+        self.assertEqual(settings.action, "update_agent_settings")
+        self.assertEqual(settings.login_name, "helper")
+        self.assertTrue(settings.respond_to_agent_messages)
         self.assertEqual(listed.action, "list_agents")
         self.assertEqual(verified.action, "verify_agent")
         self.assertEqual(verified.login_name, "helper")
@@ -235,6 +341,9 @@ agents:
         instantiate = parse_management_command_from_request_text(
             "instantiate a new agent named 'Researcher' using the model gpt-oss:120b"
         )
+        unquoted_named = parse_management_command_from_request_text(
+            "instantiate a new agent named Researcher using the model gpt-oss:120b"
+        )
 
         self.assertEqual(create.action, "create_agent")
         self.assertEqual(create.login_name, "research")
@@ -246,6 +355,10 @@ agents:
         self.assertEqual(instantiate.action, "create_agent")
         self.assertEqual(instantiate.login_name, "researcher")
         self.assertEqual(instantiate.model, "gpt-oss:120b")
+        self.assertEqual(unquoted_named.action, "create_agent")
+        self.assertEqual(unquoted_named.login_name, "researcher")
+        self.assertEqual(unquoted_named.display_name, "Researcher")
+        self.assertEqual(unquoted_named.model, "gpt-oss:120b")
 
     def test_management_authorizing_user_uses_cause_message_for_raise_hand(self) -> None:
         snapshot = {
@@ -341,6 +454,16 @@ agents:
                     instructions="New owner-approved instructions.",
                 ),
             )
+            allowed_flag_update = execute_management_command(
+                store,
+                acting_agent=helper_agent,
+                response_request={"requested_by_user_id": 42},
+                command=ManagementCommand(
+                    action="update_agent_settings",
+                    login_name="helper",
+                    respond_to_agent_messages=True,
+                ),
+            )
             denied_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
@@ -368,6 +491,8 @@ agents:
             self.assertFalse(denied_unprivileged_admin_agent.success)
             self.assertTrue(allowed_update.success)
             self.assertEqual(store.get_agent_by_login("helper").instructions, "New owner-approved instructions.")
+            self.assertTrue(allowed_flag_update.success)
+            self.assertTrue(store.get_agent_by_login("helper").respond_to_agent_messages)
             self.assertFalse(denied_update.success)
             self.assertTrue(listed.success)
             self.assertIn("researcher", listed.message)
@@ -428,6 +553,62 @@ agents:
             assert record is not None
             self.assertEqual(record.password, provisioned[0][1])
             self.assertIn("Backend role=agent login: created research user_id=123", result.message)
+
+    def test_execute_create_agent_strips_leading_name_marker_from_generated_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "connector.sqlite3")
+            store.initialize()
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="adminbot",
+                        display_name="Admin Bot",
+                        model="llama3.1:8b",
+                        connector_admin=True,
+                    ),
+                ]
+            )
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            admin_agent = store.get_agent_by_login("adminbot")
+            assert admin_agent is not None
+
+            result = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
+                command=ManagementCommand(
+                    action="create_agent",
+                    login_name="named-researcher",
+                    display_name="named Researcher",
+                    model="gpt-oss:120b",
+                ),
+            )
+
+            self.assertTrue(result.success)
+            self.assertIsNotNone(store.get_agent_by_login("researcher"))
+            self.assertIsNone(store.get_agent_by_login("named-researcher"))
+            self.assertEqual(store.get_agent_by_login("researcher").display_name, "Researcher")
+
+            intentional_name = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
+                command=ManagementCommand(
+                    action="create_agent",
+                    login_name="named-entity-recognizer",
+                    display_name="Named Entity Recognizer",
+                    model="gpt-oss:120b",
+                ),
+            )
+
+            self.assertTrue(intentional_name.success)
+            self.assertIsNotNone(store.get_agent_by_login("named-entity-recognizer"))
+            self.assertEqual(
+                store.get_agent_by_login("named-entity-recognizer").display_name,
+                "Named Entity Recognizer",
+            )
 
     def test_prompt_builders_include_agent_and_backend_instructions(self) -> None:
         agent = ConnectorAgentRecord(

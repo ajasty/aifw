@@ -151,6 +151,7 @@ class WorkspaceBrowseEntry:
     conversation_id: int | None = None
     remote_alias: RemoteAlias | None = None
     local_alias: LocalAlias | None = None
+    metadata_json: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

@@ -215,12 +215,23 @@ class DiscordConnector:
             raise LookupError(f"Discord file '{node_id}' was not found.")
         encoded = content.encode("utf-8")[: max(0, max_bytes)]
         truncated = len(encoded) < len(content.encode("utf-8"))
+        context_metadata = {
+            "context_type": "text.markdown",
+            "mime_type": "text/markdown",
+            "language": "markdown",
+            "is_text": True,
+            "text_encoding": "utf-8",
+        }
         return {
             "node_id": self._qualify_id(node_id),
             "path": self._display_path(node_id),
             "content": encoded.decode("utf-8", errors="replace"),
             "truncated": truncated,
             "read_only": True,
+            "context_type": context_metadata["context_type"],
+            "mime_type": context_metadata["mime_type"],
+            "language": context_metadata["language"],
+            "metadata_json": context_metadata,
         }
 
     def _child_ids(self, node_id: str) -> list[str]:
@@ -254,6 +265,23 @@ class DiscordConnector:
         node_type = "file" if normalized.endswith(".md") else "category"
         title = self._title_for_id(normalized, guild=guild, channel=channel)
         child_count = 0 if node_type == "file" else len(self._safe_child_ids(normalized))
+        metadata_json = {
+            "connector": "discord",
+            "read_only": True,
+            "path": self._display_path(normalized),
+            "remote_child_count": child_count,
+            "discord_node_id": normalized,
+        }
+        if node_type == "file":
+            metadata_json.update(
+                {
+                    "context_type": "text.markdown",
+                    "mime_type": "text/markdown",
+                    "language": "markdown",
+                    "is_text": True,
+                    "text_encoding": "utf-8",
+                }
+            )
         return TreeNode(
             id=normalized,
             stable_id=f"node_discord_{hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:24]}",
@@ -262,13 +290,7 @@ class DiscordConnector:
             node_type=node_type,
             title=title,
             sort_order=sort_order,
-            metadata_json={
-                "connector": "discord",
-                "read_only": True,
-                "path": self._display_path(normalized),
-                "remote_child_count": child_count,
-                "discord_node_id": normalized,
-            },
+            metadata_json=metadata_json,
             created_at="",
             updated_at="",
         )
@@ -297,6 +319,7 @@ class DiscordConnector:
             "conversation_id": None,
             "remote_alias": None,
             "local_alias": None,
+            "metadata_json": dict(node.metadata_json),
         }
 
     def _guilds(self) -> list[dict[str, object]]:

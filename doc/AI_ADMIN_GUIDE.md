@@ -109,6 +109,9 @@ The current `users` table has roles:
 
 ```text
 admin
+agent
+agent_connector
+connector
 executor
 guest
 user
@@ -117,6 +120,9 @@ user
 Current role meaning:
 
 - `admin`: can administer through backend APIs that require admin.
+- `agent`: backend-login participant account managed directly or by an agent connector.
+- `agent_connector`: can register externally hosted agent workers.
+- `connector`: can dial in as a workspace connector and expose live nodes.
 - `executor`: can register executors when auth is enabled.
 - `user`: normal login user.
 - `guest`: limited unauthenticated-style user.
@@ -340,6 +346,7 @@ rm_perm <user_path> <node_path> <permission_set>
 list_perms [node_path]
 list_users [--disabled]
 create_user <login> --password PASSWORD [--name NAME] [--role ROLE]
+create_connector <login> --password PASSWORD [--name NAME]
 set_password <user_path> --password PASSWORD
 set_role <user_path> <role>
 enable_user <user_path>
@@ -491,6 +498,12 @@ admin.list_users
   "role": "executor"
 }
 ```
+
+For a dial-in workspace connector, use `role: "connector"` and grant the
+connector user `read,write` on the existing category it is allowed to mount
+under. The connector announces its actual `mount_path` during
+`connector.register`; the backend accepts it only if that connector login can
+write to the requested parent.
 
 `admin_set_password`
 

@@ -6,7 +6,7 @@ import json
 from lib.stable_ids import generate_stable_id
 
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 TOP_PROJECT_NAME = "top"
 CATEGORY_SETTINGS_KEY = "category_settings"
 
@@ -44,6 +44,10 @@ def run_schema_migrations(conn: object, *, backend: str) -> None:
         if version == 5:
             _upgrade_5_to_6(conn, backend=backend)
             version = 6
+            continue
+        if version == 6:
+            _upgrade_6_to_7(conn, backend=backend)
+            version = 7
             continue
         raise RuntimeError(f"No migration path from schema version {version}.")
 
@@ -86,6 +90,54 @@ def _upgrade_5_to_6(conn: object, *, backend: str) -> None:
     if backend == "sqlite":
         _relax_sqlite_user_role_check_for_connector(conn)
     _set_schema_version(conn, 6)
+
+
+def _upgrade_6_to_7(conn: object, *, backend: str) -> None:
+    _ensure_conversation_subscriptions_table(conn, backend=backend)
+    _set_schema_version(conn, 7)
+
+
+def _ensure_conversation_subscriptions_table(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_subscriptions (
+                node_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                last_event_id INTEGER NOT NULL DEFAULT 0,
+                last_seen_event_id INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(node_id, user_id),
+                FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_user ON conversation_subscriptions(user_id, node_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_node ON conversation_subscriptions(node_id, user_id)"
+        )
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversation_subscriptions (
+            node_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            last_event_id BIGINT NOT NULL DEFAULT 0,
+            last_seen_event_id BIGINT NOT NULL DEFAULT 0,
+            created_at VARCHAR(64) NOT NULL,
+            updated_at VARCHAR(64) NOT NULL,
+            PRIMARY KEY (node_id, user_id),
+            CONSTRAINT fk_conversation_subscriptions_node
+                FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
+            CONSTRAINT fk_conversation_subscriptions_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
+    )
 
 
 def _relax_sqlite_tree_node_type_check(conn: object) -> None:

@@ -2,25 +2,46 @@ from __future__ import annotations
 
 import html
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
-from PyQt6.QtCore import QItemSelectionModel, QPoint, QTimer, Qt
-from PyQt6.QtGui import QAction
+from PyQt6.QtCore import QItemSelectionModel, QPoint, QRegularExpression, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QLabel,
+    QLineEdit,
     QHBoxLayout,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QStackedWidget,
     QSplitter,
     QTextBrowser,
+    QTextEdit,
+    QPlainTextEdit,
     QToolBar,
     QTreeView,
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from pygments.lexers import get_lexer_by_name, guess_lexer_for_filename
+    from pygments.styles import get_style_by_name
+    from pygments.token import Comment, Error, Generic, Keyword, Name, Number, Operator, String, Text
+except ImportError:  # pragma: no cover - optional syntax highlighting enhancement
+    get_lexer_by_name = None
+    guess_lexer_for_filename = None
+    get_style_by_name = None
+    Comment = Error = Generic = Keyword = Name = Number = Operator = String = Text = None
 
 from ui.app.config import APP_NAME, apply_theme
 from ui.render.markdown import render_markdown
@@ -46,11 +67,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._services = services
         self._chat_windows: dict[int, ChatWindow] = {}
+        self._file_editor_windows: dict[str, _FileEditorWindow] = {}
         self._app_shutting_down = False
         self._shutdown_finalized = False
         self._preserved_open_chat_window_ids: list[int] = []
         self._tree_model = WorkspaceTreeModel()
         self._api_metrics_snapshot = self._services.api_metrics_service.current_snapshot()
+        self._interface_mutation_counter = 0
 
         self.resize(1280, 780)
 
@@ -64,7 +87,7 @@ class MainWindow(QMainWindow):
         self._tree_view.setDropIndicatorShown(True)
         self._tree_view.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self._tree_view.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self._tree_view.doubleClicked.connect(self._open_conversation_from_index)
+        self._tree_view.doubleClicked.connect(self._open_item_from_index)
         self._tree_view.customContextMenuRequested.connect(self._open_tree_context_menu)
         self._tree_view.selectionModel().selectionChanged.connect(lambda *_: self._on_selection_changed())
         self._tree_view.expanded.connect(self._on_tree_expanded)
@@ -73,15 +96,20 @@ class MainWindow(QMainWindow):
 
         self._preview = QTextBrowser()
         self._preview.setOpenExternalLinks(True)
-        self._preview.setHtml(self._welcome_html())
         self._preview.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._preview.customContextMenuRequested.connect(self._open_preview_context_menu)
+        self._interface_preview = QScrollArea()
+        self._interface_preview.setWidgetResizable(True)
+        self._preview_stack = QStackedWidget()
+        self._preview_stack.addWidget(self._preview)
+        self._preview_stack.addWidget(self._interface_preview)
+        self._set_preview_html(self._welcome_html())
 
         self._preview_new_root_category_button = QPushButton("New Root Category")
         self._preview_new_root_category_button.clicked.connect(self._create_project)
         self._preview_new_conversation_button = QPushButton("New Conversation")
         self._preview_new_conversation_button.clicked.connect(self._create_conversation)
-        self._preview_project_settings_button = QPushButton("Workspace Defaults")
+        self._preview_project_settings_button = QPushButton("Workspace Settings")
         self._preview_project_settings_button.clicked.connect(self._open_project_settings)
         self._preview_category_settings_button = QPushButton("Category Settings")
         self._preview_category_settings_button.clicked.connect(self._open_category_settings)
@@ -94,8 +122,8 @@ class MainWindow(QMainWindow):
         self._preview_move_button = QPushButton("Move")
         self._preview_move_button.clicked.connect(self._move_selected)
         self._preview_open_chat_button = QPushButton("Open Chat")
-        self._preview_open_chat_button.clicked.connect(self._open_selected_conversation)
-        self._preview_conversation_settings_button = QPushButton("Conversation Settings")
+        self._preview_open_chat_button.clicked.connect(self._open_selected_item)
+        self._preview_conversation_settings_button = QPushButton("Rename")
         self._preview_conversation_settings_button.clicked.connect(self._open_conversation_settings)
 
         action_row = QHBoxLayout()
@@ -118,7 +146,7 @@ class MainWindow(QMainWindow):
         preview_layout.setContentsMargins(12, 12, 12, 12)
         preview_layout.setSpacing(10)
         preview_layout.addLayout(action_row)
-        preview_layout.addWidget(self._preview, 1)
+        preview_layout.addWidget(self._preview_stack, 1)
 
         self._splitter = QSplitter()
         self._splitter.addWidget(self._tree_view)
@@ -212,7 +240,7 @@ class MainWindow(QMainWindow):
                 self._show_preview(selected_node_id, fallback_node=self._tree_model.node_from_index(index))
                 self._sync_action_state()
                 return
-        self._preview.setHtml(self._welcome_html())
+        self._set_preview_html(self._welcome_html())
         self._sync_action_state()
 
     def _create_actions(self) -> None:
@@ -231,13 +259,13 @@ class MainWindow(QMainWindow):
         self._new_conversation_action = QAction("New Conversation", self)
         self._new_conversation_action.triggered.connect(self._create_conversation)
 
-        self._project_settings_action = QAction("Workspace Defaults", self)
+        self._project_settings_action = QAction("Workspace Settings", self)
         self._project_settings_action.triggered.connect(self._open_project_settings)
 
         self._category_settings_action = QAction("Category Settings", self)
         self._category_settings_action.triggered.connect(self._open_category_settings)
 
-        self._conversation_settings_action = QAction("Conversation Settings", self)
+        self._conversation_settings_action = QAction("Rename Conversation", self)
         self._conversation_settings_action.triggered.connect(self._open_conversation_settings)
 
         self._rename_action = QAction("Rename", self)
@@ -249,10 +277,10 @@ class MainWindow(QMainWindow):
         self._delete_action = QAction("Delete / Archive", self)
         self._delete_action.triggered.connect(self._delete_selected)
 
-        self._open_action = QAction("Open Conversation", self)
-        self._open_action.triggered.connect(self._open_selected_conversation)
+        self._open_action = QAction("Open", self)
+        self._open_action.triggered.connect(self._open_selected_item)
 
-        self._settings_action = QAction("Workspace Defaults", self)
+        self._settings_action = QAction("Settings", self)
         self._settings_action.triggered.connect(self._open_settings)
 
         self._show_workspace_toolbar_action = QAction("Show Workspace Toolbar", self)
@@ -288,17 +316,8 @@ class MainWindow(QMainWindow):
         return self._tree_model.node_from_index(self._tree_view.currentIndex())
 
     def _create_project(self) -> None:
-        global_settings = self._services.settings_service.get_global_settings()
         dialog = ProjectDialog(
             title="New Root Category",
-            default_model=None,
-            default_response_profile=None,
-            default_reasoning_effort=None,
-            instruction_text="",
-            instruction_mode="inherit",
-            default_temperature=None,
-            inherit_by_default=global_settings.new_conversation_inherits_project_settings,
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -311,13 +330,6 @@ class MainWindow(QMainWindow):
                 0,
                 title=dialog.name(),
                 description=dialog.description(),
-                default_model=dialog.default_model(),
-                default_response_profile=dialog.default_response_profile(),
-                default_reasoning_effort=dialog.default_reasoning_effort(),
-                instruction_text=dialog.instruction_text(),
-                instruction_mode=dialog.instruction_mode(),
-                default_temperature=dialog.default_temperature(),
-                inherit_by_default=dialog.inherit_by_default(),
             )
         except ValueError:
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
@@ -334,7 +346,6 @@ class MainWindow(QMainWindow):
             return
         dialog = CategorySettingsDialog(
             title="New Category",
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -347,12 +358,6 @@ class MainWindow(QMainWindow):
                 node.id,
                 title=dialog.category_title(),
                 description=dialog.description(),
-                default_model=dialog.default_model(),
-                default_response_profile=dialog.default_response_profile(),
-                default_reasoning_effort=dialog.default_reasoning_effort(),
-                instruction_text=dialog.instruction_text(),
-                instruction_mode=dialog.instruction_mode(),
-                default_temperature=dialog.default_temperature(),
                 can_read_parent_memories=dialog.can_read_parent_memories(),
             )
         except ValueError:
@@ -408,25 +413,17 @@ class MainWindow(QMainWindow):
     def _open_project_settings(self) -> None:
         node = self._current_node()
         if node is None or node.node_type != "project":
-            QMessageBox.information(self, "Select Workspace Defaults", "Select the workspace root to edit its defaults.")
+            QMessageBox.information(self, "Select Workspace", "Select the workspace root to edit it.")
             return
         project = self._services.workspace_service.get_project(node.project_id)
         if project is None:
             return
         dialog = ProjectDialog(
-            title="Workspace Defaults",
+            title="Workspace",
             name=project.name,
             description=project.description,
-            default_model=project.default_model,
-            default_response_profile=project.default_response_profile,
-            default_reasoning_effort=project.default_reasoning_effort,
-            instruction_text=project.instruction_text,
-            instruction_mode=project.instruction_mode,
-            default_temperature=project.default_temperature,
-            inherit_by_default=project.inherit_by_default,
             archived=project.archived,
             show_archived=True,
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -439,20 +436,20 @@ class MainWindow(QMainWindow):
                 project.id,
                 name=dialog.name(),
                 description=dialog.description(),
-                default_model=dialog.default_model(),
-                default_response_profile=dialog.default_response_profile(),
-                default_reasoning_effort=dialog.default_reasoning_effort(),
-                instruction_text=dialog.instruction_text(),
-                instruction_mode=dialog.instruction_mode(),
-                default_temperature=dialog.default_temperature(),
-                inherit_by_default=dialog.inherit_by_default(),
+                default_model=project.default_model,
+                default_response_profile=project.default_response_profile,
+                default_reasoning_effort=project.default_reasoning_effort,
+                instruction_text=project.instruction_text,
+                instruction_mode=project.instruction_mode,
+                default_temperature=project.default_temperature,
+                inherit_by_default=project.inherit_by_default,
                 archived=dialog.archived(),
             )
         except ValueError:
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
             return
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Workspace Defaults", str(exc))
+            QMessageBox.warning(self, "Unable to Save Workspace", str(exc))
             return
 
         if updated_project.archived:
@@ -487,14 +484,7 @@ class MainWindow(QMainWindow):
             title="Category Settings",
             category_title=node.title,
             description=settings.description,
-            default_model=settings.default_model,
-            default_response_profile=settings.default_response_profile,
-            default_reasoning_effort=settings.default_reasoning_effort,
-            instruction_text=settings.instruction_text,
-            instruction_mode=settings.instruction_mode,
-            default_temperature=settings.default_temperature,
             can_read_parent_memories=settings.can_read_parent_memories,
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -507,12 +497,12 @@ class MainWindow(QMainWindow):
                 node.id,
                 title=dialog.category_title(),
                 description=dialog.description(),
-                default_model=dialog.default_model(),
-                default_response_profile=dialog.default_response_profile(),
-                default_reasoning_effort=dialog.default_reasoning_effort(),
-                instruction_text=dialog.instruction_text(),
-                instruction_mode=dialog.instruction_mode(),
-                default_temperature=dialog.default_temperature(),
+                default_model=settings.default_model,
+                default_response_profile=settings.default_response_profile,
+                default_reasoning_effort=settings.default_reasoning_effort,
+                instruction_text=settings.instruction_text,
+                instruction_mode=settings.instruction_mode,
+                default_temperature=settings.default_temperature,
                 can_read_parent_memories=dialog.can_read_parent_memories(),
             )
         except ValueError:
@@ -540,36 +530,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Unable to Load Conversation", str(exc))
             return
-        global_settings = self._services.settings_service.get_global_settings()
-        inherited_config = self._services.conversation_service.get_inherited_defaults_config(
-            conversation_id,
-            conversation=snapshot.conversation,
-            project=snapshot.project,
-            path=snapshot.path,
-        )
         dialog = ConversationSettingsDialog(
             title=snapshot.conversation.title,
-            inherits_project_defaults=snapshot.conversation.inherits_project_defaults,
-            model_override=snapshot.conversation.model_override,
-            response_profile_override=snapshot.conversation.response_profile_override,
-            reasoning_effort_override=snapshot.conversation.reasoning_effort_override,
-            instruction_override=snapshot.conversation.instruction_override,
-            temperature_override=snapshot.conversation.temperature_override,
-            apply_global_agent_instructions=snapshot.conversation.apply_global_agent_instructions,
-            inherited_model=inherited_config.model,
-            inherited_response_profile=inherited_config.response_profile,
-            inherited_reasoning_effort=inherited_config.reasoning_effort,
-            inherited_instruction_text=inherited_config.instruction_text,
-            inherited_temperature=inherited_config.temperature,
-            inherited_source_label=inherited_config.source_label,
-            inherited_category_titles=inherited_config.applied_category_titles,
-            global_model=global_settings.default_model,
-            global_response_profile=global_settings.default_response_profile,
-            global_reasoning_effort=global_settings.default_reasoning_effort,
-            global_instruction_text=global_settings.default_instruction_text,
-            global_agent_instructions=global_settings.agent_instructions,
-            global_temperature=global_settings.default_temperature,
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -581,19 +543,9 @@ class MainWindow(QMainWindow):
             updated = self._services.conversation_service.update_conversation_settings(
                 conversation_id,
                 title=dialog.title_value(),
-                inherits_project_defaults=dialog.inherits_project_defaults(),
-                model_override=dialog.model_override(),
-                response_profile_override=dialog.response_profile_override(),
-                reasoning_effort_override=dialog.reasoning_effort_override(),
-                instruction_override=dialog.instruction_override(),
-                temperature_override=dialog.temperature_override(),
-                apply_global_agent_instructions=dialog.apply_global_agent_instructions(),
             )
-        except ValueError:
-            QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
-            return
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Conversation Settings", str(exc))
+            QMessageBox.warning(self, "Unable to Save Conversation", str(exc))
             return
 
         target_node_id = selected_node_id or updated.tree_node_id
@@ -622,7 +574,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Interface Selected",
-                "Interactive interface editing is available in the web client. The desktop preview is read-only for now.",
+                "Use the interface controls in the preview panel.",
             )
             return
         if node.local_alias is not None:
@@ -755,11 +707,19 @@ class MainWindow(QMainWindow):
             self._close_chat_windows_for_project(project_id)
         self.refresh_workspace()
 
-    def _open_selected_conversation(self) -> None:
+    def _open_selected_item(self) -> None:
         index = self._tree_view.currentIndex()
-        self._open_conversation_from_index(index)
+        self._open_item_from_index(index)
 
-    def _open_conversation_from_index(self, index) -> None:
+    def _open_item_from_index(self, index) -> None:
+        node = self._tree_model.node_from_index(index)
+        if node is not None and node.node_type == "file":
+            self._open_file_editor_window(node)
+            return
+        if node is not None and node.node_type == "interface":
+            self._show_preview(node.id, fallback_node=node)
+            self._preview_stack.setFocus()
+            return
         conversation = self._tree_model.conversation_from_index(index)
         if conversation is None:
             return
@@ -781,6 +741,28 @@ class MainWindow(QMainWindow):
         self._chat_windows[conversation_id] = window
         window.show()
         self._services.window_state_service.set_open_chat_windows(sorted(self._chat_windows))
+
+    def _open_file_editor_window(self, node: "TreeNode") -> None:
+        window_key = str(node.id)
+        window = self._file_editor_windows.get(window_key)
+        if window is not None:
+            window.show()
+            window.raise_()
+            window.activateWindow()
+            return
+
+        window = _FileEditorWindow(node=node, owner=self)
+        if not window.refresh_from_backend():
+            window.deleteLater()
+            return
+        window.closed_for_file.connect(self._on_file_editor_window_closed)
+        self._file_editor_windows[window_key] = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _on_file_editor_window_closed(self, file_key: str) -> None:
+        self._file_editor_windows.pop(file_key, None)
 
     def _on_chat_window_closed(self, conversation_id: int) -> None:
         self._chat_windows.pop(conversation_id, None)
@@ -807,15 +789,10 @@ class MainWindow(QMainWindow):
             user_display_name=global_settings.user_display_name,
             user_role=global_settings.user_role,
             can_manage_global_settings=global_settings.can_manage_global_settings,
-            agent_instructions=global_settings.agent_instructions,
             model=global_settings.default_model,
-            default_response_profile=global_settings.default_response_profile,
-            default_reasoning_effort=global_settings.default_reasoning_effort,
-            default_instruction_text=global_settings.default_instruction_text,
             default_temperature=global_settings.default_temperature,
             theme=global_settings.theme,
             restore_open_windows=global_settings.restore_open_windows,
-            new_conversation_inherits_project_settings=global_settings.new_conversation_inherits_project_settings,
             auto_generate_titles=global_settings.auto_generate_titles,
             recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
@@ -826,18 +803,11 @@ class MainWindow(QMainWindow):
             if global_settings.can_manage_global_settings:
                 self._services.settings_service.set_api_key(dialog.api_key())
                 self._services.settings_service.set_admin_api_key(dialog.admin_api_key())
-                self._services.settings_service.set_agent_instructions(dialog.agent_instructions())
                 self._services.settings_service.set_default_model(dialog.model())
-                self._services.settings_service.set_default_response_profile(dialog.default_response_profile())
-                self._services.settings_service.set_default_reasoning_effort(dialog.default_reasoning_effort())
-                self._services.settings_service.set_default_instruction_text(dialog.default_instruction_text())
                 self._services.settings_service.set_default_temperature(dialog.default_temperature())
             self._services.settings_service.set_theme(dialog.theme())
             self._services.settings_service.set_restore_open_windows(dialog.restore_open_windows())
             if global_settings.can_manage_global_settings:
-                self._services.settings_service.set_new_conversations_inherit_project_settings(
-                    dialog.new_conversation_inherits_project_settings()
-                )
                 self._services.settings_service.set_auto_generate_titles(dialog.auto_generate_titles())
         except ValueError:
             QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
@@ -857,7 +827,7 @@ class MainWindow(QMainWindow):
         if node is not None:
             self._show_preview(node.id, fallback_node=node)
         else:
-            self._preview.setHtml(self._welcome_html())
+            self._set_preview_html(self._welcome_html())
         self._sync_action_state()
 
     def _on_tree_expanded(self, index) -> None:
@@ -879,7 +849,7 @@ class MainWindow(QMainWindow):
         try:
             children = self._services.workspace_service.list_node_children(node.id)
         except Exception as exc:
-            self._preview.setHtml(f"<p>{html.escape(str(exc))}</p>")
+            self._set_preview_html(f"<p>{html.escape(str(exc))}</p>")
             return
         self._tree_model.replace_children(node.id, children)
         index = self._tree_model.index_for_node_id(node.id)
@@ -894,35 +864,47 @@ class MainWindow(QMainWindow):
         if node is None and fallback_node is not None and str(fallback_node.id) == str(node_id):
             node = fallback_node
         if node is None:
-            self._preview.setHtml(self._welcome_html())
+            self._set_preview_html(self._welcome_html())
             self._sync_action_state()
             return
         try:
             if node.node_type == "project":
                 summary = self._services.workspace_service.get_project_summary(node.project_id)
-                self._preview.setHtml(self._project_summary_html(summary))
+                self._set_preview_html(self._project_summary_html(summary))
             elif node.is_conversation:
                 conversation = self._services.workspace_service.get_conversation_for_node(node.id)
                 if conversation is None:
                     raise LookupError(f"Conversation for node {node.id} was not found")
                 snapshot = self._services.conversation_service.get_snapshot(conversation.id)
-                self._preview.setHtml(self._conversation_summary_html(snapshot))
+                self._set_preview_html(self._conversation_summary_html(snapshot))
             elif node.node_type == "remote_alias":
-                self._preview.setHtml(self._remote_alias_summary_html(node))
+                self._set_preview_html(self._remote_alias_summary_html(node))
             elif node.node_type == "file":
-                self._preview.setHtml(self._file_summary_html(node))
+                self._set_preview_widget(self._file_editor_widget(node))
             elif node.node_type == "interface":
-                self._preview.setHtml(self._interface_summary_html(node))
+                self._set_preview_widget(self._interface_summary_widget(node))
             elif node.node_type == "category" and self._is_remote_tree_node(node):
-                self._preview.setHtml(self._connector_category_summary_html(node))
+                self._set_preview_html(self._connector_category_summary_html(node))
             elif node.local_alias is not None:
-                self._preview.setHtml(self._local_alias_summary_html(node))
+                self._set_preview_html(self._local_alias_summary_html(node))
             else:
                 summary = self._services.workspace_service.get_category_summary(node.id)
-                self._preview.setHtml(self._category_summary_html(summary))
+                self._set_preview_html(self._category_summary_html(summary))
         except Exception as exc:
-            self._preview.setHtml(f"<p>{html.escape(str(exc))}</p>")
+            self._set_preview_html(f"<p>{html.escape(str(exc))}</p>")
         self._sync_action_state()
+
+    def _set_preview_html(self, content: str) -> None:
+        self._preview.setHtml(content)
+        self._preview_stack.setCurrentWidget(self._preview)
+
+    def _set_preview_widget(self, widget: QWidget) -> None:
+        previous = self._interface_preview.takeWidget()
+        if previous is not None:
+            previous.deleteLater()
+        self._interface_preview.setWidget(widget)
+        self._preview_stack.setCurrentWidget(self._interface_preview)
+        widget.setFocus()
 
     def _sync_action_state(self) -> None:
         node = self._current_node()
@@ -959,7 +941,13 @@ class MainWindow(QMainWindow):
         self._rename_action.setEnabled(has_node and not is_alias and not is_file and not is_interface and not is_read_only)
         self._move_action.setEnabled(can_move)
         self._delete_action.setEnabled(has_node and not is_project)
-        self._open_action.setEnabled(is_conversation)
+        if is_file:
+            self._open_action.setText("Open Editor")
+        elif is_interface:
+            self._open_action.setText("Open Interface")
+        else:
+            self._open_action.setText("Open Conversation")
+        self._open_action.setEnabled(is_conversation or is_interface or is_file)
 
         self._preview_new_root_category_button.setVisible(node is None)
         self._preview_new_conversation_button.setVisible(can_spawn_conversation)
@@ -969,7 +957,13 @@ class MainWindow(QMainWindow):
         self._preview_new_remote_alias_button.setVisible(can_create_remote_alias)
         self._preview_refresh_folder_button.setVisible(can_refresh_folder)
         self._preview_move_button.setVisible(can_move)
-        self._preview_open_chat_button.setVisible(is_conversation)
+        if is_file:
+            self._preview_open_chat_button.setText("Open Editor")
+        elif is_interface:
+            self._preview_open_chat_button.setText("Open Interface")
+        else:
+            self._preview_open_chat_button.setText("Open Chat")
+        self._preview_open_chat_button.setVisible(is_conversation or is_interface or is_file)
         self._preview_conversation_settings_button.setVisible(is_conversation)
 
     def _open_tree_context_menu(self, position: QPoint) -> None:
@@ -983,10 +977,10 @@ class MainWindow(QMainWindow):
             menu.addAction(self._new_remote_alias_action)
             menu.addSeparator()
             menu.addAction(self._show_workspace_toolbar_action)
-            menu.addAction(self._agent_editor_action)
             menu.addAction(self._settings_action)
             menu.exec(self._tree_view.viewport().mapToGlobal(position))
             return
+        is_conversation = bool(node.is_conversation)
         if node.can_have_children and not is_conversation:
             menu.addAction(self._new_category_action)
             menu.addAction(self._new_remote_alias_action)
@@ -999,6 +993,10 @@ class MainWindow(QMainWindow):
             menu.addAction(self._new_category_action)
             menu.addAction(self._new_remote_alias_action)
             menu.addAction(self._new_conversation_action)
+        elif node.node_type == "file":
+            menu.addAction(self._open_action)
+        elif node.node_type == "interface":
+            menu.addAction(self._open_action)
         elif self._refresh_folder_action.isEnabled():
             menu.addAction(self._refresh_folder_action)
         if node.node_type == "project":
@@ -1013,7 +1011,6 @@ class MainWindow(QMainWindow):
             menu.addAction(self._delete_action)
         menu.addSeparator()
         menu.addAction(self._show_workspace_toolbar_action)
-        menu.addAction(self._agent_editor_action)
         menu.exec(self._tree_view.viewport().mapToGlobal(position))
 
     def _open_preview_context_menu(self, position: QPoint) -> None:
@@ -1024,7 +1021,6 @@ class MainWindow(QMainWindow):
             menu.addAction(self._refresh_folder_action)
         menu.addSeparator()
         menu.addAction(self._show_workspace_toolbar_action)
-        menu.addAction(self._agent_editor_action)
         menu.addAction(self._settings_action)
         menu.exec(self._preview.mapToGlobal(position))
 
@@ -1046,7 +1042,7 @@ class MainWindow(QMainWindow):
     def _refresh_selected_preview(self) -> None:
         node = self._current_node()
         if node is None:
-            self._preview.setHtml(self._welcome_html())
+            self._set_preview_html(self._welcome_html())
             self._sync_action_state()
             return
         self._show_preview(node.id)
@@ -1159,56 +1155,18 @@ class MainWindow(QMainWindow):
 
     def _project_summary_html(self, summary) -> str:
         project = summary.project
-        global_settings = self._services.settings_service.get_global_settings()
-        model = project.default_model or global_settings.default_model
-        response_profile = self._services.conversation_service.get_profile_label(
-            project.default_response_profile or global_settings.default_response_profile
-        )
-        effective_reasoning = (
-            project.default_reasoning_effort
-            or global_settings.default_reasoning_effort
-            or self._services.conversation_service.profile_to_reasoning_effort(
-                project.default_response_profile or global_settings.default_response_profile
-            )
-        )
-        if not self._services.conversation_service.model_supports_reasoning_effort(model):
-            effective_reasoning = "not supported" if effective_reasoning or project.default_response_profile else "model default"
-        inherit_label = "New chats inherit workspace defaults" if project.inherit_by_default else "New chats start with standalone overrides"
-        instruction_mode_label = self._instruction_mode_label(
-            project.instruction_mode,
-            inherit_label="Inherit workspace instructions",
-        )
-        instruction_preview = html.escape(summary.instruction_preview)
         description = html.escape(project.description) if project.description else "No description"
         return (
             f"<h2>{html.escape(project.name)}</h2>"
-            f"<p>{self._badge_html('Workspace Defaults')}</p>"
+            f"<p>{self._badge_html('Workspace')}</p>"
             f"<p><strong>Description:</strong> {description}</p>"
-            f"<p><strong>Default model:</strong> {html.escape(model)}</p>"
-            f"<p><strong>Response profile:</strong> {html.escape(response_profile)}</p>"
-            f"<p><strong>Thinking level:</strong> {html.escape(effective_reasoning or 'Model default')}</p>"
-            f"<p><strong>Conversation behavior:</strong> {html.escape(inherit_label)}</p>"
-            f"<p><strong>Instruction mode:</strong> {html.escape(instruction_mode_label)}</p>"
             f"<p><strong>Categories:</strong> {summary.category_count} &nbsp; "
             f"<strong>Conversations:</strong> {summary.conversation_count}</p>"
-            f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
+            f"<p style='color:#6b7280;'>Model tuning and instructions are managed on agents.</p>"
         )
 
     def _conversation_summary_html(self, snapshot) -> str:
         effective = snapshot.effective_config
-        instruction_preview = html.escape(
-            self._services.conversation_service.get_instruction_preview(effective.instruction_text, limit=220)
-        )
-        status_badge = "Inherits workspace/category defaults" if effective.inherits_project_defaults else "Custom overrides"
-        temperature = f"{effective.temperature:g}" if effective.temperature is not None else "Default"
-        response_profile = self._services.conversation_service.get_profile_label(effective.response_profile)
-        thinking = self._services.conversation_service.get_reasoning_label(effective)
-        category_line = ""
-        if effective.applied_category_titles:
-            category_line = (
-                f"<p><strong>Category defaults:</strong> "
-                f"{html.escape(' / '.join(effective.applied_category_titles))}</p>"
-            )
         all_previewable_messages = self._previewable_conversation_messages(snapshot.messages, limit=None)
         preview_messages = self._previewable_conversation_messages(snapshot.messages)
         transcript_note = ""
@@ -1230,17 +1188,10 @@ class MainWindow(QMainWindow):
             transcript_html = "".join(self._conversation_preview_message_html(message) for message in preview_messages)
         return (
             f"<h2>{html.escape(snapshot.conversation.title)}</h2>"
-            f"<p>{self._badge_html('Conversation')} {self._badge_html(status_badge, accent='#2c9f6f')}</p>"
+            f"<p>{self._badge_html('Conversation')}</p>"
             f"<p><strong>Path:</strong> {html.escape(' / '.join(node.title for node in snapshot.path))}</p>"
             f"<p><strong>Active agent:</strong> {html.escape(effective.active_agent_name or 'None')}</p>"
-            f"<p><strong>Effective model:</strong> {html.escape(effective.model)}</p>"
-            f"<p><strong>Response profile:</strong> {html.escape(response_profile)}</p>"
-            f"<p><strong>Thinking level:</strong> {html.escape(thinking)}</p>"
-            f"<p><strong>Config source:</strong> {html.escape(effective.source_label)}</p>"
-            f"{category_line}"
-            f"<p><strong>Temperature:</strong> {html.escape(temperature)}</p>"
             f"<p><strong>Messages:</strong> {len(snapshot.messages)}</p>"
-            f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
             f"{transcript_note}"
             f"<div style='margin-top:16px;display:flex;flex-direction:column;gap:12px;'>{transcript_html}</div>"
         )
@@ -1335,47 +1286,18 @@ class MainWindow(QMainWindow):
 
     def _category_summary_html(self, summary) -> str:
         settings = summary.settings
-        model = settings.default_model or "Inherit from parent"
-        response_profile = self._services.conversation_service.get_profile_label(settings.default_response_profile)
-        effective_reasoning = (
-            settings.default_reasoning_effort
-            or self._services.conversation_service.profile_to_reasoning_effort(settings.default_response_profile)
-        )
-        if settings.default_model and not self._services.conversation_service.model_supports_reasoning_effort(settings.default_model):
-            effective_reasoning = "not supported" if effective_reasoning or settings.default_response_profile else "model default"
-        instruction_preview = html.escape(summary.instruction_preview)
         description = html.escape(settings.description) if settings.description else "No description"
         path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(summary.node.id))
-        temperature = (
-            f"{settings.default_temperature:g}"
-            if settings.default_temperature is not None
-                else "Inherit from parent"
-        )
-        response_profile_label = response_profile if settings.default_response_profile else "Inherit from parent"
-        thinking_label = (
-            effective_reasoning
-            if effective_reasoning
-            else ("Inherit from parent" if not settings.default_reasoning_effort else "Model default")
-        )
-        mode_label = self._instruction_mode_label(
-            settings.instruction_mode,
-            inherit_label="Inherit from parent category or workspace",
-        )
         memory_label = "Enabled" if settings.can_read_parent_memories else "Disabled"
         return (
             f"<h2>{html.escape(summary.node.title)}</h2>"
             f"<p>{self._badge_html('Category', accent='#8b5cf6')}</p>"
             f"<p><strong>Path:</strong> {html.escape(path)}</p>"
             f"<p><strong>Description:</strong> {description}</p>"
-            f"<p><strong>Default model:</strong> {html.escape(model)}</p>"
-            f"<p><strong>Response profile:</strong> {html.escape(response_profile_label)}</p>"
-            f"<p><strong>Thinking level:</strong> {html.escape(thinking_label)}</p>"
-            f"<p><strong>Instruction mode:</strong> {html.escape(mode_label)}</p>"
             f"<p><strong>Read parent memories:</strong> {html.escape(memory_label)}</p>"
-            f"<p><strong>Default temperature:</strong> {html.escape(temperature)}</p>"
             f"<p><strong>Descendant categories:</strong> {summary.child_category_count} &nbsp; "
             f"<strong>Descendant conversations:</strong> {summary.child_conversation_count}</p>"
-            f"<p><strong>Instruction preview:</strong><br>{instruction_preview}</p>"
+            f"<p style='color:#6b7280;'>Model tuning and instructions are managed on agents.</p>"
         )
 
     def _remote_alias_summary_html(self, node: "TreeNode") -> str:
@@ -1417,71 +1339,462 @@ class MainWindow(QMainWindow):
             path = " / ".join(item.title for item in self._services.workspace_service.get_node_path(node.id))
             if not path:
                 path = str(node.metadata_json.get("path") or node.title)
+        metadata = dict(node.metadata_json or {})
         description = str(node.metadata_json.get("description") or "Read-only file node").strip()
         content_html = ""
         try:
             preview = self._services.workspace_service.read_file(node.id, max_bytes=1024 * 1024)
+            preview_metadata = preview.get("metadata_json")
+            if isinstance(preview_metadata, dict):
+                metadata.update(preview_metadata)
+            for key in ("context_type", "language", "mime_type"):
+                if preview.get(key):
+                    metadata[key] = preview.get(key)
             content = str(preview.get("content") or "")
             truncated = bool(preview.get("truncated"))
             truncated_html = "<p><strong>Preview:</strong> truncated</p>" if truncated else "<p><strong>Preview:</strong></p>"
+            context_type = str(preview.get("context_type") or metadata.get("context_type") or "").strip()
+            white_space = "pre" if self._is_code_context(context_type) else "pre-wrap"
             content_html = (
                 f"{truncated_html}"
-                "<pre style='white-space: pre-wrap; font-family: monospace; "
+                f"<pre style='white-space: {white_space}; font-family: monospace; "
                 "font-size: 12px; line-height: 1.45;'>"
                 f"{html.escape(content)}</pre>"
             )
         except Exception as exc:
             content_html = f"<p><strong>Preview error:</strong> {html.escape(str(exc))}</p>"
+        context_label = self._context_display_label(
+            str(metadata.get("context_type") or ""),
+            str(metadata.get("language") or ""),
+            str(metadata.get("mime_type") or ""),
+        )
+        context_badge = f" {self._badge_html(context_label, accent='#475569')}" if context_label else ""
         return (
             f"<h2>{html.escape(node.title)}</h2>"
             f"<p>{self._badge_html('File', accent='#64748b')} "
-            f"{self._badge_html('Read-only', accent='#6b7280')}</p>"
+            f"{self._badge_html('Read-only', accent='#6b7280')}{context_badge}</p>"
             f"<p><strong>Path:</strong> {html.escape(path)}</p>"
             f"<p><strong>Status:</strong> {html.escape(description)}</p>"
             f"{content_html}"
         )
 
-    def _interface_summary_html(self, node: "TreeNode") -> str:
+    def _file_editor_widget(
+        self,
+        node: "TreeNode",
+        *,
+        reload_callback: Callable[[], object] | None = None,
+    ) -> QWidget:
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        metadata = dict(node.metadata_json or {})
+        path = str(metadata.get("path") or node.title)
+        payload = self._services.workspace_service.read_file(node.id, max_bytes=1024 * 1024)
+        preview_metadata = payload.get("metadata_json")
+        if isinstance(preview_metadata, dict):
+            metadata.update(preview_metadata)
+        for key in ("context_type", "language", "mime_type", "is_text"):
+            if key in payload:
+                metadata[key] = payload.get(key)
+
+        content = str(payload.get("content") if payload.get("content") is not None else "")
+        context_type = str(payload.get("context_type") or metadata.get("context_type") or "").strip()
+        language = str(payload.get("language") or metadata.get("language") or "").strip()
+        mime_type = str(payload.get("mime_type") or metadata.get("mime_type") or "").strip()
+        context_label = self._context_display_label(context_type, language, mime_type)
+        read_only = _coerce_bool_value(
+            payload.get("read_only"),
+            default=_coerce_bool_value(metadata.get("read_only"), default=True),
+        )
+        truncated = bool(payload.get("truncated"))
+        is_text = _coerce_bool_value(metadata.get("is_text"), default=context_type != "binary")
+        editable = bool(is_text and not read_only and not truncated)
+
+        title = QLabel(
+            f"<h2>{html.escape(node.title)}</h2>"
+            f"<p><strong>Path:</strong> {html.escape(path)}</p>"
+        )
+        title.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(title)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8)
+        badges = ["Writable file" if not read_only else "Read-only file"]
+        if context_label:
+            badges.append(context_label)
+        if truncated:
+            badges.append("Truncated")
+        if not is_text:
+            badges.append("Binary")
+        badge_label = QLabel("  ".join(badges))
+        badge_label.setStyleSheet("color: #6b7280;")
+        controls.addWidget(badge_label)
+        controls.addStretch(1)
+        status_label = QLabel("")
+        status_label.setStyleSheet("color: #6b7280;")
+        controls.addWidget(status_label)
+        reload_button = QPushButton("Reload")
+        save_button = QPushButton("Save")
+        save_button.setEnabled(False)
+        controls.addWidget(reload_button)
+        controls.addWidget(save_button)
+        layout.addLayout(controls)
+
+        editor = QPlainTextEdit()
+        editor.setPlainText(content)
+        editor.setReadOnly(not editable)
+        editor.setFont(_monospace_font())
+        editor.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.NoWrap
+            if self._is_code_context(context_type)
+            else QPlainTextEdit.LineWrapMode.WidgetWidth
+        )
+        if self._is_code_context(context_type):
+            editor._aifw_highlighter = _SourcePreviewHighlighter(  # type: ignore[attr-defined]
+                editor.document(),
+                path=path,
+                language=language,
+                context_type=context_type,
+            )
+        layout.addWidget(editor, 1)
+
+        if read_only:
+            status_label.setText("Preview only")
+        elif truncated:
+            status_label.setText("Preview truncated")
+        elif not is_text:
+            status_label.setText("Not a text file")
+
+        original_content = content
+
+        def refresh_dirty_state() -> None:
+            dirty = editor.toPlainText() != original_content
+            save_button.setEnabled(editable and dirty)
+            if dirty:
+                status_label.setText("Unsaved changes")
+            elif editable:
+                status_label.setText("")
+
+        def reload_file() -> None:
+            if reload_callback is not None:
+                reload_callback()
+            else:
+                self._show_preview(node.id, fallback_node=node)
+
+        def save_file() -> None:
+            nonlocal original_content
+            if not editable:
+                return
+            try:
+                saved = self._services.workspace_service.write_file(
+                    node.id,
+                    content=editor.toPlainText(),
+                    max_bytes=1024 * 1024,
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "Unable to Save File", str(exc))
+                return
+            saved_content = str(saved.get("content") if saved.get("content") is not None else editor.toPlainText())
+            original_content = saved_content
+            if editor.toPlainText() != saved_content:
+                editor.blockSignals(True)
+                editor.setPlainText(saved_content)
+                editor.blockSignals(False)
+            status_label.setText("Saved")
+            save_button.setEnabled(False)
+
+        editor.textChanged.connect(refresh_dirty_state)
+        reload_button.clicked.connect(reload_file)
+        save_button.clicked.connect(save_file)
+        root.setFocusProxy(editor)
+        return root
+
+    @staticmethod
+    def _context_display_label(context_type: str, language: str, mime_type: str) -> str:
+        raw = (language or context_type.rsplit(".", 1)[-1] or mime_type.rsplit("/", 1)[-1]).strip()
+        if not raw or raw == "plain":
+            return "Plain text" if context_type == "text.plain" else ""
+        return raw.removeprefix("x-").replace("-", " ").replace("_", " ").title()
+
+    @staticmethod
+    def _is_code_context(context_type: str) -> bool:
+        return context_type.startswith("source.") or context_type.startswith("data.")
+
+    def _interface_summary_widget(self, node: "TreeNode") -> QWidget:
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(16, 16, 16, 16)
+        root_layout.setSpacing(12)
         path = str(node.metadata_json.get("path") or node.title)
         connector = str(node.metadata_json.get("connector") or "remote").strip() or "remote"
+
         try:
             payload = self._services.workspace_service.read_interface(node.id)
-            descriptor = payload.get("descriptor_json")
-            state = payload.get("state_json")
-            state_token = str(payload.get("state_token") or "")
-            descriptor_html = (
-                "<pre style='white-space: pre-wrap; font-family: monospace; font-size: 12px; line-height: 1.45;'>"
-                f"{html.escape(json.dumps(descriptor, indent=2, sort_keys=True))}</pre>"
-                if descriptor is not None
-                else "<p>No descriptor returned.</p>"
+        except Exception as exc:
+            root_layout.addWidget(QLabel(f"<h2>{html.escape(node.title)}</h2>"))
+            root_layout.addWidget(QLabel(f"<p><strong>Path:</strong> {html.escape(path)}</p>"))
+            root_layout.addWidget(QLabel(f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"))
+            root_layout.addWidget(QLabel(f"<p><strong>Load error:</strong> {html.escape(str(exc))}</p>"))
+            root_layout.addStretch(1)
+            return root
+
+        descriptor = _interface_mapping(payload.get("descriptor_json"))
+        state = _interface_mapping(payload.get("state_json"))
+        state_token = str(payload.get("state_token") or "")
+        title = str(payload.get("title") or descriptor.get("title") or node.title)
+        description = str(descriptor.get("description") or "").strip()
+        read_only = bool(payload.get("read_only"))
+
+        header = QLabel(
+            f"<h2>{html.escape(title)}</h2>"
+            f"<p><strong>Path:</strong> {html.escape(path)}<br>"
+            f"<strong>Connector:</strong> {html.escape(connector)}"
+            f"{'<br><strong>State token:</strong> ' + html.escape(state_token) if state_token else ''}</p>"
+        )
+        header.setWordWrap(True)
+        root_layout.addWidget(header)
+        if description:
+            desc_label = QLabel(html.escape(description))
+            desc_label.setWordWrap(True)
+            root_layout.addWidget(desc_label)
+        if read_only:
+            root_layout.addWidget(QLabel("<strong>Read-only interface</strong>"))
+
+        status_label = QLabel("")
+        status_label.setWordWrap(True)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        visible_fields = 0
+        for field in _interface_fields(descriptor):
+            runtime = _interface_runtime(state, str(field.get("id") or ""))
+            if bool(field.get("hidden")) or runtime.get("visible") is False:
+                continue
+            control = self._interface_field_control(
+                node=node,
+                field=field,
+                state=state,
+                state_token=state_token,
+                read_only=read_only,
+                status_label=status_label,
             )
-            state_html = (
-                "<pre style='white-space: pre-wrap; font-family: monospace; font-size: 12px; line-height: 1.45;'>"
-                f"{html.escape(json.dumps(state, indent=2, sort_keys=True))}</pre>"
-                if state is not None
-                else "<p>No state returned.</p>"
+            if control is None:
+                continue
+            label = str(field.get("label") or field.get("id") or "")
+            description_text = str(runtime.get("description") or field.get("description") or "").strip()
+            form.addRow(QLabel(html.escape(label)), self._with_interface_help(control, description_text))
+            visible_fields += 1
+        if visible_fields:
+            root_layout.addLayout(form)
+        else:
+            root_layout.addWidget(QLabel("This interface descriptor does not expose any visible fields."))
+
+        actions = _interface_actions(descriptor)
+        if actions:
+            action_row = QHBoxLayout()
+            action_row.setContentsMargins(0, 0, 0, 0)
+            action_row.setSpacing(8)
+            for action in actions:
+                button = QPushButton(str(action.get("label") or action.get("id") or "Action"))
+                button.setEnabled(not read_only)
+                button.setToolTip(str(action.get("description") or ""))
+                button.clicked.connect(
+                    lambda _checked=False, action=action: self._invoke_interface_action(
+                        node,
+                        action,
+                        state_token=state_token,
+                        status_label=status_label,
+                    )
+                )
+                action_row.addWidget(button)
+            action_row.addStretch(1)
+            root_layout.addLayout(action_row)
+
+        root_layout.addWidget(status_label)
+        root_layout.addStretch(1)
+        return root
+
+    def _interface_field_control(
+        self,
+        *,
+        node: "TreeNode",
+        field: dict[str, object],
+        state: dict[str, object],
+        state_token: str,
+        read_only: bool,
+        status_label: QLabel,
+    ) -> QWidget | None:
+        field_id = str(field.get("id") or "").strip()
+        if not field_id:
+            return None
+        widget_kind = _interface_widget_kind(field)
+        value = _interface_field_value(state, field)
+        disabled = read_only or bool(field.get("read_only"))
+        if widget_kind == "checkbox":
+            checkbox = QCheckBox()
+            checkbox.setChecked(bool(value))
+            checkbox.setEnabled(not disabled)
+            checkbox.toggled.connect(
+                lambda checked, field=field: self._submit_interface_field_change(
+                    node,
+                    field,
+                    bool(checked),
+                    state_token=state_token,
+                    status_label=status_label,
+                )
             )
-            token_html = f"<p><strong>State token:</strong> {html.escape(state_token)}</p>" if state_token else ""
-            return (
-                f"<h2>{html.escape(node.title)}</h2>"
-                f"<p>{self._badge_html('Interface', accent='#2563eb')} "
-                f"{self._badge_html('Connector-backed', accent='#6b7280')}</p>"
-                f"<p><strong>Path:</strong> {html.escape(path)}</p>"
-                f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"
-                f"{token_html}"
-                "<p><strong>Descriptor:</strong></p>"
-                f"{descriptor_html}"
-                "<p><strong>State:</strong></p>"
-                f"{state_html}"
+            return checkbox
+        if widget_kind == "select":
+            combo = QComboBox()
+            combo.setEnabled(not disabled)
+            combo.addItem("Select...", None)
+            selected_index = 0
+            for option in _interface_options(field.get("options")):
+                combo.addItem(str(option.get("label") or option.get("value") or ""), option.get("value"))
+                if _interface_values_match(option.get("value"), value):
+                    selected_index = combo.count() - 1
+            combo.setCurrentIndex(selected_index)
+            combo.currentIndexChanged.connect(
+                lambda _index, combo=combo, field=field: self._submit_interface_field_change(
+                    node,
+                    field,
+                    combo.currentData(),
+                    state_token=state_token,
+                    status_label=status_label,
+                )
+            )
+            return combo
+        if widget_kind == "radio":
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            layout.setContentsMargins(0, 0, 0, 0)
+            group = QButtonGroup(container)
+            for index, option in enumerate(_interface_options(field.get("options"))):
+                button = QRadioButton(str(option.get("label") or option.get("value") or ""))
+                button.setEnabled(not disabled)
+                group.addButton(button, index)
+                layout.addWidget(button)
+                if _interface_values_match(option.get("value"), value):
+                    button.setChecked(True)
+            options = _interface_options(field.get("options"))
+            group.idClicked.connect(
+                lambda selected_id, field=field, options=options: self._submit_interface_field_change(
+                    node,
+                    field,
+                    options[selected_id].get("value") if 0 <= selected_id < len(options) else None,
+                    state_token=state_token,
+                    status_label=status_label,
+                )
+            )
+            return container
+        if widget_kind == "textarea":
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            layout.setContentsMargins(0, 0, 0, 0)
+            editor = QTextEdit()
+            editor.setPlainText("" if value is None else str(value))
+            editor.setReadOnly(disabled)
+            apply_button = QPushButton("Apply")
+            apply_button.setEnabled(not disabled)
+            apply_button.clicked.connect(
+                lambda _checked=False, editor=editor, field=field, value=value: self._submit_interface_field_change(
+                    node,
+                    field,
+                    _coerce_interface_text_value(editor.toPlainText(), value),
+                    state_token=state_token,
+                    status_label=status_label,
+                )
+            )
+            layout.addWidget(editor)
+            layout.addWidget(apply_button)
+            return container
+        line = QLineEdit()
+        line.setText("" if value is None else str(value))
+        line.setPlaceholderText(str(field.get("placeholder") or ""))
+        line.setReadOnly(disabled)
+        line.editingFinished.connect(
+            lambda line=line, field=field, value=value: self._submit_interface_field_change(
+                node,
+                field,
+                _coerce_interface_text_value(line.text(), value),
+                state_token=state_token,
+                status_label=status_label,
+            )
+        )
+        return line
+
+    @staticmethod
+    def _with_interface_help(control: QWidget, description: str) -> QWidget:
+        if not description:
+            return control
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(control)
+        help_label = QLabel(html.escape(description))
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        return container
+
+    def _submit_interface_field_change(
+        self,
+        node: "TreeNode",
+        field: dict[str, object],
+        value: object,
+        *,
+        state_token: str,
+        status_label: QLabel,
+    ) -> None:
+        field_id = str(field.get("id") or "").strip()
+        if not field_id:
+            return
+        self._interface_mutation_counter += 1
+        status_label.setText("Saving...")
+        try:
+            payload = self._services.workspace_service.update_interface(
+                node.id,
+                changes=[{"field_id": field_id, "value": value}],
+                base_state_token=state_token,
+                client_mutation_id=f"desktop-interface-{self._interface_mutation_counter}",
             )
         except Exception as exc:
-            return (
-                f"<h2>{html.escape(node.title)}</h2>"
-                f"<p>{self._badge_html('Interface', accent='#2563eb')}</p>"
-                f"<p><strong>Path:</strong> {html.escape(path)}</p>"
-                f"<p><strong>Connector:</strong> {html.escape(connector)}</p>"
-                f"<p><strong>Load error:</strong> {html.escape(str(exc))}</p>"
+            status_label.setText(f"Save failed: {html.escape(str(exc))}")
+            return
+        status_label.setText("Saved")
+        if _interface_payload_has_update(payload):
+            QTimer.singleShot(0, lambda node=node: self._show_preview(node.id, fallback_node=node))
+
+    def _invoke_interface_action(
+        self,
+        node: "TreeNode",
+        action: dict[str, object],
+        *,
+        state_token: str,
+        status_label: QLabel,
+    ) -> None:
+        action_id = str(action.get("id") or "").strip()
+        if not action_id:
+            return
+        confirm_text = str(action.get("confirm_text") or "").strip()
+        if confirm_text and QMessageBox.question(self, "Confirm Action", confirm_text) != QMessageBox.StandardButton.Yes:
+            return
+        status_label.setText(f"Running {html.escape(str(action.get('label') or action_id))}...")
+        try:
+            payload = self._services.workspace_service.invoke_interface_action(
+                node.id,
+                action_id=action_id,
+                arguments_json={},
+                base_state_token=state_token,
             )
+        except Exception as exc:
+            status_label.setText(f"Action failed: {html.escape(str(exc))}")
+            return
+        status_label.setText("Action completed")
+        if _interface_payload_has_update(payload):
+            QTimer.singleShot(0, lambda node=node: self._show_preview(node.id, fallback_node=node))
 
     def _connector_category_summary_html(self, node: "TreeNode") -> str:
         path = str(node.metadata_json.get("path") or node.title)
@@ -1518,6 +1831,515 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _is_remote_tree_node(node: "TreeNode") -> bool:
         return bool(node.metadata_json.get("connector") or node.metadata_json.get("remote_authority"))
+
+
+class _FileEditorWindow(QMainWindow):
+    closed_for_file = pyqtSignal(str)
+
+    def __init__(self, *, node: "TreeNode", owner: MainWindow) -> None:
+        super().__init__(owner)
+        self._owner = owner
+        self._node_id = node.id
+        self._fallback_node = node
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.resize(980, 720)
+
+    def refresh_from_backend(self) -> bool:
+        node = self._owner._services.workspace_service.get_node(self._node_id)
+        if node is None:
+            node = self._fallback_node
+        try:
+            editor = self._owner._file_editor_widget(node, reload_callback=self.refresh_from_backend)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Open File", str(exc))
+            return False
+        self._fallback_node = node
+        self.setWindowTitle(f"{node.title} · Editor")
+        self.setCentralWidget(editor)
+        return True
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.closed_for_file.emit(str(self._node_id))
+        super().closeEvent(event)
+
+
+class _SourcePreviewHighlighter(QSyntaxHighlighter):
+    def __init__(self, document, *, path: str, language: str, context_type: str) -> None:
+        super().__init__(document)
+        key = _language_key(language, context_type)
+        self._pygments_lexer = _pygments_lexer_for(path=path, language=language, context_type=context_type)
+        self._pygments_style = _pygments_style() if self._pygments_lexer is not None else None
+        self._pygments_formats: dict[object, QTextCharFormat | None] = {}
+        self._pygments_cache_revision: int | None = None
+        self._pygments_cache: dict[int, list[tuple[int, int, QTextCharFormat]]] = {}
+        self._rules: list[tuple[QRegularExpression, QTextCharFormat, int]] = []
+        if self._pygments_lexer is None:
+            self._add_keyword_rules(key)
+            self._add_literal_rules(key)
+            self._add_structure_rules(key)
+            self._add_comment_rules(key)
+            self._add_string_rules(key)
+
+    def highlightBlock(self, text: str) -> None:  # noqa: N802
+        if self._pygments_lexer is not None:
+            self._highlight_with_pygments()
+            return
+        for pattern, text_format, capture_index in self._rules:
+            matches = pattern.globalMatch(text)
+            while matches.hasNext():
+                match = matches.next()
+                start = match.capturedStart(capture_index)
+                length = match.capturedLength(capture_index)
+                if start >= 0 and length > 0:
+                    self.setFormat(start, length, text_format)
+
+    def _highlight_with_pygments(self) -> None:
+        self._ensure_pygments_cache()
+        block_number = self.currentBlock().blockNumber()
+        for start, length, text_format in self._pygments_cache.get(block_number, []):
+            self.setFormat(start, length, text_format)
+
+    def _ensure_pygments_cache(self) -> None:
+        document = self.document()
+        revision = document.revision()
+        if self._pygments_cache_revision == revision:
+            return
+        self._pygments_cache_revision = revision
+        self._pygments_cache = {}
+        if self._pygments_lexer is None:
+            return
+        blocks: list[tuple[int, int, int]] = []
+        block = document.firstBlock()
+        while block.isValid():
+            start = block.position()
+            blocks.append((block.blockNumber(), start, start + len(block.text())))
+            block = block.next()
+        if not blocks:
+            return
+        block_index = 0
+        text = document.toPlainText()
+        for absolute_start, token_type, value in self._pygments_lexer.get_tokens_unprocessed(text):
+            length = len(value)
+            if length <= 0 or _pygments_token_matches(token_type, Text):
+                continue
+            text_format = self._pygments_format(token_type)
+            if text_format is None:
+                continue
+            absolute_end = absolute_start + length
+            while block_index + 1 < len(blocks) and blocks[block_index][2] < absolute_start:
+                block_index += 1
+            index = block_index
+            while index < len(blocks) and blocks[index][1] < absolute_end:
+                block_number, block_start, block_end = blocks[index]
+                start = max(absolute_start, block_start) - block_start
+                end = min(absolute_end, block_end) - block_start
+                if end > start:
+                    self._pygments_cache.setdefault(block_number, []).append((start, end - start, text_format))
+                if block_end >= absolute_end:
+                    break
+                index += 1
+
+    def _pygments_format(self, token_type: object) -> QTextCharFormat | None:
+        if token_type in self._pygments_formats:
+            return self._pygments_formats[token_type]
+        text_format = None
+        if self._pygments_style is not None:
+            text_format = _text_format_from_pygments_style(self._pygments_style.style_for_token(token_type))
+        if text_format is None:
+            text_format = _fallback_pygments_format(token_type)
+        self._pygments_formats[token_type] = text_format
+        return text_format
+
+    def _add_string_rules(self, key: str) -> None:
+        string_format = _text_format("#0f766e")
+        self._rules.append((QRegularExpression(r'"(?:\\.|[^"\\])*"'), string_format, 0))
+        self._rules.append((QRegularExpression(r"'(?:\\.|[^'\\])*'"), string_format, 0))
+        if key in {"javascript", "typescript", "jsx", "tsx", "shell", "bash", "zsh"}:
+            self._rules.append((QRegularExpression(r"`(?:\\.|[^`\\])*`"), string_format, 0))
+
+    def _add_comment_rules(self, key: str) -> None:
+        comment_format = _text_format("#64748b", italic=True)
+        if key in {"python", "ruby", "perl", "r", "shell", "bash", "zsh", "fish", "makefile", "gitignore"}:
+            self._rules.append((QRegularExpression(r"#.*$"), comment_format, 0))
+        elif key in {"sql"}:
+            self._rules.append((QRegularExpression(r"--.*$"), comment_format, 0))
+        elif key in {"html", "xml", "svg"}:
+            self._rules.append((QRegularExpression(r"<!--.*-->"), comment_format, 0))
+        elif key not in {"json", "jsonl"}:
+            self._rules.append((QRegularExpression(r"//.*$"), comment_format, 0))
+
+    def _add_keyword_rules(self, key: str) -> None:
+        keywords = _keywords_for_language(key)
+        if not keywords:
+            return
+        keyword_format = _text_format("#2563eb", bold=True)
+        escaped = "|".join(QRegularExpression.escape(keyword) for keyword in sorted(keywords, key=len, reverse=True))
+        self._rules.append((QRegularExpression(rf"\b(?:{escaped})\b"), keyword_format, 0))
+
+    def _add_literal_rules(self, key: str) -> None:
+        number_format = _text_format("#a16207")
+        if key not in {"text", "plain"}:
+            self._rules.append((QRegularExpression(r"\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b"), number_format, 0))
+        if key in {"json", "jsonl", "yaml", "toml"}:
+            key_format = _text_format("#9333ea")
+            self._rules.append((QRegularExpression(r'"(?:\\.|[^"\\])*"(?=\s*:)'), key_format, 0))
+
+    def _add_structure_rules(self, key: str) -> None:
+        symbol_format = _text_format("#7c3aed", bold=True)
+        type_format = _text_format("#b45309", bold=True)
+        decorator_format = _text_format("#be123c")
+        if key == "python":
+            self._rules.append((QRegularExpression(r"\bdef\s+([A-Za-z_]\w*)"), symbol_format, 1))
+            self._rules.append((QRegularExpression(r"\bclass\s+([A-Za-z_]\w*)"), type_format, 1))
+            self._rules.append((QRegularExpression(r"@[A-Za-z_][\w.]*"), decorator_format, 0))
+        elif key in {"javascript", "typescript", "jsx", "tsx"}:
+            self._rules.append((QRegularExpression(r"\bfunction\s+([A-Za-z_$][\w$]*)"), symbol_format, 1))
+            self._rules.append((QRegularExpression(r"\b(?:class|interface|type)\s+([A-Za-z_$][\w$]*)"), type_format, 1))
+        elif key in {"rust", "go", "cpp", "c", "java", "csharp", "kotlin", "swift"}:
+            self._rules.append(
+                (
+                    QRegularExpression(r"\b(?:fn|func|class|interface|struct|enum|trait)\s+([A-Za-z_]\w*)"),
+                    type_format,
+                    1,
+                )
+            )
+        elif key in {"html", "xml", "svg"}:
+            self._rules.append((QRegularExpression(r"</?\s*([A-Za-z][\w:-]*)"), type_format, 1))
+
+
+def _pygments_lexer_for(*, path: str, language: str, context_type: str):
+    if get_lexer_by_name is None:
+        return None
+    for alias in _pygments_alias_candidates(language, context_type):
+        try:
+            return get_lexer_by_name(alias, stripnl=False, ensurenl=False)
+        except Exception:
+            continue
+    if path and guess_lexer_for_filename is not None:
+        try:
+            lexer = guess_lexer_for_filename(path, "", stripnl=False, ensurenl=False)
+        except Exception:
+            return None
+        if not _is_plain_text_lexer(lexer):
+            return lexer
+    return None
+
+
+def _pygments_alias_candidates(language: str, context_type: str) -> list[str]:
+    candidates: list[str] = []
+    for value in (language, _language_key(language, context_type)):
+        key = str(value or "").strip().lower().removeprefix("x-")
+        for candidate in _language_candidate_variants(key):
+            if candidate and candidate not in {"plain", "text", "text.plain", "binary"} and candidate not in candidates:
+                candidates.append(candidate)
+    if "." in context_type:
+        suffix = context_type.rsplit(".", 1)[-1].strip().lower()
+        if suffix and suffix not in candidates:
+            candidates.append(suffix)
+    aliases = {
+        "c++": "cpp",
+        "c#": "csharp",
+        "cs": "csharp",
+        "js": "javascript",
+        "mjs": "javascript",
+        "cjs": "javascript",
+        "py": "python",
+        "rb": "ruby",
+        "rs": "rust",
+        "sh": "bash",
+        "shell": "bash",
+        "ts": "typescript",
+        "yml": "yaml",
+    }
+    expanded: list[str] = []
+    for candidate in candidates:
+        for alias in (candidate, aliases.get(candidate, "")):
+            if alias and alias not in expanded:
+                expanded.append(alias)
+    return expanded
+
+
+def _language_candidate_variants(value: str) -> list[str]:
+    value = value.strip().lower()
+    if not value:
+        return []
+    variants = [value]
+    for separator in ("/", "."):
+        if separator in value:
+            variants.append(value.rsplit(separator, 1)[-1].removeprefix("x-"))
+    return list(dict.fromkeys(variants))
+
+
+def _pygments_style():
+    if get_style_by_name is None:
+        return None
+    try:
+        return get_style_by_name("default")
+    except Exception:
+        return None
+
+
+def _is_plain_text_lexer(lexer: object) -> bool:
+    name = str(getattr(lexer, "name", "") or "").strip().lower()
+    aliases = {str(alias).lower() for alias in getattr(lexer, "aliases", [])}
+    return name in {"text only", "text"} or "text" in aliases
+
+
+def _pygments_token_matches(token_type: object, token_group: object | None) -> bool:
+    if token_group is None:
+        return False
+    try:
+        return token_type in token_group
+    except TypeError:
+        return False
+
+
+def _text_format_from_pygments_style(style: dict[str, object]) -> QTextCharFormat | None:
+    color = str(style.get("color") or "").strip()
+    background = str(style.get("bgcolor") or "").strip()
+    bold = bool(style.get("bold"))
+    italic = bool(style.get("italic"))
+    underline = bool(style.get("underline"))
+    if not color and not background and not bold and not italic and not underline:
+        return None
+    text_format = QTextCharFormat()
+    if color:
+        text_format.setForeground(QColor(f"#{color}"))
+    if background:
+        text_format.setBackground(QColor(f"#{background}"))
+    if bold:
+        text_format.setFontWeight(QFont.Weight.Bold)
+    if italic:
+        text_format.setFontItalic(True)
+    if underline:
+        text_format.setFontUnderline(True)
+    return text_format
+
+
+def _fallback_pygments_format(token_type: object) -> QTextCharFormat | None:
+    if _pygments_token_matches(token_type, Comment):
+        return _text_format("#64748b", italic=True)
+    if _pygments_token_matches(token_type, Keyword):
+        return _text_format("#2563eb", bold=True)
+    if Name is not None and (
+        _pygments_token_matches(token_type, Name.Function)
+        or _pygments_token_matches(token_type, Name.Method)
+        or _pygments_token_matches(token_type, Name.Builtin)
+    ):
+        return _text_format("#7c3aed")
+    if Name is not None and (
+        _pygments_token_matches(token_type, Name.Class)
+        or _pygments_token_matches(token_type, Name.Namespace)
+        or _pygments_token_matches(token_type, Name.Decorator)
+    ):
+        return _text_format("#b45309", bold=True)
+    if _pygments_token_matches(token_type, String):
+        return _text_format("#0f766e")
+    if _pygments_token_matches(token_type, Number):
+        return _text_format("#a16207")
+    if _pygments_token_matches(token_type, Operator):
+        return _text_format("#475569")
+    if _pygments_token_matches(token_type, Error):
+        text_format = _text_format("#b91c1c", bold=True)
+        text_format.setBackground(QColor("#fee2e2"))
+        return text_format
+    if Generic is not None and _pygments_token_matches(token_type, Generic.Heading):
+        return _text_format("#334155", bold=True)
+    return None
+
+
+def _text_format(color: str, *, bold: bool = False, italic: bool = False) -> QTextCharFormat:
+    text_format = QTextCharFormat()
+    text_format.setForeground(QColor(color))
+    if bold:
+        text_format.setFontWeight(QFont.Weight.Bold)
+    if italic:
+        text_format.setFontItalic(True)
+    return text_format
+
+
+def _language_key(language: str, context_type: str) -> str:
+    key = str(language or "").strip().lower()
+    if not key and "." in context_type:
+        key = context_type.rsplit(".", 1)[-1].strip().lower()
+    aliases = {
+        "py": "python",
+        "js": "javascript",
+        "ts": "typescript",
+        "sh": "shell",
+        "yml": "yaml",
+        "c++": "cpp",
+    }
+    return aliases.get(key, key)
+
+
+def _keywords_for_language(language: str) -> set[str]:
+    common = {"false", "null", "true"}
+    keyword_sets = {
+        "python": {
+            "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+            "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+            "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+        },
+        "javascript": {
+            "async", "await", "break", "case", "catch", "class", "const", "continue", "default", "delete",
+            "do", "else", "export", "extends", "finally", "for", "from", "function", "if", "import", "in",
+            "instanceof", "let", "new", "of", "return", "switch", "throw", "try", "typeof", "var", "while",
+        },
+        "typescript": {
+            "abstract", "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+            "default", "delete", "do", "else", "enum", "export", "extends", "finally", "for", "from",
+            "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "of",
+            "private", "protected", "public", "readonly", "return", "switch", "throw", "try", "type",
+            "typeof", "var", "while",
+        },
+        "rust": {
+            "as", "async", "await", "break", "const", "continue", "crate", "else", "enum", "extern", "fn",
+            "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+            "self", "static", "struct", "trait", "type", "unsafe", "use", "where", "while",
+        },
+        "go": {
+            "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for",
+            "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select",
+            "struct", "switch", "type", "var",
+        },
+        "shell": {"case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "then", "while"},
+        "sql": {
+            "alter", "and", "as", "by", "case", "create", "delete", "drop", "else", "end", "from", "group",
+            "having", "insert", "into", "join", "left", "limit", "not", "null", "on", "or", "order", "right",
+            "select", "set", "table", "then", "update", "values", "when", "where",
+        },
+    }
+    if language in {"jsx"}:
+        language = "javascript"
+    if language in {"tsx"}:
+        language = "typescript"
+    if language in {"bash", "zsh", "fish"}:
+        language = "shell"
+    keywords = set(keyword_sets.get(language, set()))
+    if language in {"javascript", "typescript", "json", "jsonl"}:
+        keywords |= common
+    return keywords
+
+
+def _monospace_font() -> QFont:
+    font = QFont("monospace")
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPointSize(10)
+    return font
+
+
+def _coerce_bool_value(value: object, *, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _interface_mapping(value: object) -> dict[str, object]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _interface_fields(descriptor: dict[str, object]) -> list[dict[str, object]]:
+    fields = descriptor.get("fields")
+    if not isinstance(fields, list):
+        return []
+    return [dict(field) for field in fields if isinstance(field, dict) and str(field.get("id") or "").strip()]
+
+
+def _interface_actions(descriptor: dict[str, object]) -> list[dict[str, object]]:
+    actions = descriptor.get("actions")
+    if not isinstance(actions, list):
+        return []
+    return [dict(action) for action in actions if isinstance(action, dict) and str(action.get("id") or "").strip()]
+
+
+def _interface_runtime(state: dict[str, object], field_id: str) -> dict[str, object]:
+    runtime = state.get("runtime")
+    if not isinstance(runtime, dict):
+        return {}
+    value = runtime.get(field_id)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _interface_values_root(state: dict[str, object]) -> dict[str, object]:
+    values = state.get("values")
+    return values if isinstance(values, dict) else state
+
+
+def _interface_field_value(state: dict[str, object], field: dict[str, object]) -> object:
+    bind = str(field.get("bind") or field.get("id") or "").strip()
+    return _interface_get_path(_interface_values_root(state), bind)
+
+
+def _interface_get_path(root: dict[str, object], path: str) -> object:
+    current: object = root
+    for part in path.split("."):
+        part = part.strip()
+        if not part:
+            continue
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _interface_widget_kind(field: dict[str, object]) -> str:
+    raw = str(field.get("widget") or field.get("type") or "").strip().lower()
+    if raw in {"checkbox", "select", "radio", "textarea", "password"}:
+        return raw
+    if raw == "multiline" or bool(field.get("multiline")):
+        return "textarea"
+    return "text"
+
+
+def _interface_options(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    options: list[dict[str, object]] = []
+    for item in value:
+        if isinstance(item, dict):
+            option_value = item.get("value")
+            label = str(item.get("label") or option_value or "")
+            options.append({"value": option_value, "label": label})
+        else:
+            options.append({"value": item, "label": str(item)})
+    return options
+
+
+def _interface_values_match(left: object, right: object) -> bool:
+    return left == right or str(left) == str(right)
+
+
+def _coerce_interface_text_value(text: str, current_value: object) -> object:
+    if isinstance(current_value, bool):
+        return text.strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(current_value, int) and not isinstance(current_value, bool):
+        try:
+            return int(text.strip())
+        except ValueError:
+            return text
+    if isinstance(current_value, float):
+        try:
+            return float(text.strip())
+        except ValueError:
+            return text
+    return text
+
+
+def _interface_payload_has_update(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        key in payload and payload.get(key) not in (None, "", [])
+        for key in ("descriptor_json", "state_json", "state_token", "changes", "action_result_json")
+    )
 
 
 def _format_preview_duration(value: object) -> str:

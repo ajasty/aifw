@@ -13,7 +13,7 @@ from backend.models.conversation_summary import ConversationSummary
 from backend.models.message import Message
 from backend.models.project import Project
 from backend.models.tree_node import TreeNode
-from lib.workspace_protocol.entities import AgentResponseRequest, RemoteAlias
+from lib.workspace_protocol.entities import AgentResponseRequest, ConversationSubscription, RemoteAlias
 from ui.services.message_payloads import build_message_payload as build_rendered_message_payload
 from lib.workspace_protocol.contracts import (
     AgentAddressResult,
@@ -36,6 +36,7 @@ from .model_codec import (
     category_settings_from_dict,
     category_summary_from_dict,
     conversation_from_dict,
+    conversation_subscription_from_dict,
     conversation_summary_from_dict,
     conversation_snapshot_from_dict,
     effective_config_from_dict,
@@ -605,6 +606,20 @@ class RemoteConversationService:
         payload = self._connection.request("conversation.get_state_token", {"conversation_id": conversation_id})
         return str(payload.get("token") or "")
 
+    def set_subscription(self, conversation_id: int, *, subscribed: bool) -> ConversationSubscription | None:
+        payload = self._connection.request(
+            "conversation.subscription.set",
+            {"conversation_id": conversation_id, "subscribed": subscribed},
+        )
+        return conversation_subscription_from_dict(payload.get("subscription"))
+
+    def mark_subscription_read(self, conversation_id: int) -> ConversationSubscription | None:
+        payload = self._connection.request(
+            "conversation.subscription.mark_read",
+            {"conversation_id": conversation_id},
+        )
+        return conversation_subscription_from_dict(payload.get("subscription"))
+
     def get_effective_conversation_config(self, conversation_id: int, **_: object) -> EffectiveConversationConfig:
         return self.get_snapshot(conversation_id).effective_config
 
@@ -872,13 +887,6 @@ class RemoteConversationService:
         return self.update_conversation_settings(
             conversation_id,
             title=normalized,
-            inherits_project_defaults=snapshot.conversation.inherits_project_defaults,
-            model_override=snapshot.conversation.model_override,
-            response_profile_override=snapshot.conversation.response_profile_override,
-            reasoning_effort_override=snapshot.conversation.reasoning_effort_override,
-            instruction_override=snapshot.conversation.instruction_override,
-            temperature_override=snapshot.conversation.temperature_override,
-            apply_global_agent_instructions=snapshot.conversation.apply_global_agent_instructions,
         )
 
     def export_transcript_markdown(self, conversation_id: int) -> str:
@@ -922,19 +930,6 @@ class RemoteConversationService:
     def format_effective_config_html(self, conversation_id: int) -> str:
         snapshot = self.get_snapshot(conversation_id)
         effective = snapshot.effective_config
-        preview = self.get_instruction_preview(effective.instruction_text, limit=260)
-        temperature = f"{effective.temperature:g}" if effective.temperature is not None else "Default"
-        profile = effective.response_profile or "Default"
-        thinking = (
-            effective.reasoning_effort
-            if effective.reasoning_supported and effective.reasoning_effort
-            else "Not supported by this model"
-            if effective.reasoning_requested
-            else "Model default"
-        )
-        category_line = ""
-        if effective.applied_category_titles:
-            category_line = f"<p><strong>Category defaults:</strong> {escape(' / '.join(effective.applied_category_titles))}</p>"
         executor_tools = self._connected_executor_tools(snapshot.executors)
         executor_line = ""
         if executor_tools:
@@ -945,14 +940,7 @@ class RemoteConversationService:
         return (
             "<div style='font-family:sans-serif;'>"
             f"<p><strong>Active agent:</strong> {escape(effective.active_agent_name or 'None')}</p>"
-            f"<p><strong>Source:</strong> {escape(effective.source_label)}</p>"
-            f"{category_line}"
             f"{executor_line}"
-            f"<p><strong>Model:</strong> {escape(effective.model)}</p>"
-            f"<p><strong>Response profile:</strong> {escape(profile)}</p>"
-            f"<p><strong>Thinking level:</strong> {escape(thinking)}</p>"
-            f"<p><strong>Temperature:</strong> {escape(temperature)}</p>"
-            f"<p><strong>Instructions:</strong><br>{escape(preview)}</p>"
             "</div>"
         )
 

@@ -201,19 +201,23 @@ Workspace-wide defaults, formerly described as global defaults, are stored on
 the hidden `top` project and inherited by categories and conversations unless
 they override them.
 
-Remote aliases are read-only graft points to another backend tree. A trivial
-directory connector is available for testing:
+Remote aliases graft another backend tree into the workspace. A trivial
+directory connector is available for testing, read-only by default:
 
 ```bash
 python3 -m connectors.directory_connector /path/to/folder --port 9100
 ```
 
+Start it with `--writable` to allow UTF-8 file saves, directory creation,
+moves, and deletes inside the exposed root.
+
 Create a remote alias node in the UI, or call `workspace.create_remote_alias`
 with host `127.0.0.1`, port `9100`, and remote node `/`. Mounted directories
 load their direct children first; clients can lazily call
 `workspace.list_node_children` as folders are expanded, and `workspace.read_file`
-returns read-only connector file contents for previews. Qt and web expose a
-folder refresh action for mounted remote folders.
+returns connector file contents for previews. Writable directory connectors also
+support `workspace.write_file`. Qt and web expose a folder refresh action for
+mounted remote folders.
 
 A read-only Discord connector can browse a bot account's visible servers,
 channels, and recent channel messages:

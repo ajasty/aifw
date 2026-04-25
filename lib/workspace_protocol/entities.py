@@ -35,6 +35,18 @@ class LocalAlias:
 
 
 @dataclass(slots=True)
+class ConversationSubscription:
+    node_id: NodeId
+    user_id: int
+    subscribed: bool = True
+    last_event_id: int = 0
+    last_seen_event_id: int = 0
+    has_updates: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(slots=True)
 class User:
     id: int
     login_name: str
@@ -249,6 +261,7 @@ class TreeNode:
     stable_id: str = ""
     remote_alias: RemoteAlias | None = None
     local_alias: LocalAlias | None = None
+    subscription: ConversationSubscription | None = None
     can_have_children: bool = True
     can_have_messages: bool = False
     is_conversation: bool = False
@@ -395,6 +408,7 @@ __all__ = [
     "CATEGORY_SETTINGS_KEY",
     "CategorySettings",
     "Conversation",
+    "ConversationSubscription",
     "ConversationSummary",
     "ConversationSummaryStatus",
     "ExecutorRegistration",

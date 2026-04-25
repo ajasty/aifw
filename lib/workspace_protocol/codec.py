@@ -26,6 +26,7 @@ from .entities import (
     AgentResponseRequest,
     CategorySettings,
     Conversation,
+    ConversationSubscription,
     ConversationSummary,
     ExecutorRegistration,
     LocalAlias,
@@ -51,6 +52,7 @@ def serialize_tree_node(node: TreeNode, *, node_authority: str | None = None) ->
     payload["parent_id"] = qualify_optional_node_id(payload.get("parent_id"), authority=node_authority)
     payload["remote_alias"] = _qualify_remote_alias_payload(payload.get("remote_alias"), node_authority=node_authority)
     payload["local_alias"] = _qualify_local_alias_payload(payload.get("local_alias"), node_authority=node_authority)
+    payload["subscription"] = _qualify_subscription_payload(payload.get("subscription"), node_authority=node_authority)
     return payload
 
 
@@ -241,6 +243,14 @@ def _qualify_local_alias_payload(value: object, *, node_authority: str) -> objec
     return payload
 
 
+def _qualify_subscription_payload(value: object, *, node_authority: str) -> object:
+    if not isinstance(value, dict):
+        return value
+    payload = dict(value)
+    payload["node_id"] = qualify_node_id(payload.get("node_id"), authority=node_authority)
+    return payload
+
+
 def project_from_dict(data: dict[str, object]) -> Project:
     payload = dict(data)
     payload.setdefault("created_by_user_id", None)
@@ -301,7 +311,24 @@ def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
     payload.setdefault("is_conversation", node_type == "conversation")
     payload["remote_alias"] = remote_alias_from_dict(payload.get("remote_alias"))
     payload["local_alias"] = local_alias_from_dict(payload.get("local_alias"))
+    payload["subscription"] = conversation_subscription_from_dict(payload.get("subscription"))
     return TreeNode(**payload)
+
+
+def conversation_subscription_from_dict(data: object) -> ConversationSubscription | None:
+    if not isinstance(data, dict):
+        return None
+    payload = dict(data)
+    payload.setdefault("subscribed", True)
+    payload.setdefault("last_event_id", 0)
+    payload.setdefault("last_seen_event_id", 0)
+    payload.setdefault(
+        "has_updates",
+        int(payload.get("last_event_id") or 0) > int(payload.get("last_seen_event_id") or 0),
+    )
+    payload.setdefault("created_at", "")
+    payload.setdefault("updated_at", "")
+    return ConversationSubscription(**payload)
 
 
 def conversation_from_dict(data: dict[str, object]) -> Conversation:
@@ -372,6 +399,8 @@ def workspace_browse_entry_from_dict(data: dict[str, object]) -> WorkspaceBrowse
     payload = dict(data)
     payload["remote_alias"] = remote_alias_from_dict(payload.get("remote_alias"))
     payload["local_alias"] = local_alias_from_dict(payload.get("local_alias"))
+    metadata_json = payload.get("metadata_json")
+    payload["metadata_json"] = dict(metadata_json) if isinstance(metadata_json, dict) else {}
     return WorkspaceBrowseEntry(**payload)
 
 
@@ -481,6 +510,7 @@ __all__ = [
     "category_settings_from_dict",
     "category_summary_from_dict",
     "conversation_from_dict",
+    "conversation_subscription_from_dict",
     "conversation_snapshot_from_dict",
     "conversation_summary_from_dict",
     "conversation_token_usage_summary_from_dict",

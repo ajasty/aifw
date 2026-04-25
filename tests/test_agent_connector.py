@@ -15,6 +15,117 @@ def _auth_params(**values: object) -> dict[str, object]:
 
 
 class AgentConnectorTests(unittest.TestCase):
+    def test_chat_invite_command_subscribes_available_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            registered = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            self.assertEqual(registered["agent"]["user_id"], agent.id)
+            _drain(server, agent_client)
+
+            invited = server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            self.assertEqual(invited["command"], "invite")
+            self.assertEqual(invited["target_user_id"], agent.id)
+            self.assertTrue(invited["membership"]["can_hear"])
+            self.assertTrue(invited["membership"]["can_speak"])
+            self.assertTrue(invited["subscription"]["subscribed"])
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
+            snapshot = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            self.assertEqual(snapshot["agent_registrations"][0]["user_id"], agent.id)
+            self.assertTrue(snapshot["agent_registrations"][0]["can_speak"])
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "welcome in"},
+                },
+            )
+            chat_events = _events_named(_drain(server, agent_client), "chat.message")
+            self.assertEqual(len(chat_events), 1)
+            self.assertEqual(chat_events[0]["data"]["message"]["content_markdown"], "welcome in")
+
+            raised = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "I can answer"},
+                },
+            )
+            self.assertEqual(raised["response_request"]["status"], "accepted")
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "agent.response_requested")), 1)
+
+    def test_chat_invite_command_errors_are_private_request_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            conversation_id = _create_conversation(server, admin_client)
+
+            with self.assertRaisesRegex(LookupError, "not available"):
+                server.dispatch(
+                    admin_client,
+                    {
+                        "method": "chat.append_message",
+                        "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                    },
+                )
+            with self.assertRaisesRegex(LookupError, "was not found"):
+                server.dispatch(
+                    admin_client,
+                    {
+                        "method": "chat.append_message",
+                        "params": {"conversation_id": conversation_id, "text": "!invite missing"},
+                    },
+                )
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
     def test_registered_agent_must_join_before_hearing_chat(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")

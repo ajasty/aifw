@@ -1251,7 +1251,10 @@ ADMIN_TOOL_DEFINITIONS = (
                 "login": {"type": "string", "description": "Login name."},
                 "password": {"type": "string", "description": "Initial password."},
                 "name": {"type": "string", "description": "Display name. Defaults to login."},
-                "role": {"type": "string", "enum": ["admin", "executor", "guest", "user"]},
+                "role": {
+                    "type": "string",
+                    "enum": ["admin", "agent", "agent_connector", "connector", "executor", "guest", "user"],
+                },
             },
         },
     ),
@@ -1275,7 +1278,10 @@ ADMIN_TOOL_DEFINITIONS = (
             "required": ["user_path", "role"],
             "properties": {
                 "user_path": {"type": "string", "description": "User login, user id, or user path ending in login."},
-                "role": {"type": "string", "enum": ["admin", "executor", "guest", "user"]},
+                "role": {
+                    "type": "string",
+                    "enum": ["admin", "agent", "agent_connector", "connector", "executor", "guest", "user"],
+                },
             },
         },
     ),

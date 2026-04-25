@@ -160,9 +160,14 @@ def _build_parser() -> argparse.ArgumentParser:
     create_user_parser.add_argument("--name", default="", help="Display name; defaults to login")
     create_user_parser.add_argument(
         "--role",
-        choices=("admin", "agent", "agent_connector", "executor", "guest", "user"),
+        choices=("admin", "agent", "agent_connector", "connector", "executor", "guest", "user"),
         default="user",
     )
+
+    create_connector_parser = subparsers.add_parser("create_connector", help="Create a dial-in workspace connector login")
+    create_connector_parser.add_argument("login", help="Connector login name")
+    create_connector_parser.add_argument("--name", default="", help="Display name; defaults to login")
+    create_connector_parser.add_argument("--password", default="", help="Password; prompts securely if omitted")
 
     create_connector_parser = subparsers.add_parser("create_agent_connector", help="Create an agent-connector login")
     create_connector_parser.add_argument("login", help="Connector login name")
@@ -178,7 +183,7 @@ def _build_parser() -> argparse.ArgumentParser:
     set_role_parser.add_argument("user_path", help="User login, user id, or user path ending in the login")
     set_role_parser.add_argument(
         "role",
-        choices=("admin", "agent", "agent_connector", "executor", "guest", "user"),
+        choices=("admin", "agent", "agent_connector", "connector", "executor", "guest", "user"),
     )
 
     enable_user_parser = subparsers.add_parser("enable_user", help="Enable a disabled login user")
@@ -248,6 +253,8 @@ def _dispatch_database_command(database: Database, args: argparse.Namespace) -> 
         _list_users(database, include_disabled=bool(args.disabled))
     elif args.command == "create_user":
         _create_user(database, args.login, args.name, args.role, args.password)
+    elif args.command == "create_connector":
+        _create_user(database, args.login, args.name, "connector", args.password)
     elif args.command == "create_agent_connector":
         _create_user(database, args.login, args.name, "agent_connector", args.password)
     elif args.command == "set_password":

@@ -81,7 +81,7 @@ class ConnectorAgentSeed:
     enabled: bool = True
     temperature: float | None = None
     max_context_messages: int = DEFAULT_AGENT_MAX_CONTEXT_MESSAGES
-    respond_to_agent_messages: bool = False
+    respond_to_agent_messages: bool | None = None
     connector_admin: bool = False
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
@@ -141,7 +141,7 @@ class ManagementCommand:
     enabled: bool = True
     temperature: float | None = None
     max_context_messages: int = DEFAULT_AGENT_MAX_CONTEXT_MESSAGES
-    respond_to_agent_messages: bool = False
+    respond_to_agent_messages: bool | None = None
     connector_admin: bool = False
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
@@ -224,6 +224,7 @@ class AgentConnectorStore:
                     raise ValueError(f"Agent {login_name!r} needs a model.")
                 existing = conn.execute("SELECT * FROM agents WHERE login_name = ?", (login_name,)).fetchone()
                 if existing is None:
+                    respond_to_agent_messages = bool(agent.respond_to_agent_messages)
                     conn.execute(
                         """
                         INSERT INTO agents (
@@ -244,7 +245,7 @@ class AgentConnectorStore:
                             1 if agent.enabled else 0,
                             agent.temperature,
                             max(1, int(agent.max_context_messages)),
-                            1 if agent.respond_to_agent_messages else 0,
+                            1 if respond_to_agent_messages else 0,
                             1 if agent.connector_admin else 0,
                             _json_int_list(agent.owner_user_ids),
                             _json_int_list(agent.modifier_user_ids),
@@ -259,6 +260,11 @@ class AgentConnectorStore:
                 else:
                     password = str(existing["password"] or "")
                     password_env = str(existing["password_env"] or "")
+                respond_to_agent_messages = (
+                    bool(agent.respond_to_agent_messages)
+                    if agent.respond_to_agent_messages is not None
+                    else bool(existing["respond_to_agent_messages"])
+                )
                 conn.execute(
                     """
                     UPDATE agents
@@ -286,7 +292,7 @@ class AgentConnectorStore:
                         1 if agent.enabled else 0,
                         agent.temperature,
                         max(1, int(agent.max_context_messages)),
-                        1 if agent.respond_to_agent_messages else 0,
+                        1 if respond_to_agent_messages else 0,
                         1 if agent.connector_admin else 0,
                         _json_int_list(agent.owner_user_ids),
                         _json_int_list(agent.modifier_user_ids),
@@ -362,6 +368,33 @@ class AgentConnectorStore:
             conn.execute(
                 "UPDATE agents SET instructions = ?, updated_at = ? WHERE login_name = ?",
                 (str(instructions or ""), timestamp, normalized),
+            )
+            row = conn.execute("SELECT * FROM agents WHERE login_name = ?", (normalized,)).fetchone()
+        if row is None:
+            raise LookupError(f"Agent {normalized!r} was not found.")
+        return self._row_to_agent(row)
+
+    def update_agent_flags(
+        self,
+        *,
+        login_name: str,
+        respond_to_agent_messages: bool | None = None,
+    ) -> ConnectorAgentRecord:
+        normalized = str(login_name or "").strip()
+        if not normalized:
+            raise ValueError("Agent login_name is required.")
+        updates: dict[str, object] = {}
+        if respond_to_agent_messages is not None:
+            updates["respond_to_agent_messages"] = 1 if respond_to_agent_messages else 0
+        if not updates:
+            raise ValueError("No agent flags were provided.")
+        timestamp = _utc_timestamp()
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        params = [*updates.values(), timestamp, normalized]
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE agents SET {assignments}, updated_at = ? WHERE login_name = ?",
+                params,
             )
             row = conn.execute("SELECT * FROM agents WHERE login_name = ?", (normalized,)).fetchone()
         if row is None:
@@ -741,6 +774,8 @@ class AgentWorker:
         if not _should_consider_chat_message(
             message,
             own_user_id=self._user_id,
+            own_login_name=self.agent.login_name,
+            own_display_name=self.agent.display_name,
             respond_to_agent_messages=self.agent.respond_to_agent_messages,
         ):
             return
@@ -1053,10 +1088,11 @@ def build_management_command_messages(
     requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
     supported_actions = (
         "Supported connector management actions are: "
-        "none, create_agent, update_instructions, list_agents, verify_agent. "
+        "none, create_agent, update_instructions, update_agent_settings, list_agents, verify_agent. "
         "create_agent accepts login_name, display_name, model, password_env or password, instructions, enabled, "
         "temperature, max_context_messages, respond_to_agent_messages, owner_user_ids, "
         "and modifier_user_ids. update_instructions accepts login_name and instructions. "
+        "update_agent_settings accepts login_name and agent flags such as respond_to_agent_messages. "
         "list_agents takes no required fields. verify_agent accepts login_name. "
         "If the request is ordinary conversation, return {\"action\":\"none\"}."
     )
@@ -1157,6 +1193,7 @@ def _looks_like_management_request(text: str) -> bool:
         _looks_like_create_agent_request(lowered)
         or _looks_like_list_agents_request(lowered)
         or _looks_like_verify_agent_request(lowered)
+        or ("respond_to_agent_messages" in lowered and "agent" in lowered)
         or ("instruction" in lowered and "agent" in lowered and any(word in lowered for word in ("update", "change", "set")))
     )
 
@@ -1246,7 +1283,7 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
             1,
             _as_int(values.get("max_context_messages"), DEFAULT_AGENT_MAX_CONTEXT_MESSAGES),
         ),
-        respond_to_agent_messages=_as_bool(values.get("respond_to_agent_messages"), default=False),
+        respond_to_agent_messages=_optional_bool(values.get("respond_to_agent_messages")),
         connector_admin=_as_bool(values.get("connector_admin") or values.get("admin"), default=False),
         owner_user_ids=_parse_user_id_tuple(values.get("owner_user_ids") or values.get("owners") or values.get("owner_ids")),
         modifier_user_ids=_parse_user_id_tuple(
@@ -1288,6 +1325,8 @@ def _extract_named_value(text: str) -> str:
     patterns = [
         r"\bnamed\s+['\"]([^'\"]+)['\"]",
         r"\bcalled\s+['\"]([^'\"]+)['\"]",
+        r"\bnamed\s+([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
+        r"\bcalled\s+([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
         r"\bname\s*[:=]\s*['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
     ]
     for pattern in patterns:
@@ -1347,6 +1386,10 @@ def _clean_extracted_name(value: str) -> str:
     return text.strip(" '\".,;")
 
 
+def _strip_leading_agent_name_marker(value: str) -> str:
+    return re.sub(r"^(?:named|called)\s+", "", str(value or "").strip(), count=1).strip()
+
+
 def _login_name_from_display_name(display_name: str) -> str:
     normalized = re.sub(r"[^a-z0-9_-]+", "-", str(display_name or "").strip().lower())
     normalized = normalized.strip("-_")
@@ -1376,6 +1419,14 @@ def execute_management_command(
         )
     if command.action == "update_instructions":
         return _execute_update_instructions_command(
+            store,
+            acting_agent=acting_agent,
+            admin_settings=admin_settings,
+            requester_user_id=requester_user_id,
+            command=command,
+        )
+    if command.action == "update_agent_settings":
+        return _execute_update_agent_settings_command(
             store,
             acting_agent=acting_agent,
             admin_settings=admin_settings,
@@ -1426,8 +1477,12 @@ def _execute_create_agent_command(
                 "admin-agent by a backend user with connector admin rights."
             ),
         )
-    display_name = command.display_name.strip()
-    login_name = command.login_name.strip() or _login_name_from_display_name(display_name)
+    raw_display_name = command.display_name.strip()
+    display_name = _strip_leading_agent_name_marker(raw_display_name)
+    login_name = command.login_name.strip()
+    if raw_display_name != display_name and login_name == _login_name_from_display_name(raw_display_name):
+        login_name = _login_name_from_display_name(display_name)
+    login_name = login_name or _login_name_from_display_name(display_name)
     model = command.model.strip()
     if not login_name or not model:
         return ManagementExecutionResult(
@@ -1543,6 +1598,58 @@ def _execute_update_instructions_command(
         handled=True,
         success=True,
         message=f"Updated instructions for connector agent {updated.display_name} ({updated.login_name}).",
+        affected_login_name=updated.login_name,
+        updated_agent=updated,
+    )
+
+
+def _execute_update_agent_settings_command(
+    store: AgentConnectorStore,
+    *,
+    acting_agent: ConnectorAgentRecord,
+    admin_settings: ConnectorAdminSettings,
+    requester_user_id: int | None,
+    command: ManagementCommand,
+) -> ManagementExecutionResult:
+    target_login = command.login_name.strip() or acting_agent.login_name
+    target = store.get_agent_by_login(target_login)
+    if target is None:
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message=f"Connector agent {target_login!r} was not found.",
+        )
+    if command.respond_to_agent_messages is None:
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message="I need an agent flag to update, such as respond_to_agent_messages.",
+        )
+    if not _can_modify_connector_agent(
+        acting_agent=acting_agent,
+        admin_settings=admin_settings,
+        target_agent=target,
+        requester_user_id=requester_user_id,
+    ):
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message=(
+                f"I cannot update {target.login_name}'s settings because the requesting user "
+                "does not own or have modify rights on that connector agent."
+            ),
+        )
+    updated = store.update_agent_flags(
+        login_name=target.login_name,
+        respond_to_agent_messages=command.respond_to_agent_messages,
+    )
+    return ManagementExecutionResult(
+        handled=True,
+        success=True,
+        message=(
+            f"Updated settings for connector agent {updated.display_name} ({updated.login_name}): "
+            f"respond_to_agent_messages={str(updated.respond_to_agent_messages).lower()}."
+        ),
         affected_login_name=updated.login_name,
         updated_agent=updated,
     )
@@ -1684,6 +1791,8 @@ def _format_agent_record_summary(agent: ConnectorAgentRecord) -> str:
     flags.append("enabled" if agent.enabled else "disabled")
     if agent.connector_admin:
         flags.append("connector_admin")
+    if agent.respond_to_agent_messages:
+        flags.append("respond_to_agent_messages")
     credential = "password_env:" + agent.password_env if agent.password_env else ("password configured" if agent.password else "no credential")
     owners = ",".join(str(item) for item in agent.owner_user_ids) or "none"
     modifiers = ",".join(str(item) for item in agent.modifier_user_ids) or "none"
@@ -1754,7 +1863,11 @@ def _parse_agent_seed(raw_agent: object, *, index: int) -> ConnectorAgentSeed:
             1,
             _as_int(payload.get("max_context_messages"), DEFAULT_AGENT_MAX_CONTEXT_MESSAGES),
         ),
-        respond_to_agent_messages=_as_bool(payload.get("respond_to_agent_messages"), default=False),
+        respond_to_agent_messages=(
+            _as_bool(payload.get("respond_to_agent_messages"), default=False)
+            if "respond_to_agent_messages" in payload
+            else None
+        ),
         connector_admin=_as_bool(payload.get("connector_admin") or payload.get("admin"), default=False),
         owner_user_ids=_parse_user_id_tuple(payload.get("owner_user_ids") or payload.get("owners") or payload.get("owner_ids")),
         modifier_user_ids=_parse_user_id_tuple(
@@ -1980,6 +2093,8 @@ def _should_consider_chat_message(
     message: dict[str, object],
     *,
     own_user_id: int | None,
+    own_login_name: str = "",
+    own_display_name: str = "",
     respond_to_agent_messages: bool,
 ) -> bool:
     role = str(message.get("role") or "").strip().lower()
@@ -1988,9 +2103,42 @@ def _should_consider_chat_message(
     message_user_id = _optional_int(message.get("user_id"))
     if own_user_id is not None and message_user_id == own_user_id:
         return False
-    if role == "agent" and not respond_to_agent_messages:
+    structured = _as_mapping(message.get("content_structured_json"))
+    participant_kind = str(structured.get("participant_kind") or "").strip().lower()
+    is_agent_authored = role in {"agent", "assistant"} or participant_kind == "agent"
+    if is_agent_authored and _message_matches_own_agent_identity(
+        message,
+        own_login_name=own_login_name,
+        own_display_name=own_display_name,
+    ):
+        return False
+    if is_agent_authored and not respond_to_agent_messages:
         return False
     return True
+
+
+def _message_matches_own_agent_identity(
+    message: dict[str, object],
+    *,
+    own_login_name: str,
+    own_display_name: str,
+) -> bool:
+    speaker = _normalize_agent_identity(_message_speaker(message))
+    if not speaker:
+        return False
+    own_names = {
+        _normalize_agent_identity(own_login_name),
+        _normalize_agent_identity(own_display_name),
+    }
+    own_names.discard("")
+    return speaker in own_names
+
+
+def _normalize_agent_identity(value: object) -> str:
+    text = str(value or "").strip()
+    if text.startswith("@"):
+        text = text[1:].strip()
+    return text.casefold()
 
 
 def _event_squelch(payload: dict[str, object]) -> float:
@@ -2027,6 +2175,12 @@ def _optional_int(value: object) -> int | None:
         return None
 
 
+def _optional_bool(value: object) -> bool | None:
+    if value is None:
+        return None
+    return _as_bool(value, default=False)
+
+
 def _truthy(value: object) -> bool:
     if isinstance(value, bool):
         return value
@@ -2047,6 +2201,16 @@ def _normalize_management_action(value: object) -> str:
         return "list_agents"
     if normalized in {"verify", "verify_agent", "check_agent", "agent_status", "status"}:
         return "verify_agent"
+    if normalized in {
+        "update_agent",
+        "update_agent_settings",
+        "set_agent_settings",
+        "update_agent_flags",
+        "set_agent_flags",
+        "set_agent_flag",
+        "set_respond_to_agent_messages",
+    }:
+        return "update_agent_settings"
     if normalized in {
         "update_instructions",
         "set_instructions",
@@ -2225,7 +2389,7 @@ def _cli_seed(args: argparse.Namespace) -> ConnectorAgentSeed | None:
         enabled=True,
         temperature=_optional_float(args.temperature),
         max_context_messages=max(1, int(args.max_context_messages or DEFAULT_AGENT_MAX_CONTEXT_MESSAGES)),
-        respond_to_agent_messages=bool(args.respond_to_agent_messages),
+        respond_to_agent_messages=True if bool(args.respond_to_agent_messages) else None,
         connector_admin=bool(args.connector_admin),
         owner_user_ids=_parse_user_id_tuple(args.owner_user_id),
         modifier_user_ids=_parse_user_id_tuple(args.modifier_user_id),

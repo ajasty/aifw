@@ -145,6 +145,7 @@ class ChatWindow(QMainWindow):
         self._model_label = QLabel("")
         self._model_label.setStyleSheet(self._badge_style("#3f79ff"))
         self._model_label.setFixedHeight(self._HEADER_CHIP_HEIGHT)
+        self._model_label.hide()
         self._config_mode_label = QLabel("")
         self._config_mode_label.setStyleSheet(self._badge_style("#2c9f6f"))
         self._config_mode_label.setFixedHeight(self._HEADER_CHIP_HEIGHT)
@@ -165,6 +166,7 @@ class ChatWindow(QMainWindow):
             tooltip="Show effective context",
         )
         self._context_button.clicked.connect(self._show_context_dialog)
+        self._context_button.hide()
 
         self._agents_button = self._create_icon_button(text="👤", tooltip="Show conversation participants")
         self._agents_button.setCheckable(True)
@@ -190,7 +192,7 @@ class ChatWindow(QMainWindow):
         )
         self._export_button.clicked.connect(self._export_transcript)
 
-        self._settings_button = self._create_icon_button(text="⚙", tooltip="Conversation settings")
+        self._settings_button = self._create_icon_button(text="Aa", tooltip="Rename conversation")
         self._settings_button.clicked.connect(self._open_conversation_settings)
         self._update_tool_output_button()
 
@@ -495,27 +497,9 @@ class ChatWindow(QMainWindow):
         self._update_window_title()
         self._title_label.setText(snapshot.conversation.title)
         self._breadcrumb_label.setText(" / ".join(node.title for node in snapshot.path))
-        profile_label = self._services.conversation_service.get_profile_label(effective.response_profile)
-        thinking_label = self._services.conversation_service.get_reasoning_label(effective)
-        category_hint = ""
-        if effective.applied_category_titles:
-            category_hint = f" | Categories: {' / '.join(effective.applied_category_titles)}"
         self._context_preview_label.setText(
-            f"Agent: {effective.active_agent_name or 'None'} | "
-            f"Profile: {profile_label} | "
-            f"Instructions: {self._services.conversation_service.get_instruction_preview(effective.instruction_text, limit=96)}"
-            f"{category_hint}"
+            f"Agent: {effective.active_agent_name or 'None'}"
         )
-        self._model_label.setText(effective.model)
-        self._model_label.setToolTip(f"Model: {effective.model}")
-        self._config_mode_label.setText(effective.source_label)
-        if effective.applied_category_titles:
-            self._config_mode_label.setToolTip(
-                f"Category defaults in effect: {' / '.join(effective.applied_category_titles)}"
-            )
-        else:
-            self._config_mode_label.setToolTip("")
-        self._thinking_label.setText(f"Think: {thinking_label}")
         self._update_summary_button(snapshot)
         if self._active_stream_id is None:
             self._set_status("Idle")
@@ -582,7 +566,7 @@ class ChatWindow(QMainWindow):
 
     def _show_context_dialog(self) -> None:
         dialog = QMessageBox(self)
-        dialog.setWindowTitle("Effective Context")
+        dialog.setWindowTitle("Conversation Context")
         dialog.setTextFormat(Qt.TextFormat.RichText)
         dialog.setText(self._services.conversation_service.format_effective_config_html(self._conversation_id))
         dialog.exec()
@@ -593,36 +577,8 @@ class ChatWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Unable to Load Conversation", str(exc))
             return
-        global_settings = self._services.settings_service.get_global_settings()
-        inherited_config = self._services.conversation_service.get_inherited_defaults_config(
-            self._conversation_id,
-            conversation=snapshot.conversation,
-            project=snapshot.project,
-            path=snapshot.path,
-        )
         dialog = ConversationSettingsDialog(
             title=snapshot.conversation.title,
-            inherits_project_defaults=snapshot.conversation.inherits_project_defaults,
-            model_override=snapshot.conversation.model_override,
-            response_profile_override=snapshot.conversation.response_profile_override,
-            reasoning_effort_override=snapshot.conversation.reasoning_effort_override,
-            instruction_override=snapshot.conversation.instruction_override,
-            temperature_override=snapshot.conversation.temperature_override,
-            apply_global_agent_instructions=snapshot.conversation.apply_global_agent_instructions,
-            inherited_model=inherited_config.model,
-            inherited_response_profile=inherited_config.response_profile,
-            inherited_reasoning_effort=inherited_config.reasoning_effort,
-            inherited_instruction_text=inherited_config.instruction_text,
-            inherited_temperature=inherited_config.temperature,
-            inherited_source_label=inherited_config.source_label,
-            inherited_category_titles=inherited_config.applied_category_titles,
-            global_model=global_settings.default_model,
-            global_response_profile=global_settings.default_response_profile,
-            global_reasoning_effort=global_settings.default_reasoning_effort,
-            global_instruction_text=global_settings.default_instruction_text,
-            global_agent_instructions=global_settings.agent_instructions,
-            global_temperature=global_settings.default_temperature,
-            recent_models=self._services.settings_service.get_recent_models(),
             parent=self,
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -634,19 +590,9 @@ class ChatWindow(QMainWindow):
             self._services.conversation_service.update_conversation_settings(
                 self._conversation_id,
                 title=dialog.title_value(),
-                inherits_project_defaults=dialog.inherits_project_defaults(),
-                model_override=dialog.model_override(),
-                response_profile_override=dialog.response_profile_override(),
-                reasoning_effort_override=dialog.reasoning_effort_override(),
-                instruction_override=dialog.instruction_override(),
-                temperature_override=dialog.temperature_override(),
-                apply_global_agent_instructions=dialog.apply_global_agent_instructions(),
             )
-        except ValueError:
-            QMessageBox.warning(self, "Invalid Temperature", "Enter a valid temperature such as 0.7 or leave it blank.")
-            return
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Conversation Settings", str(exc))
+            QMessageBox.warning(self, "Unable to Save Conversation", str(exc))
             return
         self.refresh_from_database(force_full=False)
 

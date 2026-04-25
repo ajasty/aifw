@@ -166,6 +166,8 @@ class ToolSupportTests(unittest.TestCase):
         self.assertEqual(canonical_executor_tool_name("admin_dump_node"), "admin.dump_node")
         self.assertEqual(canonical_executor_tool_name("admin_add_perm"), "admin.add_perm")
         self.assertEqual(canonical_executor_tool_name("admin_disable_user"), "admin.disable_user")
+        create_user_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["admin.create_user"].parameters_json_schema
+        self.assertIn("connector", create_user_schema["properties"]["role"]["enum"])
 
     def test_remote_file_read_schema_discourages_line_ranges(self) -> None:
         read_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.read")

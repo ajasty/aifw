@@ -54,7 +54,8 @@ from backend.models.tree_node import TreeNode
 from backend.models.tool_request import ExecutorRegistration, ToolRequest
 from backend.models.user import User
 from lib.workspace_protocol.codec import workspace_browse_result_from_dict
-from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, Message
+from lib.workspace_protocol.contracts import WorkspaceBrowseEntry, WorkspaceBrowseResult
+from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, ConversationSubscription, Message
 from backend.llm_backends.factory import ProviderConfig
 from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
@@ -67,8 +68,9 @@ from lib.workspace_protocol.version import (
 )
 from backend.config import load_workspace_backend_config
 from backend.web_image_search import WebImageSearchClient, format_web_image_search_result
+from lib.connector_mounts import connector_id_from_login
 from lib.workspace_paths import get_app_paths
-from lib.node_refs import backend_authority, local_sql_node_id, maybe_local_sql_node_id, qualify_node_id
+from lib.node_refs import backend_authority, local_sql_node_id, maybe_local_sql_node_id, parse_node_ref, qualify_node_id, qualify_optional_node_id
 
 from .serializers import (
     serialize_agent,
@@ -110,6 +112,12 @@ IMAGE_CACHE_MAX_STORE_BYTES = 16 * 1024 * 1024
 DEFAULT_AGENT_SQUELCH = 0.5
 CONNECTOR_NODE_PREFIX = "connector:"
 CONNECTOR_REQUEST_TIMEOUT_SECONDS = 30.0
+CONNECTOR_MOUNT_PARENT_PARAM_KEYS = (
+    "mount_parent_node_id",
+    "mount_parent_id",
+    "mount_parent_path",
+    "mount_parent",
+)
 DEFAULT_INTERFACE_UPLOAD_CHUNK_BYTES = 64 * 1024
 MAX_INTERFACE_UPLOAD_CHUNK_BYTES = 256 * 1024
 MAX_INTERFACE_UPLOAD_BYTES = 64 * 1024 * 1024
@@ -182,7 +190,9 @@ class WorkspaceConnectorRegistration:
     display_name: str
     name: str
     mount_node_id: str
+    mount_parent_id: int | None
     mount_title: str
+    mount_path: str
     root_child_count: int
     supported_methods: list[str]
     metadata_json: dict[str, object]
@@ -282,11 +292,23 @@ class WorkspaceJSONServer:
     def _serialize_conversation(self, conversation: object) -> dict[str, object]:
         return serialize_conversation(conversation, node_authority=self.node_authority)
 
+    def _serialize_subscription(self, subscription: ConversationSubscription | None) -> dict[str, object] | None:
+        if subscription is None:
+            return None
+        payload = serialize_dataclass(subscription)
+        payload["node_id"] = qualify_node_id(payload["node_id"], authority=self.node_authority)
+        return payload
+
     def _serialize_event_payload(self, data: dict[str, object]) -> dict[str, object]:
         payload = dict(data)
         for key in ("node_id", "target_node_id"):
             if payload.get(key) is not None:
                 payload[key] = qualify_node_id(payload[key], authority=self.node_authority)
+        if isinstance(payload.get("subscription"), dict):
+            subscription = dict(payload["subscription"])
+            if subscription.get("node_id") is not None:
+                subscription["node_id"] = qualify_node_id(subscription["node_id"], authority=self.node_authority)
+            payload["subscription"] = subscription
         return payload
 
     def __enter__(self) -> WorkspaceJSONServer:
@@ -450,8 +472,22 @@ class WorkspaceJSONServer:
         with self._agent_connectors_lock:
             self._agent_connectors.pop(client_id, None)
         with self._workspace_connectors_lock:
-            self._workspace_connectors.pop(client_id, None)
+            workspace_connector = self._workspace_connectors.pop(client_id, None)
         self._fail_pending_connector_requests_for_client(client_id)
+        if workspace_connector is not None:
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "connector_disconnected",
+                    "client_id": client_id,
+                    "user_id": workspace_connector.user_id,
+                    "login_name": workspace_connector.login_name,
+                    "node_id": workspace_connector.mount_node_id,
+                    "mount_parent_id": workspace_connector.mount_parent_id,
+                    "mount_path": workspace_connector.mount_path,
+                },
+                persist=False,
+            )
         with self._executors_lock:
             executor = self._executors.pop(client_id, None)
         if executor is not None:
@@ -682,7 +718,9 @@ class WorkspaceJSONServer:
             self._broadcast_event_local(event, data)
             return
         event_id = self._record_change_event(event, data)
-        self._broadcast_event_local(event, self._with_change_event_id(data, event_id))
+        event_payload = self._with_change_event_id(data, event_id)
+        self._mark_subscription_update(event, event_payload, event_id)
+        self._broadcast_event_local(event, event_payload)
 
     def _broadcast_event_local(self, event: str, data: dict[str, object]) -> None:
         with self._clients_lock:
@@ -709,9 +747,55 @@ class WorkspaceJSONServer:
                 reset_current_user(token)
         if self._is_visibility_invalidation_event(event, data):
             return self._visibility_invalidation_payload_for_session(data, session)
+        if event == "conversation.subscription.changed":
+            return self._subscription_changed_payload_for_session(data, session)
         if not self._event_targets_visible_to_session(event, data, session):
             return None
+        payload = self._serialize_event_payload(data)
+        subscription = self._event_subscription_for_session(event, data, session)
+        if subscription is not None and subscription.has_updates:
+            payload["subscription_update_available"] = True
+            payload["subscription"] = self._serialize_subscription(subscription)
+        return payload
+
+    def _subscription_changed_payload_for_session(
+        self,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> dict[str, object] | None:
+        if session is None or session.user is None:
+            return None
+        user = self._refresh_session_user(session)
+        if user is None:
+            return None
+        affected_user_ids = self._event_user_ids(data)
+        if affected_user_ids and user.id not in affected_user_ids:
+            return None
+        if not self._event_targets_visible_to_session("conversation.changed", data, session):
+            return None
         return self._serialize_event_payload(data)
+
+    def _event_subscription_for_session(
+        self,
+        event: str,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> ConversationSubscription | None:
+        if event == "conversation.subscription.changed":
+            return None
+        conversation_id = self._event_conversation_id(data)
+        if conversation_id is None or session is None:
+            return None
+        user = self._refresh_session_user(session)
+        if user is None:
+            return None
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return None
+        return self.backend.conversation_subscription_repository.get(
+            node_id=int(conversation.tree_node_id),
+            user_id=user.id,
+        )
 
     def _is_visibility_invalidation_event(self, event: str, data: dict[str, object]) -> bool:
         if event == VISIBILITY_CHANGED_EVENT:
@@ -915,6 +999,25 @@ class WorkspaceJSONServer:
                 pass
         return event_id
 
+    def _mark_subscription_update(self, event: str, data: dict[str, object], event_id: int) -> None:
+        if event == "conversation.subscription.changed":
+            return
+        conversation_id = self._event_conversation_id(data)
+        if conversation_id is None:
+            return
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return
+        source_user_id = self.backend.settings_service.get_current_user_id()
+        try:
+            self.backend.conversation_subscription_repository.mark_updated(
+                node_id=int(conversation.tree_node_id),
+                event_id=event_id,
+                source_user_id=source_user_id,
+            )
+        except Exception:
+            return
+
     @staticmethod
     def _with_change_event_id(data: dict[str, object], event_id: int) -> dict[str, object]:
         payload = dict(data)
@@ -1030,7 +1133,9 @@ class WorkspaceJSONServer:
                 )
             if method == "workspace.list":
                 return serialize_workspace_browse_result(
-                    self.backend.workspace_service.list_channels(str(params.get("path") or "/")),
+                    self._workspace_browse_result_with_connectors(
+                        self.backend.workspace_service.list_channels(str(params.get("path") or "/"))
+                    ),
                     node_authority=self.node_authority,
                 )
             if method == "workspace.list_node_children":
@@ -1042,9 +1147,13 @@ class WorkspaceJSONServer:
                             for node in self._workspace_connector_list_node_children(connector_ref)
                         ]
                     }
-                children = self.backend.workspace_service.list_node_children(
-                    self._node_or_ref_param(params, "node_id")
-                )
+                node_id = self._node_or_ref_param(params, "node_id")
+                children = self.backend.workspace_service.list_node_children(node_id)
+                if isinstance(node_id, int):
+                    children = [
+                        *children,
+                        *self._workspace_connector_mount_nodes_for_parent(node_id),
+                    ]
                 return {
                     "tree_nodes": [
                         serialize_tree_node(node, node_authority=self.node_authority)
@@ -1062,6 +1171,26 @@ class WorkspaceJSONServer:
                 return self.backend.workspace_service.read_file(
                     self._node_or_ref_param(params, "node_id"),
                     max_bytes=int(params.get("max_bytes") or 65536),
+                )
+            if method == "workspace.write_file":
+                connector_ref = _parse_connector_node_id(params.get("node_id"))
+                content = params.get("content")
+                if not isinstance(content, str):
+                    raise ValueError("Missing required string parameter: content")
+                request_params = {
+                    "content": content,
+                    "max_bytes": int(params.get("max_bytes") or 65536),
+                }
+                if connector_ref is not None:
+                    return self._workspace_connector_request_node(
+                        connector_ref,
+                        "workspace.write_file",
+                        request_params,
+                    )
+                return self.backend.workspace_service.write_file(
+                    self._node_or_ref_param(params, "node_id"),
+                    content=request_params["content"],
+                    max_bytes=int(request_params["max_bytes"]),
                 )
             if method == "workspace.read_interface":
                 connector_ref = _parse_connector_node_id(params.get("node_id"))
@@ -1284,6 +1413,13 @@ class WorkspaceJSONServer:
                     self.backend.conversation_service.get_snapshot(conversation_id),
                     node_authority=self.node_authority,
                 )
+                seen_subscription = self.backend.workspace_service.mark_conversation_seen(conversation_id)
+                if seen_subscription is not None:
+                    serialized_seen_subscription = self._serialize_subscription(seen_subscription)
+                    snapshot["tree_node"]["subscription"] = serialized_seen_subscription
+                    for path_node in snapshot.get("path", []):
+                        if isinstance(path_node, dict) and path_node.get("id") == serialized_seen_subscription["node_id"]:
+                            path_node["subscription"] = serialized_seen_subscription
                 snapshot["executors"] = [
                     serialize_executor_registration(executor, node_authority=self.node_authority)
                     for executor in self._list_executors_for_snapshot(conversation_id)
@@ -1310,6 +1446,10 @@ class WorkspaceJSONServer:
             if method == "conversation.get_state_token":
                 conversation_id = _require_int(params, "conversation_id")
                 return {"token": self._conversation_state_token(conversation_id)}
+            if method == "conversation.subscription.set":
+                return self._conversation_subscription_set(params)
+            if method == "conversation.subscription.mark_read":
+                return self._conversation_subscription_mark_read(params)
             if method == "conversation.get":
                 conversation_id = _require_int(params, "conversation_id")
                 conversation = self.backend.conversation_service.get_conversation(conversation_id)
@@ -1400,7 +1540,7 @@ class WorkspaceJSONServer:
             if method == "chat.send":
                 return self._chat_send(client_id, params)
             if method == "chat.append_message":
-                return self._chat_append_message(params)
+                return self._chat_append_message(client_id, params)
             if method == "chat.respond_as_agent":
                 return self._chat_respond_as_agent(client_id, params)
             if method == "chat.summarize_agent":
@@ -1556,11 +1696,24 @@ class WorkspaceJSONServer:
             membership_count, membership_updated_at = (
                 self.backend.agent_conversation_membership_repository.get_state_summary(conversation.tree_node_id)
             )
+        current_user_id = self.backend.settings_service.get_current_user_id()
+        subscription_signature = ""
+        if conversation is not None and current_user_id is not None:
+            subscription = self.backend.conversation_subscription_repository.get(
+                node_id=int(conversation.tree_node_id),
+                user_id=current_user_id,
+            )
+            if subscription is not None:
+                subscription_signature = (
+                    f"{subscription.user_id}:{subscription.last_event_id}:"
+                    f"{subscription.last_seen_event_id}:{subscription.updated_at}"
+                )
         return (
             f"{base}|executors:{len(executors)}:{executor_signature}"
             f"|agent_registrations:{len(agent_registrations)}:{agent_registration_signature}"
             f"|agent_response_requests:{request_summary[0]}:{request_summary[1]}:{request_summary[2]}"
             f"|agent_memberships:{membership_count}:{membership_updated_at}"
+            f"|subscription:{current_user_id or ''}:{subscription_signature}"
         )
 
     def _settings_update(self, params: dict[str, object]) -> dict[str, object]:
@@ -1700,18 +1853,35 @@ class WorkspaceJSONServer:
         current_project = self.backend.workspace_service.get_project(project_id)
         if current_project is None:
             raise LookupError(f"Project {project_id} was not found")
+        inherit_by_default = current_project.inherit_by_default
+        if "inherit_by_default" in params:
+            inherit_by_default = _optional_bool(params.get("inherit_by_default"))
+            if inherit_by_default is None:
+                inherit_by_default = current_project.inherit_by_default
         project, root_node = self.backend.workspace_service.update_project_settings(
             project_id,
             name=_require_str(params, "name"),
-            description=str(params.get("description") or ""),
-            default_model=_optional_str(params.get("default_model")),
-            default_response_profile=_optional_str(params.get("default_response_profile")),
-            default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
-            instruction_text=str(params.get("instruction_text") or ""),
+            description=str(params.get("description") or "")
+            if "description" in params
+            else current_project.description,
+            default_model=_optional_str(params.get("default_model"))
+            if "default_model" in params
+            else current_project.default_model,
+            default_response_profile=_optional_str(params.get("default_response_profile"))
+            if "default_response_profile" in params
+            else current_project.default_response_profile,
+            default_reasoning_effort=_optional_str(params.get("default_reasoning_effort"))
+            if "default_reasoning_effort" in params
+            else current_project.default_reasoning_effort,
+            instruction_text=str(params.get("instruction_text") or "")
+            if "instruction_text" in params
+            else current_project.instruction_text,
             instruction_mode=_optional_str(params.get("instruction_mode")) or current_project.instruction_mode,
-            default_temperature=_optional_float(params.get("default_temperature")),
-            inherit_by_default=_require_bool(params, "inherit_by_default"),
-            archived=bool(params.get("archived", False)),
+            default_temperature=_optional_float(params.get("default_temperature"))
+            if "default_temperature" in params
+            else current_project.default_temperature,
+            inherit_by_default=inherit_by_default,
+            archived=bool(params.get("archived", current_project.archived)),
         )
         self.broadcast_event("workspace.changed", {"reason": "project_updated", "project_id": project.id, "node_id": root_node.id})
         return {
@@ -1725,6 +1895,18 @@ class WorkspaceJSONServer:
             if params.get("selected_node_id") is not None
             else params.get("parent_node_id", params.get("parent", 0))
         )
+        connector_ref = _parse_connector_node_id(selected_node_id)
+        if connector_ref is not None:
+            return self._workspace_connector_request_node(
+                connector_ref,
+                "workspace.create_category",
+                {"title": _require_str(params, "title")},
+            )
+        if _looks_like_remote_node_ref(selected_node_id, self.node_authority):
+            return self.backend.workspace_service.create_remote_category(
+                selected_node_id,
+                title=_require_str(params, "title"),
+            )
         node = self.backend.workspace_service.create_category(
             local_sql_node_id(selected_node_id, expected_authority=self.node_authority),
             title=_require_str(params, "title"),
@@ -1761,19 +1943,49 @@ class WorkspaceJSONServer:
         return {"node": self._serialize_node(node)}
 
     def _workspace_update_category(self, params: dict[str, object]) -> dict[str, object]:
+        raw_node_id = params.get("node_id")
+        connector_ref = _parse_connector_node_id(raw_node_id)
+        if connector_ref is not None:
+            return self._workspace_connector_request_node(
+                connector_ref,
+                "workspace.update_category_settings",
+                {"title": _require_str(params, "title")},
+            )
+        if _looks_like_remote_node_ref(raw_node_id, self.node_authority):
+            return self.backend.workspace_service.update_remote_category_settings(
+                raw_node_id,
+                title=_require_str(params, "title"),
+            )
         node_id = self._node_param(params, "node_id")
         current_settings = self.backend.workspace_service.get_category_settings(node_id)
+        can_read_parent_memories = current_settings.can_read_parent_memories
+        if "can_read_parent_memories" in params:
+            can_read_parent_memories = _optional_bool(params.get("can_read_parent_memories"))
+            if can_read_parent_memories is None:
+                can_read_parent_memories = current_settings.can_read_parent_memories
         node = self.backend.workspace_service.update_category_settings(
             node_id,
             title=_require_str(params, "title"),
-            description=str(params.get("description") or ""),
-            default_model=_optional_str(params.get("default_model")),
-            default_response_profile=_optional_str(params.get("default_response_profile")),
-            default_reasoning_effort=_optional_str(params.get("default_reasoning_effort")),
-            instruction_text=str(params.get("instruction_text") or ""),
+            description=str(params.get("description") or "")
+            if "description" in params
+            else current_settings.description,
+            default_model=_optional_str(params.get("default_model"))
+            if "default_model" in params
+            else current_settings.default_model,
+            default_response_profile=_optional_str(params.get("default_response_profile"))
+            if "default_response_profile" in params
+            else current_settings.default_response_profile,
+            default_reasoning_effort=_optional_str(params.get("default_reasoning_effort"))
+            if "default_reasoning_effort" in params
+            else current_settings.default_reasoning_effort,
+            instruction_text=str(params.get("instruction_text") or "")
+            if "instruction_text" in params
+            else current_settings.instruction_text,
             instruction_mode=_optional_str(params.get("instruction_mode")) or current_settings.instruction_mode,
-            default_temperature=_optional_float(params.get("default_temperature")),
-            can_read_parent_memories=bool(params.get("can_read_parent_memories", True)),
+            default_temperature=_optional_float(params.get("default_temperature"))
+            if "default_temperature" in params
+            else current_settings.default_temperature,
+            can_read_parent_memories=can_read_parent_memories,
         )
         self.broadcast_event("workspace.changed", {"reason": "category_updated", "project_id": node.project_id, "node_id": node.id})
         return {"node": self._serialize_node(node)}
@@ -1818,6 +2030,29 @@ class WorkspaceJSONServer:
         }
 
     def _workspace_move_node(self, params: dict[str, object]) -> dict[str, object]:
+        raw_node_id = params.get("node_id")
+        raw_parent_id = params.get("new_parent_id")
+        connector_ref = _parse_connector_node_id(raw_node_id)
+        if connector_ref is not None:
+            target_ref = _parse_connector_node_id(raw_parent_id)
+            if target_ref is None or target_ref[0] != connector_ref[0]:
+                raise ValueError("Connector nodes can only be moved within the same connector mount.")
+            registration = self._require_workspace_connector_by_connector_id(connector_ref[0])
+            payload = self._workspace_connector_request(
+                registration,
+                "workspace.move_node",
+                {
+                    "node_id": connector_ref[1],
+                    "new_parent_id": target_ref[1],
+                },
+            )
+            return _qualify_connector_payload(
+                payload,
+                connector_id=connector_ref[0],
+                node_authority=self.node_authority,
+            )
+        if _looks_like_remote_node_ref(raw_node_id, self.node_authority) or _looks_like_remote_node_ref(raw_parent_id, self.node_authority):
+            return self.backend.workspace_service.move_remote_node(raw_node_id, raw_parent_id)
         node = self.backend.workspace_service.move_node(
             self._node_param(params, "node_id"),
             self._node_param(params, "new_parent_id"),
@@ -1826,6 +2061,12 @@ class WorkspaceJSONServer:
         return {"node": self._serialize_node(node)}
 
     def _workspace_delete_node(self, params: dict[str, object]) -> dict[str, object]:
+        raw_node_id = params.get("node_id")
+        connector_ref = _parse_connector_node_id(raw_node_id)
+        if connector_ref is not None:
+            return self._workspace_connector_request_node(connector_ref, "workspace.delete_node", {})
+        if _looks_like_remote_node_ref(raw_node_id, self.node_authority):
+            return self.backend.workspace_service.delete_remote_node(raw_node_id)
         node_id = self._node_param(params, "node_id")
         node = self.backend.workspace_service.get_node(node_id)
         if node is None:
@@ -1839,14 +2080,7 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.update_conversation_settings(
             conversation_id,
             title=_require_str(params, "title"),
-            inherits_project_defaults=_require_bool(params, "inherits_project_defaults"),
-            model_override=_optional_str(params.get("model_override")),
-            response_profile_override=_optional_str(params.get("response_profile_override")),
-            reasoning_effort_override=_optional_str(params.get("reasoning_effort_override")),
-            instruction_override=_optional_str(params.get("instruction_override")),
-            temperature_override=_optional_float(params.get("temperature_override")),
             allow_remote_file_tools=_optional_bool(params.get("allow_remote_file_tools")),
-            apply_global_agent_instructions=bool(params.get("apply_global_agent_instructions", False)),
         )
         self.broadcast_event(
             "workspace.changed",
@@ -1877,6 +2111,68 @@ class WorkspaceJSONServer:
             },
         )
         return {"conversation": self._serialize_conversation(conversation)}
+
+    def _conversation_subscription_set(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        subscribed = _require_bool(params, "subscribed")
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        subscription = self.backend.workspace_service.set_conversation_subscription(
+            conversation_id,
+            subscribed=subscribed,
+            current_event_id=self._change_event_repository.latest_id(),
+        )
+        user_id = self.backend.settings_service.get_current_user_id()
+        payload = {
+            "reason": "conversation_subscribed" if subscribed else "conversation_unsubscribed",
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "affected_user_ids": [user_id] if user_id is not None else [],
+            "subscribed": subscribed,
+            "subscription": self._serialize_subscription(subscription),
+        }
+        self.broadcast_event("conversation.subscription.changed", payload)
+        return {
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "subscribed": subscribed,
+            "subscription": self._serialize_subscription(subscription),
+        }
+
+    def _conversation_subscription_mark_read(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        user_id = self.backend.settings_service.get_current_user_id()
+        previous = (
+            self.backend.conversation_subscription_repository.get(
+                node_id=int(conversation.tree_node_id),
+                user_id=user_id,
+            )
+            if user_id is not None
+            else None
+        )
+        subscription = self.backend.workspace_service.mark_conversation_seen(conversation_id)
+        if subscription is not None and previous is not None and previous.has_updates:
+            self.broadcast_event(
+                "conversation.subscription.changed",
+                {
+                    "reason": "conversation_read",
+                    "conversation_id": conversation_id,
+                    "node_id": conversation.tree_node_id,
+                    "affected_user_ids": [subscription.user_id],
+                    "subscribed": True,
+                    "subscription": self._serialize_subscription(subscription),
+                },
+            )
+        return {
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "subscribed": subscription is not None,
+            "subscription": self._serialize_subscription(subscription),
+        }
 
     def _conversation_set_agent_roster(self, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -2196,7 +2492,10 @@ class WorkspaceJSONServer:
         timestamp = utc_now()
         connector_id = _connector_id_from_login(user.login_name)
         name = _optional_str(params.get("name")) or user.display_name or user.login_name
-        mount_title = _optional_str(params.get("mount_title")) or _optional_str(params.get("title")) or name
+        mount_parent_id, mount_title, mount_path = self._workspace_connector_mount_fields(
+            params,
+            default_title=name,
+        )
         metadata = _require_dict(params, "metadata_json") if "metadata_json" in params else {}
         metadata.setdefault("connector", name)
         metadata.setdefault("live_connector", True)
@@ -2208,23 +2507,36 @@ class WorkspaceJSONServer:
             display_name=user.display_name,
             name=name,
             mount_node_id=_connector_mount_node_id(connector_id),
+            mount_parent_id=mount_parent_id,
             mount_title=mount_title,
+            mount_path=mount_path,
             root_child_count=max(0, _optional_int(params.get("root_child_count")) or 0),
             supported_methods=_list_of_str(params.get("supported_methods")),
             metadata_json=metadata,
             registered_at=timestamp,
             last_heartbeat_at=timestamp,
         )
+        replaced_registrations: list[WorkspaceConnectorRegistration] = []
         with self._workspace_connectors_lock:
+            for existing_client_id, existing in list(self._workspace_connectors.items()):
+                if existing_client_id == client_id:
+                    continue
+                if _connector_id_from_login(existing.login_name) == connector_id:
+                    replaced_registrations.append(self._workspace_connectors.pop(existing_client_id))
             self._workspace_connectors[client_id] = registration
+        for replaced in replaced_registrations:
+            self._fail_pending_connector_requests_for_client(replaced.client_id)
         self.broadcast_event(
             "workspace.changed",
             {
-                "reason": "connector_registered",
+                "reason": "connector_reconnected" if replaced_registrations else "connector_registered",
                 "client_id": client_id,
                 "user_id": user.id,
                 "login_name": user.login_name,
                 "node_id": registration.mount_node_id,
+                "mount_parent_id": registration.mount_parent_id,
+                "mount_path": registration.mount_path,
+                "replaced_client_ids": [item.client_id for item in replaced_registrations],
             },
             persist=False,
         )
@@ -2256,8 +2568,22 @@ class WorkspaceJSONServer:
             updates["root_child_count"] = max(0, _optional_int(params.get("root_child_count")) or 0)
         if "supported_methods" in params:
             updates["supported_methods"] = _list_of_str(params.get("supported_methods"))
-        if "mount_title" in params or "title" in params:
-            updates["mount_title"] = _optional_str(params.get("mount_title")) or _optional_str(params.get("title")) or registration.mount_title
+        if _workspace_connector_has_mount_parent_param(params):
+            mount_parent_id, mount_title, mount_path = self._workspace_connector_mount_fields(
+                params,
+                default_title=registration.mount_title,
+                current_parent_id=registration.mount_parent_id,
+            )
+            updates["mount_parent_id"] = mount_parent_id
+            updates["mount_title"] = mount_title
+            updates["mount_path"] = mount_path
+        elif "mount_title" in params or "title" in params:
+            mount_title = _optional_str(params.get("mount_title")) or _optional_str(params.get("title")) or registration.mount_title
+            updates["mount_title"] = mount_title
+            updates["mount_path"] = self._workspace_connector_mount_path(
+                parent_id=registration.mount_parent_id,
+                mount_title=mount_title,
+            )
         refreshed = replace(registration, **updates)
         with self._workspace_connectors_lock:
             self._workspace_connectors[client_id] = refreshed
@@ -2285,22 +2611,167 @@ class WorkspaceJSONServer:
         pending.response_queue.put(response)
         return {"request_id": request_id, "accepted": True}
 
+    def _workspace_connector_mount_fields(
+        self,
+        params: dict[str, object],
+        *,
+        default_title: str,
+        current_parent_id: int | None = None,
+    ) -> tuple[int | None, str, str]:
+        explicit_title = _optional_str(params.get("mount_title")) or _optional_str(params.get("title"))
+        mount_path = _optional_str(params.get("mount_path"))
+        parent_ref = _workspace_connector_parent_ref(params)
+        if mount_path is not None:
+            parent_ref, path_title = _split_connector_mount_path(mount_path)
+            mount_title = explicit_title or path_title
+        else:
+            mount_title = explicit_title
+        mount_title = (mount_title or default_title or "").strip()
+        if not mount_title:
+            raise ValueError("Connector mount title is required.")
+
+        if mount_path is None and parent_ref is None and current_parent_id is not None:
+            mount_parent_id = current_parent_id
+            if self.backend.workspace_service.get_node(mount_parent_id) is None:
+                raise LookupError(f"Connector mount parent {mount_parent_id} is not visible.")
+        else:
+            parent_node = self._workspace_connector_resolve_mount_parent(parent_ref)
+            mount_parent_id = parent_node.id if parent_node is not None else None
+
+        return (
+            mount_parent_id,
+            mount_title,
+            self._workspace_connector_mount_path(parent_id=mount_parent_id, mount_title=mount_title),
+        )
+
+    def _workspace_connector_resolve_mount_parent(self, parent_ref: object) -> TreeNode | None:
+        text = _strip_connector_mount_root_prefix(str(parent_ref or "").strip())
+        if not text or _is_connector_root_mount_ref(text):
+            self.backend.workspace_service._require_root_category_parent()
+            return None
+        try:
+            parent_id = local_sql_node_id(text, expected_authority=self.node_authority)
+        except ValueError:
+            browse = self.backend.workspace_service.list_channels(text)
+            if browse.current_node_id is None:
+                self.backend.workspace_service._require_root_category_parent()
+                return None
+            parent_id = local_sql_node_id(browse.current_node_id, expected_authority=self.node_authority)
+        parent = self.backend.workspace_service._require_container_node(parent_id)
+        if parent.remote_alias is not None or parent.is_conversation:
+            raise ValueError("Connector mount parent must be a local project or category.")
+        return parent
+
+    def _workspace_connector_mount_path(self, *, parent_id: int | None, mount_title: str) -> str:
+        parent_path = self._workspace_connector_parent_path(parent_id)
+        if not parent_path:
+            return mount_title
+        return f"{parent_path}/{mount_title}"
+
+    def _workspace_connector_parent_path(self, parent_id: int | None) -> str:
+        if parent_id is None:
+            return ""
+        try:
+            path = self.backend.workspace_service.get_node_path(parent_id)
+        except Exception:
+            return ""
+        return "/".join(node.title for node in path if str(node.title or "").strip())
+
+    def _workspace_connector_mount_nodes_for_parent(self, parent_id: int | None) -> list[TreeNode]:
+        with self._workspace_connectors_lock:
+            connectors = [
+                connector
+                for connector in self._workspace_connectors.values()
+                if connector.mount_parent_id == parent_id and self._workspace_connector_mount_visible(connector)
+            ]
+        nodes: list[TreeNode] = []
+        for index, connector in enumerate(sorted(connectors, key=lambda item: item.mount_title.lower())):
+            nodes.append(
+                self._workspace_connector_mount_node(
+                    connector,
+                    parent_id=parent_id,
+                    project_id=self._workspace_connector_project_id(connector),
+                    sort_order=900000 + index,
+                )
+            )
+        return nodes
+
+    def _workspace_connector_project_id(self, registration: WorkspaceConnectorRegistration) -> int:
+        if registration.mount_parent_id is not None:
+            parent = self.backend.workspace_service.get_node(registration.mount_parent_id)
+            if parent is not None:
+                return parent.project_id
+        return self._default_project_id()
+
+    def _workspace_connector_mount_visible(self, registration: WorkspaceConnectorRegistration) -> bool:
+        if registration.mount_parent_id is None:
+            return True
+        return self.backend.workspace_service.get_node(registration.mount_parent_id) is not None
+
+    def _workspace_browse_result_with_connectors(self, result: WorkspaceBrowseResult) -> WorkspaceBrowseResult:
+        try:
+            parent_id = (
+                None
+                if result.current_node_id is None
+                else local_sql_node_id(result.current_node_id, expected_authority=self.node_authority)
+            )
+        except ValueError:
+            return result
+        connector_nodes = self._workspace_connector_mount_nodes_for_parent(parent_id)
+        if not connector_nodes:
+            return result
+        entries = [
+            *result.entries,
+            *(
+                WorkspaceBrowseEntry(
+                    node_id=node.id,
+                    project_id=node.project_id,
+                    node_type=node.node_type,
+                    title=node.title,
+                    path=str(node.metadata_json.get("path") or node.title),
+                    is_container=node.can_have_children,
+                    child_count=int(node.metadata_json.get("remote_child_count") or 0),
+                    conversation_id=None,
+                    remote_alias=None,
+                    local_alias=None,
+                    metadata_json=dict(node.metadata_json or {}),
+                )
+                for node in connector_nodes
+            ),
+        ]
+        return replace(result, entries=entries)
+
     def _workspace_snapshot_with_connectors(self, snapshot):
         with self._workspace_connectors_lock:
             connectors = list(self._workspace_connectors.values())
         if not connectors:
             return snapshot
-        project_id = snapshot.projects[0].id if snapshot.projects else 0
-        connector_nodes = [
-            self._workspace_connector_mount_node(connector, project_id=project_id, sort_order=900000 + index)
-            for index, connector in enumerate(sorted(connectors, key=lambda item: item.mount_title.lower()))
-        ]
+        default_project_id = snapshot.projects[0].id if snapshot.projects else 0
+        visible_nodes_by_id = {node.id: node for node in snapshot.tree_nodes if isinstance(node.id, int)}
+        connector_nodes: list[TreeNode] = []
+        for index, connector in enumerate(sorted(connectors, key=lambda item: item.mount_title.lower())):
+            parent_id = connector.mount_parent_id
+            project_id = default_project_id
+            if parent_id is not None:
+                parent = visible_nodes_by_id.get(parent_id)
+                if parent is None:
+                    continue
+                project_id = parent.project_id
+            connector_nodes.append(
+                self._workspace_connector_mount_node(
+                    connector,
+                    parent_id=parent_id,
+                    project_id=project_id,
+                    sort_order=900000 + index,
+                )
+            )
         return replace(snapshot, tree_nodes=[*snapshot.tree_nodes, *connector_nodes])
 
     def _workspace_connector_mount_node(
         self,
         registration: WorkspaceConnectorRegistration,
         *,
+        parent_id: int | None,
         project_id: int,
         sort_order: int,
     ) -> TreeNode:
@@ -2308,11 +2779,12 @@ class WorkspaceJSONServer:
         metadata["connector_client_id"] = registration.client_id
         metadata["connector_login_name"] = registration.login_name
         metadata["remote_child_count"] = registration.root_child_count
+        metadata["path"] = registration.mount_path
         return TreeNode(
             id=registration.mount_node_id,
             stable_id=f"live_{registration.mount_node_id}",
             project_id=project_id,
-            parent_id=None,
+            parent_id=parent_id,
             node_type="category",
             title=registration.mount_title,
             sort_order=sort_order,
@@ -2333,7 +2805,7 @@ class WorkspaceJSONServer:
         params: dict[str, object] = {"path": "/"} if not local_node_id else {"node_id": local_node_id, "path": local_node_id}
         payload = self._workspace_connector_request(registration, "workspace.list", params)
         result = workspace_browse_result_from_dict(payload)
-        project_id = self._default_project_id()
+        project_id = self._workspace_connector_project_id(registration)
         parent_id = _connector_node_id(connector_id, local_node_id)
         return [
             self._workspace_connector_entry_to_tree_node(
@@ -2423,14 +2895,15 @@ class WorkspaceJSONServer:
     ) -> TreeNode:
         local_node_id = str(getattr(entry, "node_id"))
         node_id = _connector_node_id(connector_id, local_node_id)
-        metadata = {
+        metadata = dict(getattr(entry, "metadata_json", {}) or {})
+        metadata.setdefault("read_only", True)
+        metadata.update({
             "connector": registration.name,
             "live_connector": True,
-            "read_only": True,
             "path": str(getattr(entry, "path") or ""),
             "remote_child_count": int(getattr(entry, "child_count") or 0),
             "connector_login_name": registration.login_name,
-        }
+        })
         return TreeNode(
             id=node_id,
             stable_id=f"live_{node_id}",
@@ -2465,6 +2938,8 @@ class WorkspaceJSONServer:
         with self._workspace_connectors_lock:
             for registration in self._workspace_connectors.values():
                 if _connector_id_from_login(registration.login_name) == connector_id:
+                    if not self._workspace_connector_mount_visible(registration):
+                        raise PermissionError("Workspace connector mount is not visible.")
                     return registration
         raise LookupError(f"Workspace connector {connector_id!r} is not registered.")
 
@@ -2578,6 +3053,12 @@ class WorkspaceJSONServer:
             squelch=squelch,
             source="speaking_permission",
         )
+        self.backend.conversation_subscription_repository.set_subscribed(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            subscribed=True,
+            current_event_id=self._change_event_repository.latest_id(),
+        )
         accepted_requests = self._accept_pending_raise_hands_for_agent(
             conversation_id=conversation_id,
             target_user_id=target_user.id,
@@ -2632,6 +3113,12 @@ class WorkspaceJSONServer:
                 node_id=conversation.tree_node_id,
                 user_id=target_user.id,
             )
+            self.backend.conversation_subscription_repository.set_subscribed(
+                node_id=conversation.tree_node_id,
+                user_id=target_user.id,
+                subscribed=False,
+                current_event_id=self._change_event_repository.latest_id(),
+            )
             self._cancel_pending_raise_hands_for_agent(
                 conversation_id,
                 target_user_id=target_user.id,
@@ -2664,6 +3151,12 @@ class WorkspaceJSONServer:
             squelch=squelch,
             room_instructions=str(params.get("room_instructions") or params.get("instructions") or ""),
             source=_optional_str(params.get("source")) or "manual",
+        )
+        self.backend.conversation_subscription_repository.set_subscribed(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            subscribed=True,
+            current_event_id=self._change_event_repository.latest_id(),
         )
         accepted_requests = self._accept_pending_raise_hands_for_agent(
             conversation_id=conversation_id,
@@ -2978,6 +3471,83 @@ class WorkspaceJSONServer:
         if conversation is None:
             return None
         return int(conversation.tree_node_id)
+
+    def _resolve_available_agent_for_invite(
+        self,
+        target: str,
+        conversation_id: int,
+    ) -> tuple[AgentRegistration, User]:
+        normalized = _normalize_agent_invite_target(target)
+        if not normalized:
+            raise ValueError("Usage: !invite <botname>")
+        registrations = [
+            registration
+            for registration in self._list_agent_registrations()
+            if registration.user_id is not None
+        ]
+        login_matches = [
+            registration
+            for registration in registrations
+            if normalize_login_name(registration.login_name) == normalized
+        ]
+        display_matches = [
+            registration
+            for registration in registrations
+            if normalize_login_name(registration.display_name) == normalized
+        ]
+        matches = login_matches or display_matches
+        if not matches:
+            target_user = self.backend.user_repository.get_by_login_name(normalized)
+            if target_user is None:
+                display_users = [
+                    user
+                    for user in self.backend.user_repository.list_all()
+                    if normalize_login_name(user.display_name) == normalized
+                ]
+                agent_display_users = [user for user in display_users if user.role == "agent"]
+                if len(agent_display_users) > 1:
+                    raise ValueError(f"Bot name {target!r} is ambiguous; invite by login name.")
+                target_user = agent_display_users[0] if agent_display_users else None
+            if target_user is None:
+                raise LookupError(f"Bot {target!r} was not found.")
+            if target_user.disabled or target_user.role != "agent":
+                raise PermissionError(f"Bot {target!r} is not an enabled bot account.")
+            raise LookupError(f"Bot {target!r} is not available.")
+        users_by_id: dict[int, User] = {}
+        for registration in matches:
+            if registration.user_id is None:
+                continue
+            user = self.backend.user_repository.get(registration.user_id)
+            if user is not None:
+                users_by_id[user.id] = user
+        if len(users_by_id) > 1:
+            raise ValueError(f"Bot name {target!r} is ambiguous; invite by login name.")
+        if not users_by_id:
+            raise LookupError(f"Bot {target!r} was not found.")
+        target_user = next(iter(users_by_id.values()))
+        if target_user.disabled or target_user.role != "agent":
+            raise PermissionError(f"Bot {target!r} is not an enabled bot account.")
+        sorted_matches = sorted(
+            matches,
+            key=lambda item: (
+                item.display_name.casefold(),
+                item.login_name.casefold(),
+                item.client_id,
+            ),
+        )
+        text_capable = [
+            registration
+            for registration in sorted_matches
+            if "text" in {mode.casefold() for mode in registration.supported_response_modes}
+        ]
+        if not text_capable:
+            registration = sorted_matches[0]
+            raise PermissionError(f"Bot {registration.display_name or registration.login_name} does not support text responses.")
+        for registration in text_capable:
+            if self._agent_registration_can_access_conversation(registration, conversation_id):
+                return registration, target_user
+        registration = text_capable[0]
+        raise PermissionError(f"Bot {registration.display_name or registration.login_name} cannot access this conversation.")
 
     def _resolve_agent_user(self, params: dict[str, object], *, required: bool) -> User | None:
         target_user: User | None = None
@@ -3336,6 +3906,9 @@ class WorkspaceJSONServer:
     def _chat_send(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
+        invite_target = _parse_invite_command(text)
+        if invite_target is not None:
+            return self._chat_invite_agent(client_id, conversation_id, invite_target)
         titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
         prepared = self.backend.chat_session_service.prepare_send(conversation_id, text)
         expose_web_image_search = self._should_expose_web_image_search(
@@ -3425,9 +3998,12 @@ class WorkspaceJSONServer:
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
 
-    def _chat_append_message(self, params: dict[str, object]) -> dict[str, object]:
+    def _chat_append_message(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
+        invite_target = _parse_invite_command(text)
+        if invite_target is not None:
+            return self._chat_invite_agent(client_id, conversation_id, invite_target)
         titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
         user_message = self.backend.chat_session_service.append_user_message(conversation_id, text)
         self.broadcast_event(
@@ -3448,6 +4024,79 @@ class WorkspaceJSONServer:
             "conversation_id": conversation_id,
             "user_message_id": user_message.id,
             "user_message": serialize_dataclass(user_message),
+        }
+
+    def _chat_invite_agent(self, client_id: str, conversation_id: int, target: str) -> dict[str, object]:
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        registration, target_user = self._resolve_available_agent_for_invite(target, conversation_id)
+        current_squelch = self.backend.agent_conversation_membership_repository.get_squelch(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            default=DEFAULT_AGENT_SQUELCH,
+        )
+        membership = self.backend.agent_conversation_membership_repository.set_membership(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            invited_by_user_id=self.backend.settings_service.get_current_user_id(),
+            can_hear=True,
+            can_speak=True,
+            squelch=current_squelch,
+            source="chat_invite",
+        )
+        subscription = self.backend.conversation_subscription_repository.set_subscribed(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            subscribed=True,
+            current_event_id=self._change_event_repository.latest_id(),
+        )
+        payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "target_user_id": target_user.id,
+            "can_hear": membership.can_hear,
+            "can_speak": membership.can_speak,
+            "squelch": membership.squelch,
+            "room_instructions": membership.room_instructions,
+            "source": membership.source,
+            "agent_instruction": _agent_squelch_instruction(squelch=membership.squelch),
+        }
+        self.broadcast_event(
+            "conversation.subscription.changed",
+            {
+                "reason": "agent_invited",
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id,
+                "affected_user_ids": [target_user.id],
+                "subscribed": True,
+                "subscription": self._serialize_subscription(subscription),
+            },
+        )
+        self.broadcast_event("agent.conversation_membership.changed", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_invited",
+                **payload,
+            },
+        )
+        return {
+            "command": "invite",
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "target_user_id": target_user.id,
+            "agent": serialize_agent_registration(
+                replace(
+                    registration,
+                    can_speak=membership.can_speak,
+                    squelch=membership.squelch,
+                )
+            ),
+            "membership": payload,
+            "subscription": self._serialize_subscription(subscription),
+            "message": f"Invited {registration.display_name or registration.login_name}.",
         }
 
     def _chat_respond_as_agent(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
@@ -6006,6 +6655,26 @@ def _optional_str(value: object) -> str | None:
     return text or None
 
 
+def _parse_invite_command(value: object) -> str | None:
+    text = str(value or "").strip()
+    if not text.casefold().startswith("!invite"):
+        return None
+    match = re.fullmatch(r"!invite(?:\s+(.+))?", text, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    target = str(match.group(1) or "").strip()
+    if not target:
+        raise ValueError("Usage: !invite <botname>")
+    return target
+
+
+def _normalize_agent_invite_target(value: object) -> str:
+    text = str(value or "").strip().strip("\"'")
+    if text.startswith("@"):
+        text = text[1:].strip()
+    return normalize_login_name(text)
+
+
 def _resolve_upload_destination(*, path: str | None, filename: str | None) -> str:
     explicit_path = str(path or "").strip()
     if explicit_path:
@@ -6217,11 +6886,48 @@ def _list_of_dict(value: object) -> list[dict[str, object]]:
 
 
 def _connector_id_from_login(value: object) -> str:
-    normalized = normalize_login_name(str(value or ""))
-    normalized = re.sub(r"[^a-z0-9_.-]+", "-", normalized).strip("-")
-    if not normalized:
-        raise ValueError("Connector login name is required.")
-    return normalized
+    return connector_id_from_login(value)
+
+
+def _workspace_connector_has_mount_parent_param(params: dict[str, object]) -> bool:
+    return "mount_path" in params or any(key in params for key in CONNECTOR_MOUNT_PARENT_PARAM_KEYS)
+
+
+def _workspace_connector_parent_ref(params: dict[str, object]) -> object | None:
+    for key in CONNECTOR_MOUNT_PARENT_PARAM_KEYS:
+        if key in params:
+            return params.get(key)
+    return None
+
+
+def _split_connector_mount_path(value: object) -> tuple[object, str]:
+    segments = _connector_mount_path_segments(value)
+    if not segments:
+        return "0", ""
+    parent_ref = "/".join(segments[:-1]) if len(segments) > 1 else "0"
+    return parent_ref, segments[-1]
+
+
+def _strip_connector_mount_root_prefix(value: object) -> str:
+    return "/".join(_connector_mount_path_segments(value))
+
+
+def _connector_mount_path_segments(value: object) -> list[str]:
+    text = str(value or "").strip()
+    segments = [segment.strip() for segment in re.split(r"[/\\]+", text) if segment.strip()]
+    if segments and segments[0].casefold() == "top":
+        segments = segments[1:]
+    return segments
+
+
+def _is_connector_root_mount_ref(value: object) -> bool:
+    text = str(value or "").strip().strip("/").casefold()
+    if text in {"", "0", "root", "top", "workspace root"}:
+        return True
+    try:
+        return int(text) == 0
+    except ValueError:
+        return False
 
 
 def _connector_mount_node_id(connector_id: str) -> str:
@@ -6254,6 +6960,17 @@ def _parse_connector_node_id(value: object) -> tuple[str, str] | None:
     return connector_id, local_node_id if separator else ""
 
 
+def _looks_like_remote_node_ref(value: object, local_authority: str) -> bool:
+    text = str(value or "").strip()
+    if not text or text.startswith(CONNECTOR_NODE_PREFIX) or "/" not in text:
+        return False
+    try:
+        ref = parse_node_ref(text)
+    except ValueError:
+        return False
+    return bool(ref.authority and ref.authority != local_authority)
+
+
 def _qualify_connector_payload(
     payload: dict[str, object],
     *,
@@ -6267,7 +6984,33 @@ def _qualify_connector_payload(
     if normalized.get("current_node_id") is not None:
         normalized["current_node_id"] = _connector_node_id(connector_id, normalized.get("current_node_id"))
         normalized["current_node_id"] = qualify_node_id(normalized["current_node_id"], authority=node_authority)
+    if normalized.get("deleted_node_id") is not None:
+        normalized["deleted_node_id"] = _connector_node_id(connector_id, normalized.get("deleted_node_id"))
+        normalized["deleted_node_id"] = qualify_node_id(normalized["deleted_node_id"], authority=node_authority)
+    if isinstance(normalized.get("node"), dict):
+        normalized["node"] = _qualify_connector_node_payload(
+            dict(normalized["node"]),
+            connector_id=connector_id,
+            node_authority=node_authority,
+        )
     return normalized
+
+
+def _qualify_connector_node_payload(
+    payload: dict[str, object],
+    *,
+    connector_id: str,
+    node_authority: str | None,
+) -> dict[str, object]:
+    if payload.get("id") is not None:
+        payload["id"] = _connector_node_id(connector_id, payload.get("id"))
+        payload["id"] = qualify_node_id(payload["id"], authority=node_authority)
+    if payload.get("parent_id") is not None:
+        payload["parent_id"] = _connector_node_id(connector_id, payload.get("parent_id"))
+        payload["parent_id"] = qualify_optional_node_id(payload["parent_id"], authority=node_authority)
+    elif payload.get("id") is not None:
+        payload["parent_id"] = qualify_node_id(_connector_mount_node_id(connector_id), authority=node_authority)
+    return payload
 
 
 def _coerce_bool(value: object) -> bool:

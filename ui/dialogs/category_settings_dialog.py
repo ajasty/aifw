@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from ui.app.config import CATEGORY_INSTRUCTION_MODE_OPTIONS, REASONING_EFFORT_OPTIONS, RESPONSE_PROFILE_OPTIONS
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -21,78 +19,27 @@ class CategorySettingsDialog(QDialog):
         title: str,
         category_title: str = "",
         description: str = "",
-        default_model: str | None = None,
-        default_response_profile: str | None = None,
-        default_reasoning_effort: str | None = None,
-        instruction_text: str = "",
-        instruction_mode: str = "inherit",
-        default_temperature: float | None = None,
         can_read_parent_memories: bool = True,
-        recent_models: list[str] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(560, 600)
+        self.resize(520, 380)
 
         self._title_edit = QLineEdit(category_title)
         self._description_edit = QPlainTextEdit(description)
         self._description_edit.setPlaceholderText("Optional category description")
 
-        self._model_combo = QComboBox()
-        self._model_combo.setEditable(True)
-        self._model_combo.addItem("")
-        for model in recent_models or []:
-            if self._model_combo.findText(model) == -1:
-                self._model_combo.addItem(model)
-        if default_model and self._model_combo.findText(default_model) == -1:
-            self._model_combo.addItem(default_model)
-        self._model_combo.setCurrentText(default_model or "")
-
-        self._response_profile_combo = QComboBox()
-        self._response_profile_combo.addItem("")
-        self._response_profile_combo.addItems(RESPONSE_PROFILE_OPTIONS)
-        self._response_profile_combo.setCurrentText(default_response_profile or "")
-
-        self._reasoning_effort_combo = QComboBox()
-        self._reasoning_effort_combo.addItem("")
-        self._reasoning_effort_combo.addItems(REASONING_EFFORT_OPTIONS)
-        self._reasoning_effort_combo.setCurrentText(default_reasoning_effort or "")
-
-        self._instruction_mode_combo = QComboBox()
-        self._instruction_mode_combo.addItem("Inherit instructions", "inherit")
-        self._instruction_mode_combo.addItem("Overwrite inherited instructions", "override")
-        self._instruction_mode_combo.addItem("Append to inherited instructions", "append")
-        self._set_combo_value(self._instruction_mode_combo, self._normalize_instruction_mode(instruction_mode))
-        self._instruction_mode_combo.currentIndexChanged.connect(self._sync_instruction_text_enabled)
-
-        self._instruction_edit = QPlainTextEdit(instruction_text)
-        self._instruction_edit.setPlaceholderText("Category-level instructions for inheriting conversations")
-        self._sync_instruction_text_enabled()
-
-        self._temperature_edit = QLineEdit("" if default_temperature is None else f"{default_temperature:g}")
-        self._temperature_edit.setPlaceholderText("Optional, e.g. 0.7")
-
         self._can_read_parent_memories_checkbox = QCheckBox("Can read memories from higher categories")
         self._can_read_parent_memories_checkbox.setChecked(can_read_parent_memories)
 
-        note = QLabel(
-            "Leave model, profile, thinking level, and temperature blank to inherit the next value up. "
-            "Instruction mode controls whether this category inherits, replaces, or adds to inherited instructions. "
-            "The memory checkbox controls whether chats in this category can read memories saved in ancestor categories."
-        )
+        note = QLabel("Model tuning and instructions are managed on agents.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
 
         form = QFormLayout()
         form.addRow("Category Name", self._title_edit)
         form.addRow("Description", self._description_edit)
-        form.addRow("Default Model", self._model_combo)
-        form.addRow("Response Profile", self._response_profile_combo)
-        form.addRow("Thinking Level", self._reasoning_effort_combo)
-        form.addRow("Instruction Mode", self._instruction_mode_combo)
-        form.addRow("Instruction Text", self._instruction_edit)
-        form.addRow("Default Temperature", self._temperature_edit)
         form.addRow("", self._can_read_parent_memories_checkbox)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -110,53 +57,5 @@ class CategorySettingsDialog(QDialog):
     def description(self) -> str:
         return self._description_edit.toPlainText().strip()
 
-    def default_model(self) -> str | None:
-        value = self._model_combo.currentText().strip()
-        return value or None
-
-    def default_response_profile(self) -> str | None:
-        value = self._response_profile_combo.currentText().strip().lower()
-        return value or None
-
-    def default_reasoning_effort(self) -> str | None:
-        value = self._reasoning_effort_combo.currentText().strip().lower()
-        return value or None
-
-    def instruction_mode(self) -> str:
-        value = self._instruction_mode_combo.currentData()
-        return self._normalize_instruction_mode(value)
-
-    def instruction_text(self) -> str:
-        if self.instruction_mode() == "inherit":
-            return ""
-        return self._instruction_edit.toPlainText().strip()
-
-    def default_temperature(self) -> float | None:
-        text = self._temperature_edit.text().strip()
-        if not text:
-            return None
-        return float(text)
-
     def can_read_parent_memories(self) -> bool:
         return self._can_read_parent_memories_checkbox.isChecked()
-
-    def _sync_instruction_text_enabled(self) -> None:
-        inherited = self.instruction_mode() == "inherit"
-        self._instruction_edit.setEnabled(not inherited)
-        self._instruction_edit.setPlaceholderText(
-            "Inherited from parent category or workspace"
-            if inherited
-            else "Category-level instructions for inheriting conversations"
-        )
-
-    @staticmethod
-    def _normalize_instruction_mode(value: object) -> str:
-        mode = str(value or "").strip().lower()
-        if mode == "overwrite":
-            mode = "override"
-        return mode if mode in CATEGORY_INSTRUCTION_MODE_OPTIONS else "inherit"
-
-    @staticmethod
-    def _set_combo_value(combo: QComboBox, value: str) -> None:
-        index = combo.findData(value)
-        combo.setCurrentIndex(index if index >= 0 else 0)
