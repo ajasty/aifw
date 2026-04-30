@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -22,12 +23,14 @@ class BackendServerProcessManager:
         workdir: Path,
         config_path: Path | None = None,
         managed_state_path: Path | None = None,
+        debug: bool = False,
     ) -> None:
         self._host = host
         self._port = port
         self._workdir = workdir
         self._config_path = config_path
         self._managed_state_path = managed_state_path
+        self._debug = bool(debug)
         self._process: subprocess.Popen[str] | None = None
         self._launched = False
         self._managed_token: str | None = None
@@ -86,11 +89,15 @@ class BackendServerProcessManager:
             command.extend(["--managed-token", self._managed_token])
         if self._managed_state_path is not None:
             command.extend(["--managed-state-file", str(self._managed_state_path)])
+        if self._debug:
+            command.append("--debug")
+        stdout = None if self._debug else subprocess.DEVNULL
+        stderr = None if self._debug else subprocess.DEVNULL
         self._process = subprocess.Popen(
             command,
             cwd=self._workdir,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
             text=True,
         )
         self._launched = True
@@ -108,7 +115,7 @@ class BackendServerProcessManager:
 
     def _can_connect(self) -> bool:
         try:
-            fetch_backend_health(self._host, self._port, timeout=BACKEND_CONNECT_TIMEOUT_SECONDS)
+            fetch_backend_health(self._host, self._port, timeout=BACKEND_CONNECT_TIMEOUT_SECONDS, debug=self._debug)
             return True
         except Exception:
             return False
@@ -129,7 +136,12 @@ class BackendServerProcessManager:
 
     def _probe_managed_token(self) -> str | None:
         try:
-            response = fetch_backend_health(self._host, self._port, timeout=BACKEND_CONNECT_TIMEOUT_SECONDS)
+            response = fetch_backend_health(
+                self._host,
+                self._port,
+                timeout=BACKEND_CONNECT_TIMEOUT_SECONDS,
+                debug=self._debug,
+            )
         except Exception:
             return None
         if not isinstance(response, dict) or not bool(response.get("ok")):

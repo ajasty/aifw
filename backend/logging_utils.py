@@ -13,6 +13,12 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 3
 
 
+class FlushingRotatingFileHandler(RotatingFileHandler):
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        self.flush()
+
+
 def default_backend_log_path() -> Path:
     return get_app_paths().base_dir / DEFAULT_LOG_FILENAME
 
@@ -23,12 +29,16 @@ def configure_backend_logging(log_path: Path | None = None, *, level: int = logg
 
     logger = logging.getLogger(LOGGER_NAME)
     if getattr(logger, "_workspace_configured", False):
+        logger.setLevel(level)
+        for handler in logger.handlers:
+            handler.setLevel(level)
+            _flush_handler(handler)
         return path
 
     logger.setLevel(level)
     logger.propagate = False
 
-    handler = RotatingFileHandler(
+    handler = FlushingRotatingFileHandler(
         path,
         maxBytes=DEFAULT_MAX_BYTES,
         backupCount=DEFAULT_BACKUP_COUNT,
@@ -44,6 +54,13 @@ def configure_backend_logging(log_path: Path | None = None, *, level: int = logg
     logger.addHandler(handler)
     setattr(logger, "_workspace_configured", True)
     return path
+
+
+def flush_backend_logging(logger: logging.Logger | None = None) -> None:
+    target_logger = logger or logging.getLogger(LOGGER_NAME)
+    for current in _logger_chain(target_logger):
+        for handler in current.handlers:
+            _flush_handler(handler)
 
 
 def get_backend_logger(name: str | None = None) -> logging.Logger:
@@ -67,3 +84,22 @@ def log_web_request(
     if detail:
         parts.append(detail.strip())
     logger.info("web_request %s", " | ".join(part for part in parts if part))
+    flush_backend_logging(logger)
+
+
+def _logger_chain(logger: logging.Logger) -> list[logging.Logger]:
+    chain: list[logging.Logger] = []
+    current: logging.Logger | None = logger
+    while current is not None:
+        chain.append(current)
+        if not current.propagate:
+            break
+        current = current.parent
+    return chain
+
+
+def _flush_handler(handler: logging.Handler) -> None:
+    try:
+        handler.flush()
+    except Exception:
+        pass

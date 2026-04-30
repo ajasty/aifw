@@ -1,30 +1,105 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import tempfile
 import unittest
 
 from executors.agent_connector import (
+    AgentConnectorConfig,
     AgentConnectorStore,
+    AgentWorker,
     ConnectorAdminSettings,
     ConnectorAgentRecord,
     ConnectorAgentSeed,
     ManagementCommand,
     BackendAgentProvisionResult,
+    OllamaChatClient,
+    OllamaConnectorSettings,
     build_raise_hand_decision_messages,
     build_response_messages,
     execute_management_command,
     load_agent_connector_config,
+    _addressed_agent_reason,
+    _is_connector_management_artifact,
+    _looks_like_management_request,
     _management_authorizing_user_id,
+    _management_command_host_payload,
+    _management_request_text,
+    _message_has_explicit_agent_address,
+    _parse_host_management_command_payload,
     parse_management_command_payload,
     parse_management_command_from_request_text,
     parse_management_command,
     parse_raise_hand_decision,
     _should_consider_chat_message,
 )
+from executors.tool_support import ProviderFunctionTool
 
 
 class OllamaAgentConnectorTests(unittest.TestCase):
+    def test_addressed_agent_reason_matches_at_mentions_and_admin_alias(self) -> None:
+        admin_agent = ConnectorAgentRecord(
+            id=2,
+            login_name="agentadmin1",
+            display_name="Connector Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+            connector_admin=True,
+        )
+        lyrics_agent = ConnectorAgentRecord(
+            id=4,
+            login_name="lyrics",
+            display_name="Lyrics Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+            connector_admin=False,
+        )
+
+        self.assertIn(
+            "directly addressed",
+            _addressed_agent_reason({"content_markdown": "@Admin respond"}, agent=admin_agent),
+        )
+        self.assertIn(
+            "directly addressed",
+            _addressed_agent_reason({"content_markdown": "Admin: give me lyrics settings"}, agent=admin_agent),
+        )
+        self.assertIn(
+            "directly addressed",
+            _addressed_agent_reason({"content_markdown": "@lyrics what is your model?"}, agent=lyrics_agent),
+        )
+        self.assertIn(
+            "directly addressed",
+            _addressed_agent_reason({"content_markdown": "@lyrics @Admin compare notes"}, agent=admin_agent),
+        )
+        self.assertIn(
+            "directly addressed",
+            _addressed_agent_reason({"content_markdown": "!lyrics coheed and cambria"}, agent=lyrics_agent),
+        )
+        self.assertTrue(_message_has_explicit_agent_address({"content_markdown": "@other respond"}))
+        self.assertTrue(_message_has_explicit_agent_address({"content_markdown": "!invite lyrics"}))
+        self.assertEqual("", _addressed_agent_reason({"content_markdown": "!lyrics coheed"}, agent=admin_agent))
+        self.assertEqual("", _addressed_agent_reason({"content_markdown": "@other respond"}, agent=admin_agent))
+        self.assertEqual("", _addressed_agent_reason({"content_markdown": "@Admin respond"}, agent=lyrics_agent))
+
+    def test_addressed_chat_does_not_look_like_agent_management(self) -> None:
+        request_text = "directly addressed to Lyrics Agent\n@lyrics give me the full lyrics for that song."
+
+        self.assertFalse(_looks_like_management_request(request_text))
+        self.assertEqual("none", parse_management_command_from_request_text(request_text).action)
+
     def test_should_consider_chat_message_ignores_agent_authored_turns_by_default(self) -> None:
         self.assertFalse(
             _should_consider_chat_message(
@@ -107,6 +182,7 @@ class OllamaAgentConnectorTests(unittest.TestCase):
             database_path = root / "connector.sqlite3"
             config_path.write_text(
                 f"""
+debug: true
 backend:
   host: 127.0.0.9
   port: 9123
@@ -122,6 +198,7 @@ connector:
   password_env: RESEARCH_CONNECTOR_PASSWORD
   admin_agent_login: helper
   admin_user_ids: [100, 101]
+  heartbeat_interval_seconds: 3
 agents:
   - login_name: helper
     display_name: Helper
@@ -145,6 +222,7 @@ agents:
 
             self.assertEqual(config.backend.host, "127.0.0.9")
             self.assertEqual(config.backend.port, 9123)
+            self.assertTrue(config.debug)
             self.assertEqual(config.database_path, database_path)
             self.assertEqual(config.ollama.request_timeout_seconds, 45)
             self.assertEqual(config.ollama.temperature, 0.25)
@@ -153,6 +231,7 @@ agents:
             self.assertEqual(config.identity.password_env, "RESEARCH_CONNECTOR_PASSWORD")
             self.assertEqual(config.admin.admin_agent_login, "helper")
             self.assertEqual(config.admin.admin_user_ids, (100, 101))
+            self.assertEqual(config.heartbeat_interval_seconds, 3)
             self.assertEqual(len(config.agents), 2)
             self.assertEqual(config.agents[0].login_name, "helper")
             self.assertEqual(config.agents[0].password_env, "HELPER_AGENT_PASSWORD")
@@ -305,6 +384,19 @@ agents:
         self.assertEqual(verified.login_name, "helper")
         self.assertEqual(none.action, "none")
 
+    def test_management_command_host_payload_wraps_connector_tool(self) -> None:
+        command = parse_management_command_from_request_text("list the current agents you have")
+        payload = _management_command_host_payload(command)
+
+        self.assertEqual(
+            payload,
+            {
+                "host": "agent_connector",
+                "tool": "list_agents",
+                "arguments": {},
+            },
+        )
+
     def test_parse_management_command_payload_accepts_private_host_tool_shape(self) -> None:
         command = parse_management_command_payload(
             {
@@ -332,6 +424,162 @@ agents:
         self.assertEqual(command.owner_user_ids, (99,))
         self.assertEqual(ignored.action, "none")
 
+    def test_private_host_management_payload_requires_agent_connector_host(self) -> None:
+        command = _parse_host_management_command_payload(
+            {
+                "host": "agent_connector",
+                "tool": "create_agent",
+                "arguments": {"display_name": "Research", "model": "gpt-oss:120b"},
+            }
+        )
+        missing_host = _parse_host_management_command_payload(
+            {
+                "tool": "create_agent",
+                "arguments": {"display_name": "Research", "model": "gpt-oss:120b"},
+            }
+        )
+        generic_tool = _parse_host_management_command_payload(
+            {
+                "host": "agent_connector",
+                "tool": "web_image_search",
+                "arguments": {"query": "nebula"},
+            }
+        )
+
+        self.assertEqual(command.action, "create_agent")
+        self.assertEqual(missing_host.action, "none")
+        self.assertEqual(generic_tool.action, "none")
+
+    def test_worker_lets_admin_agent_extract_management_command(self) -> None:
+        class FakeOllama:
+            def __init__(self) -> None:
+                self.messages: list[list[dict[str, str]]] = []
+
+            def chat(
+                self,
+                *,
+                model: str,
+                messages: list[dict[str, str]],
+                temperature: float | None,
+                **_kwargs: object,
+            ) -> str:
+                del model, temperature
+                self.messages.append(messages)
+                return '{"action":"verify_agent","login_name":"helper"}'
+
+        class Runtime:
+            def __init__(self, store: AgentConnectorStore) -> None:
+                self.store = store
+                self.commands: list[ManagementCommand] = []
+
+            def execute_management_command(
+                self,
+                *,
+                acting_agent: ConnectorAgentRecord,
+                response_request: dict[str, object],
+                command: ManagementCommand,
+            ):
+                self.commands.append(command)
+                return execute_management_command(
+                    self.store,
+                    acting_agent=acting_agent,
+                    response_request=response_request,
+                    command=command,
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "agents.db")
+            store.initialize()
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="adminbot",
+                        display_name="Admin Bot",
+                        model="llama3.1:8b",
+                        connector_admin=True,
+                    ),
+                    ConnectorAgentSeed(
+                        login_name="helper",
+                        display_name="Helper",
+                        model="llama3.1:8b",
+                        owner_user_ids=(99,),
+                    ),
+                ]
+            )
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            admin_agent = store.get_agent_by_login("adminbot")
+            helper_agent = store.get_agent_by_login("helper")
+            assert admin_agent is not None
+            assert helper_agent is not None
+            fake_ollama = FakeOllama()
+            runtime = Runtime(store)
+            worker = AgentWorker(
+                agent=admin_agent,
+                config=AgentConnectorConfig(),
+                ollama=fake_ollama,
+                stop_event=threading.Event(),
+                manager=runtime,
+            )
+            helper_worker = AgentWorker(
+                agent=helper_agent,
+                config=AgentConnectorConfig(),
+                ollama=object(),
+                stop_event=threading.Event(),
+                manager=runtime,
+            )
+
+            natural = worker._maybe_handle_management_request(
+                snapshot={
+                    "messages": [
+                        {
+                            "id": 1,
+                            "role": "user",
+                            "user_id": 99,
+                            "content_markdown": "admin: create a new agent named Research using gpt-oss:120b",
+                        }
+                    ]
+                },
+                event_payload={},
+                response_request={"requested_by_user_id": 99, "cause_message_id": 1},
+            )
+            structured = worker._maybe_handle_management_request(
+                snapshot={"messages": []},
+                event_payload={},
+                response_request={
+                    "requested_by_user_id": 99,
+                    "host_payload_json": {
+                        "host": "agent_connector",
+                        "tool": "verify_agent",
+                        "arguments": {"login_name": "adminbot"},
+                    },
+                },
+            )
+            non_admin_structured = helper_worker._maybe_handle_management_request(
+                snapshot={"messages": []},
+                event_payload={},
+                response_request={
+                    "requested_by_user_id": 99,
+                    "host_payload_json": {
+                        "host": "agent_connector",
+                        "tool": "verify_agent",
+                        "arguments": {"login_name": "helper"},
+                    },
+                },
+            )
+
+            self.assertIsNone(non_admin_structured)
+            self.assertEqual([command.action for command in runtime.commands], ["verify_agent", "verify_agent"])
+            self.assertEqual(len(fake_ollama.messages), 1)
+            self.assertIn("Return JSON only", fake_ollama.messages[0][-1]["content"])
+            self.assertIsNotNone(natural)
+            self.assertIsNotNone(structured)
+            assert natural is not None
+            assert structured is not None
+            self.assertIn("Connector agent verified", natural)
+            self.assertIn("Connector agent verified", structured)
+
     def test_parse_management_command_from_request_text_handles_create_list_and_verify(self) -> None:
         create = parse_management_command_from_request_text(
             "create a new agent, named 'Research', using the model gpt-oss:120b"
@@ -344,14 +592,47 @@ agents:
         unquoted_named = parse_management_command_from_request_text(
             "instantiate a new agent named Researcher using the model gpt-oss:120b"
         )
+        details = parse_management_command_from_request_text(
+            "what are the settings for lyrics agent, specifically instructions, thinking, effort, etc"
+        )
+        admin_details = parse_management_command_from_request_text(
+            "admin: give me the settings for agent lyrics, including effort, reasoning, etc."
+        )
+        at_details = parse_management_command_from_request_text("@Admin give me lyrics settings")
+        on_details = parse_management_command_from_request_text("get me details on agent lyrics")
+        update_labeled = parse_management_command_from_request_text(
+            'update instructions login_name: consulting-agent instructions: "Use the thinking room first."'
+        )
+        update_natural = parse_management_command_from_request_text(
+            'set instructions for agent consulting-agent to "Use agent.address before answering."'
+        )
+        quoted_new_agent = parse_management_command_from_request_text(
+            'new agent, "lyrics", model qwen3:1.7b, instructions '
+            '"You are an agent tasked to search and display lyrics for the provided song titles."'
+        )
 
         self.assertEqual(create.action, "create_agent")
         self.assertEqual(create.login_name, "research")
         self.assertEqual(create.display_name, "Research")
         self.assertEqual(create.model, "gpt-oss:120b")
+        self.assertEqual(create.instructions, "")
         self.assertEqual(listed.action, "list_agents")
         self.assertEqual(verified.action, "verify_agent")
         self.assertEqual(verified.login_name, "research")
+        self.assertEqual(details.action, "verify_agent")
+        self.assertEqual(details.login_name, "lyrics")
+        self.assertEqual(admin_details.action, "verify_agent")
+        self.assertEqual(admin_details.login_name, "lyrics")
+        self.assertEqual(at_details.action, "verify_agent")
+        self.assertEqual(at_details.login_name, "lyrics")
+        self.assertEqual(on_details.action, "verify_agent")
+        self.assertEqual(on_details.login_name, "lyrics")
+        self.assertEqual(update_labeled.action, "update_instructions")
+        self.assertEqual(update_labeled.login_name, "consulting-agent")
+        self.assertEqual(update_labeled.instructions, "Use the thinking room first.")
+        self.assertEqual(update_natural.action, "update_instructions")
+        self.assertEqual(update_natural.login_name, "consulting-agent")
+        self.assertEqual(update_natural.instructions, "Use agent.address before answering.")
         self.assertEqual(instantiate.action, "create_agent")
         self.assertEqual(instantiate.login_name, "researcher")
         self.assertEqual(instantiate.model, "gpt-oss:120b")
@@ -359,6 +640,49 @@ agents:
         self.assertEqual(unquoted_named.login_name, "researcher")
         self.assertEqual(unquoted_named.display_name, "Researcher")
         self.assertEqual(unquoted_named.model, "gpt-oss:120b")
+        self.assertEqual(quoted_new_agent.action, "create_agent")
+        self.assertEqual(quoted_new_agent.login_name, "lyrics")
+        self.assertEqual(quoted_new_agent.display_name, "lyrics")
+        self.assertEqual(quoted_new_agent.model, "qwen3:1.7b")
+        self.assertEqual(
+            quoted_new_agent.instructions,
+            "You are an agent tasked to search and display lyrics for the provided song titles.",
+        )
+
+    def test_management_request_text_keeps_context_for_create_followup(self) -> None:
+        snapshot = {
+            "messages": [
+                {
+                    "id": 11,
+                    "role": "user",
+                    "content_markdown": (
+                        'new agent, "lyrics", model qwen3:1.7b, instructions '
+                        '"You are an agent tasked to search and display lyrics for the provided song titles."'
+                    ),
+                },
+                {
+                    "id": 12,
+                    "role": "assistant",
+                    "content_markdown": "Connector agent 'lyrics' was not found in this connector's database.",
+                },
+                {
+                    "id": 13,
+                    "role": "user",
+                    "content_markdown": "create one",
+                },
+            ]
+        }
+        request_text = _management_request_text(
+            snapshot=snapshot,
+            response_request={"cause_message_id": 13},
+        )
+        command = parse_management_command_from_request_text(request_text)
+
+        self.assertIn("new agent", request_text)
+        self.assertIn("create one", request_text)
+        self.assertEqual(command.action, "create_agent")
+        self.assertEqual(command.login_name, "lyrics")
+        self.assertEqual(command.model, "qwen3:1.7b")
 
     def test_management_authorizing_user_uses_cause_message_for_raise_hand(self) -> None:
         snapshot = {
@@ -383,7 +707,7 @@ agents:
             99,
         )
 
-    def test_execute_management_commands_enforces_connector_and_user_rights(self) -> None:
+    def test_execute_management_commands_require_connector_admin_agent(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = AgentConnectorStore(Path(temp_dir) / "connector.sqlite3")
             store.initialize()
@@ -444,7 +768,7 @@ agents:
                 response_request={"requested_by_user_id": 42},
                 command=ManagementCommand(action="create_agent", login_name="blocked2", model="llama3.1:8b"),
             )
-            allowed_update = execute_management_command(
+            denied_owner_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
                 response_request={"requested_by_user_id": 42},
@@ -454,10 +778,30 @@ agents:
                     instructions="New owner-approved instructions.",
                 ),
             )
-            allowed_flag_update = execute_management_command(
+            denied_owner_flag_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
                 response_request={"requested_by_user_id": 42},
+                command=ManagementCommand(
+                    action="update_agent_settings",
+                    login_name="helper",
+                    respond_to_agent_messages=True,
+                ),
+            )
+            admin_update = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
+                command=ManagementCommand(
+                    action="update_instructions",
+                    login_name="helper",
+                    instructions="Admin-approved instructions.",
+                ),
+            )
+            admin_flag_update = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
                 command=ManagementCommand(
                     action="update_agent_settings",
                     login_name="helper",
@@ -489,15 +833,20 @@ agents:
 
             self.assertFalse(denied_create.success)
             self.assertFalse(denied_unprivileged_admin_agent.success)
-            self.assertTrue(allowed_update.success)
-            self.assertEqual(store.get_agent_by_login("helper").instructions, "New owner-approved instructions.")
-            self.assertTrue(allowed_flag_update.success)
+            self.assertFalse(denied_owner_update.success)
+            self.assertFalse(denied_owner_flag_update.success)
+            self.assertTrue(admin_update.success)
+            self.assertEqual(store.get_agent_by_login("helper").instructions, "Admin-approved instructions.")
+            self.assertTrue(admin_flag_update.success)
             self.assertTrue(store.get_agent_by_login("helper").respond_to_agent_messages)
             self.assertFalse(denied_update.success)
             self.assertTrue(listed.success)
             self.assertIn("researcher", listed.message)
             self.assertTrue(verified.success)
             self.assertIn("Connector agent verified", verified.message)
+            self.assertIn("instructions: Research quietly.", verified.message)
+            self.assertIn("max_context_messages:", verified.message)
+            self.assertIn("reasoning/thinking/effort:", verified.message)
 
     def test_execute_create_agent_provisions_backend_login_before_persisting(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -636,11 +985,30 @@ agents:
                     "content_markdown": "Prior agent note.",
                     "content_structured_json": {"participant_name": "Agent One"},
                 },
+                {
+                    "role": "agent",
+                    "content_markdown": (
+                        "Lyrics Agent: I did not modify the connector. I could not extract a supported connector "
+                        "management command from that request, so no create/update/list/verify action was run."
+                    ),
+                    "content_structured_json": {"participant_name": "Lyrics Agent"},
+                },
             ],
         }
         event_payload = {
             "agent_speaking": {"squelch": 0.73},
             "agent_instruction": "Conversation squelch threshold: 0.73.",
+            "backend_tools": [
+                {
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters_json_schema": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {"path": {"type": "string"}},
+                    },
+                }
+            ],
         }
         latest_message = {"role": "user", "content_markdown": "What should we do next?"}
 
@@ -660,10 +1028,454 @@ agents:
         self.assertIn("Prefer concise answers.", decision_messages[0]["content"])
         self.assertIn("Conversation squelch threshold: 0.73.", decision_messages[0]["content"])
         self.assertIn("Squelch threshold: 0.73", decision_messages[-1]["content"])
+        self.assertIn("Ignore prior connector-management", response_messages[0]["content"])
+        self.assertIn("Follow your local agent instructions before writing a final chat message", response_messages[0]["content"])
+        self.assertIn("Tools available to this connector turn: web_search, web_fetch, read_file.", response_messages[0]["content"])
+        self.assertIn("Backend-advertised tools: read_file.", response_messages[0]["content"])
+        self.assertNotIn("no general tool access", response_messages[0]["content"])
         self.assertIn("Bill: What should we do next?", [item["content"] for item in decision_messages])
         self.assertIn("Agent One: Prior agent note.", [item["content"] for item in decision_messages])
+        self.assertNotIn(
+            "I did not modify the connector",
+            "\n".join(item["content"] for item in response_messages),
+        )
+        self.assertTrue(
+            _is_connector_management_artifact(
+                "Lyrics Agent: I did not modify the connector. I could not extract a supported connector management command."
+            )
+        )
         self.assertIn("please answer", response_messages[-1]["content"])
         self.assertIn("req-1", response_messages[-1]["content"])
+
+    def test_response_prompt_emphasizes_agent_address_when_available(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="consulting-agent",
+            display_name="Consulting Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="Use agent.address before answering.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={"messages": []},
+            event_payload={
+                "backend_tools": [
+                    {
+                        "name": "agent.address",
+                        "description": "Send a task to another room.",
+                        "parameters_json_schema": {"type": "object", "properties": {}},
+                    }
+                ]
+            },
+            response_request={"reason": "please answer"},
+        )
+
+        self.assertIn("call `agent.address` before writing a final answer", messages[0]["content"])
+        self.assertIn("Do not simulate the consultation in prose", messages[0]["content"])
+        self.assertIn("use the exact destination room", messages[0]["content"])
+        self.assertIn("never copy placeholder path text", messages[0]["content"])
+        self.assertIn("Always include target_agent", messages[0]["content"])
+        self.assertIn("target_agent=`@all`", messages[0]["content"])
+
+    def test_response_prompt_treats_agent_address_all_as_addressed_reply(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=2,
+            login_name="named-researcher",
+            display_name="Named Researcher",
+            password="",
+            password_env="",
+            model="gpt-oss:120b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={"messages": []},
+            event_payload={"backend_tools": []},
+            response_request={
+                "id": "agentaddr_5257_7",
+                "reason": "Addressed @all request from Consulting Agent.",
+            },
+        )
+
+        self.assertIn("you are one of the addressed agents", messages[0]["content"])
+        self.assertIn("Reply here with your focused contribution", messages[0]["content"])
+        self.assertIn("Do not call agent.address to reply", messages[0]["content"])
+
+    def test_ollama_chat_client_runs_local_web_tool_loop(self) -> None:
+        class FakeWebClient:
+            def __init__(self) -> None:
+                self.searches: list[tuple[str, int | None]] = []
+
+            def web_search(self, query: str, max_results: int | None = None) -> dict[str, object]:
+                self.searches.append((query, max_results))
+                return {
+                    "results": [
+                        {
+                            "title": "Coheed lyrics",
+                            "url": "https://example.test/coheed",
+                            "content": "Search result snippet.",
+                        }
+                    ]
+                }
+
+            def web_fetch(self, url: str) -> dict[str, object]:
+                return {"title": "Fetched", "content": url, "links": []}
+
+        class FakeClient(OllamaChatClient):
+            def __init__(self) -> None:
+                super().__init__(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0))
+                self.payloads: list[dict[str, object]] = []
+
+            def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del timeout
+                self.payloads.append(payload)
+                if len(self.payloads) == 1:
+                    return {
+                        "message": {
+                            "content": "",
+                            "thinking": "I should search before answering.",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "web_search",
+                                        "arguments": {"query": "coheed lyrics", "max_results": 3},
+                                    }
+                                }
+                            ],
+                        }
+                    }
+                return {"message": {"content": "I found a result."}}
+
+        client = FakeClient()
+        fake_web_client = FakeWebClient()
+        client._web_tool_client = fake_web_client
+        trace_events: list[dict[str, object]] = []
+
+        text = client.chat(
+            model="qwen3:1.7b",
+            messages=[{"role": "user", "content": "search the web for coheed lyrics"}],
+            temperature=None,
+            allow_local_web_tools=True,
+            trace_callback=trace_events.append,
+        )
+
+        self.assertEqual(text, "I found a result.")
+        self.assertEqual(fake_web_client.searches, [("coheed lyrics", 3)])
+        self.assertEqual([event["type"] for event in trace_events], ["thinking", "tool_call", "tool_result"])
+        self.assertEqual(trace_events[1]["tool_name"], "web_search")
+        self.assertIn("Coheed lyrics", str(trace_events[2]["result"]))
+        first_tools = [
+            tool["function"]["name"]
+            for tool in client.payloads[0]["tools"]
+            if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+        ]
+        self.assertIn("web_search", first_tools)
+        self.assertIn("web_fetch", first_tools)
+        self.assertEqual(client.payloads[0]["messages"][0]["role"], "system")
+        self.assertEqual(client.payloads[0]["messages"][1]["role"], "user")
+        self.assertTrue(
+            any(
+                isinstance(message, dict)
+                and message.get("role") == "tool"
+                and message.get("tool_name") == "web_search"
+                and "Coheed lyrics" in str(message.get("content") or "")
+                for message in client.payloads[1]["messages"]
+            )
+        )
+
+    def test_ollama_chat_client_routes_backend_tools(self) -> None:
+        class FakeClient(OllamaChatClient):
+            def __init__(self) -> None:
+                super().__init__(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0))
+                self.payloads: list[dict[str, object]] = []
+
+            def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del timeout
+                self.payloads.append(payload)
+                if len(self.payloads) == 1:
+                    return {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"README.md\"}",
+                                    }
+                                }
+                            ],
+                        }
+                    }
+                return {"message": {"content": "The file says hello."}}
+
+        backend_tool = ProviderFunctionTool(
+            name="read_file",
+            description="Read a file.",
+            parameters_json_schema={"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
+        )
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def callback(tool_name: str, arguments: dict[str, object]) -> str:
+            calls.append((tool_name, arguments))
+            return "hello from README"
+
+        client = FakeClient()
+        text = client.chat(
+            model="qwen3:1.7b",
+            messages=[{"role": "user", "content": "read README.md"}],
+            temperature=None,
+            backend_tools=[backend_tool],
+            backend_tool_callback=callback,
+            allow_local_web_tools=False,
+        )
+
+        self.assertEqual(text, "The file says hello.")
+        self.assertEqual(calls, [("read_file", {"path": "README.md"})])
+        first_tools = [
+            tool["function"]["name"]
+            for tool in client.payloads[0]["tools"]
+            if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+        ]
+        self.assertEqual(first_tools, ["read_file"])
+
+    def test_ollama_chat_client_accepts_action_json_for_backend_tool(self) -> None:
+        class FakeClient(OllamaChatClient):
+            def __init__(self) -> None:
+                super().__init__(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0))
+
+            def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del payload, timeout
+                if not calls:
+                    return {
+                        "message": {
+                            "content": (
+                                "{\"action\":\"agent_address\","
+                                "\"target_conversation\":\"top/Users/all/bill/thinking/Thinking room\","
+                                "\"target_agent\":\"@all\","
+                                "\"task\":\"Give one diagnostic suggestion.\","
+                                "\"timeout_seconds\":0}"
+                            )
+                        }
+                    }
+                return {"message": {"content": "Synthesized answer."}}
+
+        backend_tool = ProviderFunctionTool(
+            name="agent.address",
+            description="Send a task to another room.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["target_conversation", "target_agent", "task"],
+                "properties": {
+                    "target_conversation": {"type": "string"},
+                    "target_agent": {"type": "string"},
+                    "task": {"type": "string"},
+                    "timeout_seconds": {"type": "number"},
+                },
+            },
+        )
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def callback(tool_name: str, arguments: dict[str, object]) -> str:
+            calls.append((tool_name, arguments))
+            return "Thinking Helper: check receptor downregulation."
+
+        client = FakeClient()
+        text = client.chat(
+            model="qwen3:1.7b",
+            messages=[{"role": "user", "content": "consult the thinking room"}],
+            temperature=None,
+            backend_tools=[backend_tool],
+            backend_tool_callback=callback,
+            allow_local_web_tools=False,
+        )
+
+        self.assertEqual(text, "Synthesized answer.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "agent.address")
+        self.assertEqual(calls[0][1]["target_agent"], "@all")
+        self.assertEqual(calls[0][1]["timeout_seconds"], 0)
+
+    def test_agent_address_backend_tool_uses_backend_rpc(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "agent.address":
+                    return {"result": "consultation delivered"}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="consulting-agent",
+            display_name="Consulting Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=OllamaChatClient(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0)),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        result = worker._execute_backend_tool_request(
+            connection,
+            conversation_id=73,
+            tool_name="agent.address",
+            arguments={
+                "target_conversation": "top/Users/all/bill/thinking/Thinking room",
+                "target_agent": "@all",
+                "task": "Give one diagnostic suggestion.",
+                "timeout_seconds": 0,
+            },
+            request_message_id=999,
+        )
+
+        self.assertEqual(result, "consultation delivered")
+        self.assertEqual(len(connection.calls), 1)
+        method, params, _timeout = connection.calls[0]
+        self.assertEqual(method, "agent.address")
+        self.assertEqual(params["conversation_id"], 73)
+        self.assertEqual(params["target_agent"], "@all")
+        self.assertNotIn("tool_name", params)
+        self.assertNotIn("request_message_id", params)
+
+    def test_agent_address_backend_tool_defaults_missing_target_agent_to_all(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "agent.address":
+                    return {"result": "consultation delivered"}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="consulting-agent",
+            display_name="Consulting Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=OllamaChatClient(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0)),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        result = worker._execute_backend_tool_request(
+            connection,
+            conversation_id=73,
+            tool_name="agent.address",
+            arguments={
+                "target_conversation": "Thinking room",
+                "task": "Give one diagnostic suggestion.",
+                "timeout_seconds": 0,
+            },
+            request_message_id=999,
+        )
+
+        self.assertEqual(result, "consultation delivered")
+        _method, params, _timeout = connection.calls[0]
+        self.assertEqual(params["target_agent"], "@all")
+
+    def test_ollama_chat_client_does_not_duplicate_existing_tool_guidance(self) -> None:
+        class FakeClient(OllamaChatClient):
+            def __init__(self) -> None:
+                super().__init__(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0))
+                self.payloads: list[dict[str, object]] = []
+
+            def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del timeout
+                self.payloads.append(payload)
+                return {"message": {"content": "No tool needed."}}
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="lyrics",
+            display_name="Lyrics Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        backend_tool = {
+            "name": "read_file",
+            "description": "Read a file.",
+            "parameters_json_schema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {"path": {"type": "string"}},
+            },
+        }
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={"messages": []},
+            event_payload={"backend_tools": [backend_tool]},
+            response_request={"reason": "answer"},
+        )
+        client = FakeClient()
+        client.chat(
+            model="qwen3:1.7b",
+            messages=messages,
+            temperature=None,
+            backend_tools=[
+                ProviderFunctionTool(
+                    name="read_file",
+                    description="Read a file.",
+                    parameters_json_schema={
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {"path": {"type": "string"}},
+                    },
+                )
+            ],
+            backend_tool_callback=lambda _name, _arguments: "",
+            allow_local_web_tools=True,
+        )
+
+        payload_messages = client.payloads[0]["messages"]
+        system_messages = [
+            message
+            for message in payload_messages
+            if isinstance(message, dict) and message.get("role") == "system"
+        ]
+        system_text = "\n\n".join(str(message.get("content") or "") for message in system_messages)
+        self.assertEqual(len(system_messages), 1)
+        self.assertEqual(system_text.count("When a tool is needed"), 1)
+        self.assertIn("Tools available to this connector turn", system_text)
 
 
 if __name__ == "__main__":

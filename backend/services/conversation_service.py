@@ -1103,6 +1103,9 @@ class ConversationService:
                 "- Messages can identify either human or agent participants; use those participant labels instead of assuming all user turns are human.",
                 f"- You are currently responding as the agent '{active_agent_name}'.",
                 "- Use these participant labels to distinguish human input from prior agent-authored turns.",
+                "- Write only as the current agent. Do not emit transcript speaker labels or write a message as another participant.",
+                "- Creating, updating, listing, or verifying connector agents requires a real connector management action. If no tool result or connector receipt is present, say that no agent was created or changed.",
+                "- Do not invent connector-local agent records, backend user ids, credentials, database readback receipts, or messages from admin agents.",
             ]
         ).strip()
         base = base_instructions.strip()

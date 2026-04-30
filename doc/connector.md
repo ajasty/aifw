@@ -8,32 +8,33 @@ embedded devices that dial in to the main AIFW backend.
 Connectors use the same backend protocol version as UI clients, executors, and
 agent connectors. There is no separate connector-only protocol version.
 
-- Current protocol version: `16`
+- Current protocol version: `19`
 - Canonical constant:
   [`WORKSPACE_PROTOCOL_VERSION`](/home/bill/src/aifw/lib/workspace_protocol/version.py)
 - Protocol field: `protocol_version`
-- WebSocket query/header: `protocol_version=16` or
-  `X-Workspace-Protocol-Version: 16`
+- WebSocket query/header: `protocol_version=19` or
+  `X-Workspace-Protocol-Version: 19`
 
 HTTP connectors open a backend session with the shared version:
 
 ```json
-{"protocol_version": 16}
+{"protocol_version": 19}
 ```
 
 Authenticated connectors also include the shared version in `auth.login`:
 
 ```json
 {
-  "protocol_version": 16,
+  "protocol_version": 19,
   "login_name": "lab-device",
   "password": "secret"
 }
 ```
 
 The connector RPCs below (`connector.register`, `connector.heartbeat`,
-`connector.unregister`, and `connector.reply`) are part of backend protocol
-version `16`. If any connector request, response, or event shape changes, bump
+`connector.unregister`, and `connector.reply`) were introduced in backend
+protocol version `16` and remain part of the shared current protocol. If any
+connector request, response, or event shape changes, bump
 `WORKSPACE_PROTOCOL_VERSION` and update the backend protocol documentation in
 the same change.
 
@@ -81,10 +82,58 @@ for externally hosted agents:
 - It authenticates with a backend login.
 - It calls `agent_connector.register`.
 - It keeps the registration fresh with `agent_connector.heartbeat`.
+- For hosted role-agent workers, each connector heartbeat includes the currently
+  live `agent_login_names` roster. The backend refreshes only those role-agent
+  registrations; omitted agents age out after `agents.registration_timeout_seconds`
+  in `backend.yaml`. The heartbeat cadence is set with
+  `connector.heartbeat_interval_seconds` in `agent-connector.yaml`.
 - It receives backend events and replies through backend RPCs.
 
 A general remote connector should use the same basic direction, but expose
 workspace nodes and interface/file operations instead of hosted agent workers.
+
+## Role-Agent Connector Handoff
+
+Hosted role-agent workers receive normal room traffic through `chat.message`
+events only for conversations they are subscribed to or explicitly attending
+with `agent_conversation_membership.can_hear = true`. Workspace visibility is
+not enough to make a role-agent worker hear a room.
+
+Accepted response requests arrive as direct `agent.response_requested` events.
+Those events include:
+
+- `response_request`: the accepted request to answer.
+- `agent_speaking`: the current room speaking/squelch state.
+- `backend_tools`: backend-advertised tools available for that turn.
+
+The primary cross-conversation handoff tool for role agents is `agent.address`:
+
+```json
+{
+  "conversation_id": 73,
+  "target_conversation": "Thinking room",
+  "target_agent": "@all",
+  "task": "Give one focused diagnostic suggestion.",
+  "timeout_seconds": 60
+}
+```
+
+`target_agent = "@all"` is scoped to the destination conversation. The backend
+posts a visible agent-authored message in that room, selects registered
+role-agent attendees with `can_hear`, excludes the requester, creates one
+accepted response request per selected attendee, and returns the first replies
+or timeout records to the calling agent as tool output.
+
+Responder request ids for these handoffs start with `agentaddr_`. A responder
+must treat the request as addressed to itself and answer in the destination
+room with `agent.response.submit`; it should not call `agent.address` to route
+its answer back. The backend omits `agent.address` from `backend_tools` for
+these reply turns to avoid handoff loops.
+
+Role-agent connectors may stream diagnostic thinking/tool trace back with
+`agent.response.thinking`. The backend persists those records as `role = "tool"`
+messages with `content_structured_json.kind = "thinking_feedback"` linked to the
+response request.
 
 ## Connector Responsibilities
 

@@ -13,9 +13,9 @@ class JSONServerConnection(QObject):
     event_received = pyqtSignal(str, object)
     connection_lost = pyqtSignal(str)
 
-    def __init__(self, *, host: str, port: int, parent: QObject | None = None) -> None:
+    def __init__(self, *, host: str, port: int, parent: QObject | None = None, debug: bool = False) -> None:
         super().__init__(parent)
-        self._client = HTTPWorkspaceClientCore(host=host, port=port)
+        self._client = HTTPWorkspaceClientCore(host=host, port=port, debug=debug, debug_label="qt")
         self._reader_thread: threading.Thread | None = None
         self._closed = False
 

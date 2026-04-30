@@ -248,6 +248,25 @@ npm run dev
 Open the Vite URL and connect to the backend host and port, usually
 `127.0.0.1:8765`.
 
+## Run A Managed Local Stack
+
+For a local stack with the backend and agent connector under one supervisor:
+
+```bash
+python3 -m cli.server_manager config/server-manager.yaml
+```
+
+Preview the exact commands without starting anything:
+
+```bash
+python3 -m cli.server_manager --dry-run config/server-manager.yaml
+```
+
+The manager supports built-in service types for `json_server`,
+`agent_connector`, `directory_connector`, `discord_connector`, and `web`.
+Any service can also provide an explicit `command`. Child output is prefixed by
+service name, and Ctrl-C gracefully stops the whole stack.
+
 Provider notes:
 
 - OpenAI supports remote response threading, response retrieval, web search, and

@@ -7,7 +7,10 @@ import binascii
 from contextlib import suppress
 from dataclasses import asdict, replace
 from dataclasses import field
+from datetime import UTC, datetime
+import html
 import json
+import logging
 import mimetypes
 import os
 import queue
@@ -24,7 +27,7 @@ from aiohttp import WSMsgType, web
 
 from backend.auth import hash_password, normalize_login_name, reset_current_user, set_current_user
 from backend.container import BackendServices, build_backend_services
-from backend.logging_utils import configure_backend_logging, get_backend_logger
+from backend.logging_utils import configure_backend_logging, flush_backend_logging, get_backend_logger
 from backend.metrics import build_api_metrics_snapshot
 from backend.data.db import DatabaseConfig, utc_now
 from backend.data.repositories.change_event_repository import ChangeEventRepository
@@ -41,6 +44,7 @@ from executors.tool_support import (
     executor_tool_equivalent_names,
     preferred_tool_format_for_model,
     render_tool_format_guidance,
+    tool_to_canonical_payload,
 )
 from backend.llm_backends.base import (
     LLMProviderError,
@@ -58,6 +62,7 @@ from lib.workspace_protocol.contracts import WorkspaceBrowseEntry, WorkspaceBrow
 from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, ConversationSubscription, Message
 from backend.llm_backends.factory import ProviderConfig
 from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
+from backend.services.agent_address_service import ADDRESS_ALL_TARGET
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
 from backend.services.workspace_access import WorkspaceAccessPolicy
 from lib.workspace_protocol.version import (
@@ -66,7 +71,8 @@ from lib.workspace_protocol.version import (
     WORKSPACE_PROTOCOL_VERSION,
     protocol_version_payload,
 )
-from backend.config import load_workspace_backend_config
+from lib.workspace_transport.http_common import emit_transport_debug
+from backend.config import DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS, load_workspace_backend_config
 from backend.web_image_search import WebImageSearchClient, format_web_image_search_result
 from lib.connector_mounts import connector_id_from_login
 from lib.workspace_paths import get_app_paths
@@ -101,6 +107,7 @@ LOGGER = get_backend_logger("server")
 DEFAULT_TOOL_LEASE_SECONDS = 30
 REMOTE_TOOL_WAIT_TIMEOUT_SECONDS = 180.0
 CLIENT_SESSION_IDLE_SECONDS = 45.0
+AGENT_REGISTRATION_IDLE_SECONDS = DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS
 MAX_EVENT_POLL_SECONDS = 25.0
 VISIBILITY_CHANGED_EVENT = "workspace.visibility_changed"
 DIRECT_MEDIA_URL_RE = re.compile(
@@ -110,6 +117,15 @@ DIRECT_MEDIA_URL_RE = re.compile(
 IMAGE_CACHE_KEY_RE = re.compile(r"^[a-f0-9]{64}\.(?:gif|jpe?g|png|webp|avif)$", re.IGNORECASE)
 IMAGE_CACHE_MAX_STORE_BYTES = 16 * 1024 * 1024
 DEFAULT_AGENT_SQUELCH = 0.5
+ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS = 60.0
+AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS = frozenset(
+    {
+        "agent.hand_raised",
+        "agent.response_completed",
+        "agent.response_request.created",
+        "agent.response_request.updated",
+    }
+)
 CONNECTOR_NODE_PREFIX = "connector:"
 CONNECTOR_REQUEST_TIMEOUT_SECONDS = 30.0
 CONNECTOR_MOUNT_PARENT_PARAM_KEYS = (
@@ -140,6 +156,17 @@ _EXECUTOR_FUNCTION_TOOLS = (
 )
 _EXECUTOR_FUNCTION_TOOL_BY_NAME = {tool.name: tool for tool in _EXECUTOR_FUNCTION_TOOLS}
 _EMAIL_TOOL_NAMES = frozenset(EMAIL_TOOL_NAMES)
+
+
+def _configure_line_buffered_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(line_buffering=True, write_through=True)
+        except Exception:
+            pass
 
 
 @dataclass(slots=True)
@@ -214,6 +241,8 @@ class WorkspaceJSONServer:
         server_address: tuple[str, int],
         backend_services: BackendServices,
         managed_token: str | None = None,
+        debug_transport: bool = False,
+        agent_registration_timeout_seconds: float = AGENT_REGISTRATION_IDLE_SECONDS,
     ) -> None:
         self.server_address = (server_address[0], int(server_address[1]))
         self.backend = backend_services
@@ -221,6 +250,8 @@ class WorkspaceJSONServer:
         self._web_image_search_client = WebImageSearchClient()
         self._image_cache_dir = get_app_paths().base_dir / "image-cache"
         self._managed_token = (managed_token or "").strip() or None
+        self._debug_transport_enabled = bool(debug_transport)
+        self._agent_registration_timeout_seconds = max(1.0, float(agent_registration_timeout_seconds))
         self._server_id = uuid.uuid4().hex
         self._clients: dict[str, Callable[[dict[str, object]], None]] = {}
         self._clients_lock = threading.Lock()
@@ -310,6 +341,60 @@ class WorkspaceJSONServer:
                 subscription["node_id"] = qualify_node_id(subscription["node_id"], authority=self.node_authority)
             payload["subscription"] = subscription
         return payload
+
+    def _debug_transport(self, record: dict[str, object]) -> None:
+        if not self._debug_transport_enabled:
+            return
+        emit_transport_debug(
+            {
+                "label": "backend",
+                "role": "server",
+                "base_url": f"http://{self.server_address[0]}:{self.server_address[1]}",
+                **record,
+            }
+        )
+
+    def _debug_http_request(self, request: web.Request, payload: object | None = None) -> None:
+        if not self._debug_transport_enabled:
+            return
+        self._debug_transport(
+            {
+                "direction": "request",
+                "method": request.method,
+                "url": str(request.rel_url),
+                "client_id": self._extract_client_id_from_request(request),
+                "headers": dict(request.headers),
+                "payload": payload,
+            }
+        )
+
+    def _debug_http_response(
+        self,
+        request: web.Request,
+        payload: object | None,
+        *,
+        status: int = 200,
+        ok: bool = True,
+        elapsed_ms: int | None = None,
+    ) -> None:
+        if not self._debug_transport_enabled:
+            return
+        record: dict[str, object] = {
+            "direction": "response",
+            "method": request.method,
+            "url": str(request.rel_url),
+            "client_id": self._extract_client_id_from_request(request),
+            "status": status,
+            "ok": ok,
+            "payload": payload,
+        }
+        if elapsed_ms is not None:
+            record["elapsed_ms"] = elapsed_ms
+        self._debug_transport(record)
+
+    @staticmethod
+    def _debug_elapsed_ms(started: float) -> int:
+        return int((time.monotonic() - started) * 1000)
 
     def __enter__(self) -> WorkspaceJSONServer:
         return self
@@ -524,8 +609,10 @@ class WorkspaceJSONServer:
         return self._json_response({}, status=204)
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        del request
-        return self._json_response(self.health_payload())
+        self._debug_http_request(request)
+        payload = self.health_payload()
+        self._debug_http_response(request, payload)
+        return self._json_response(payload)
 
     async def _handle_image_cache_get(self, request: web.Request) -> web.StreamResponse:
         cache_key = str(request.match_info.get("cache_key") or "").strip()
@@ -545,28 +632,64 @@ class WorkspaceJSONServer:
         return response
 
     async def _handle_session_open(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
         try:
             payload = await self._decode_request_payload(request)
         except Exception as exc:
-            return self._error_response(str(exc), status=400)
+            response_payload = {"ok": False, "error": {"message": str(exc)}}
+            self._debug_http_request(request)
+            self._debug_http_response(
+                request,
+                response_payload,
+                status=400,
+                ok=False,
+                elapsed_ms=self._debug_elapsed_ms(started),
+            )
+            return self._json_response(response_payload, status=400)
+        self._debug_http_request(request, payload)
         try:
             self._require_matching_protocol_version(payload.get(PROTOCOL_VERSION_FIELD))
         except ValueError as exc:
-            return self._error_response(str(exc), status=426)
+            response_payload = {"ok": False, "error": {"message": str(exc)}}
+            self._debug_http_response(
+                request,
+                response_payload,
+                status=426,
+                ok=False,
+                elapsed_ms=self._debug_elapsed_ms(started),
+            )
+            return self._json_response(response_payload, status=426)
         client_id = self.open_client_session()
-        return self._json_response({"ok": True, "result": {"client_id": client_id, **protocol_version_payload()}})
+        response_payload = {"ok": True, "result": {"client_id": client_id, **protocol_version_payload()}}
+        self._debug_http_response(request, response_payload, elapsed_ms=self._debug_elapsed_ms(started))
+        return self._json_response(response_payload)
 
     async def _handle_session_close(self, request: web.Request) -> web.Response:
+        self._debug_http_request(request)
         client_id = self._extract_client_id_from_request(request)
         if not client_id:
-            return self._error_response("Missing X-Workspace-Client-ID header.", status=400)
+            response_payload = {"ok": False, "error": {"message": "Missing X-Workspace-Client-ID header."}}
+            self._debug_http_response(request, response_payload, status=400, ok=False)
+            return self._json_response(response_payload, status=400)
         self.close_client_session(client_id)
-        return self._json_response({"ok": True, "result": {}})
+        response_payload = {"ok": True, "result": {}}
+        self._debug_http_response(request, response_payload)
+        return self._json_response(response_payload)
 
     async def _handle_events(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
+        self._debug_http_request(request, dict(request.query))
         client_id = str(request.query.get("client_id") or "").strip()
         if not client_id:
-            return self._error_response("Missing client_id query parameter.", status=400)
+            response_payload = {"ok": False, "error": {"message": "Missing client_id query parameter."}}
+            self._debug_http_response(
+                request,
+                response_payload,
+                status=400,
+                ok=False,
+                elapsed_ms=self._debug_elapsed_ms(started),
+            )
+            return self._json_response(response_payload, status=400)
         timeout_text = str(request.query.get("timeout") or "1.0").strip()
         try:
             timeout = float(timeout_text)
@@ -575,13 +698,27 @@ class WorkspaceJSONServer:
         try:
             events = await asyncio.to_thread(self.poll_client_events, client_id, timeout_seconds=timeout)
         except LookupError as exc:
-            return self._error_response(str(exc), status=410)
-        return self._json_response({"ok": True, "events": events})
+            response_payload = {"ok": False, "error": {"message": str(exc)}}
+            self._debug_http_response(
+                request,
+                response_payload,
+                status=410,
+                ok=False,
+                elapsed_ms=self._debug_elapsed_ms(started),
+            )
+            return self._json_response(response_payload, status=410)
+        response_payload = {"ok": True, "events": events}
+        self._debug_http_response(request, response_payload, elapsed_ms=self._debug_elapsed_ms(started))
+        return self._json_response(response_payload)
 
     async def _handle_rpc(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
         request_id = None
+        request_logged = False
         try:
             payload = await self._decode_request_payload(request)
+            self._debug_http_request(request, payload)
+            request_logged = True
             request_id = payload.get("id")
             method = str(payload.get("method") or "").strip()
             client_id = self._extract_client_id_from_request(request)
@@ -590,12 +727,21 @@ class WorkspaceJSONServer:
             if client_id:
                 self.touch_client_session(client_id)
             result = await asyncio.to_thread(self.dispatch, client_id, payload)
-            return self._json_response({"type": "response", "id": request_id, "ok": True, "result": result})
+            response_payload = {"type": "response", "id": request_id, "ok": True, "result": result}
+            self._debug_http_response(request, response_payload, elapsed_ms=self._debug_elapsed_ms(started))
+            return self._json_response(response_payload)
         except Exception as exc:
-            return self._json_response(
-                {"type": "response", "id": request_id, "ok": False, "error": {"message": str(exc)}},
+            response_payload = {"type": "response", "id": request_id, "ok": False, "error": {"message": str(exc)}}
+            if not request_logged:
+                self._debug_http_request(request)
+            self._debug_http_response(
+                request,
+                response_payload,
                 status=400,
+                ok=False,
+                elapsed_ms=self._debug_elapsed_ms(started),
             )
+            return self._json_response(response_payload, status=400)
 
     async def _handle_websocket(self, request: web.Request) -> web.StreamResponse:
         try:
@@ -848,16 +994,25 @@ class WorkspaceJSONServer:
         data: dict[str, object],
         session: ClientSession | None,
     ) -> bool:
+        if event in AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS and not self._agent_response_request_event_visible_to_session(
+            data,
+            session,
+        ):
+            return False
         if event.startswith("tool.") or event.startswith("agent.") or event.startswith("chat."):
             conversation_id = self._event_conversation_id(data)
             if conversation_id is None:
                 return True
-            return self._session_can_access_conversation(session, conversation_id)
+            if not self._session_can_access_conversation(session, conversation_id):
+                return False
+            return self._agent_session_can_receive_conversation_event(session, conversation_id)
         if event not in {"workspace.changed", "conversation.changed"}:
             return True
         conversation_id = self._event_conversation_id(data)
         if conversation_id is not None:
-            return self._session_can_access_conversation(session, conversation_id)
+            if not self._session_can_access_conversation(session, conversation_id):
+                return False
+            return self._agent_session_can_receive_conversation_event(session, conversation_id)
         node_id = self._event_node_id(data)
         if node_id is not None:
             return self._session_can_access_node(session, node_id)
@@ -865,6 +1020,63 @@ class WorkspaceJSONServer:
         if project_id is not None:
             return self._session_can_access_project(session, project_id)
         return True
+
+    def _agent_session_can_receive_conversation_event(
+        self,
+        session: ClientSession | None,
+        conversation_id: int,
+    ) -> bool:
+        if session is None:
+            return True
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent":
+            return True
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            return False
+        node_id = int(conversation.tree_node_id)
+        subscription = self.backend.conversation_subscription_repository.get(
+            node_id=node_id,
+            user_id=user.id,
+        )
+        if subscription is not None and subscription.subscribed:
+            return True
+        return self.backend.agent_conversation_membership_repository.can_hear(
+            node_id=node_id,
+            user_id=user.id,
+        )
+
+    def _agent_response_request_event_visible_to_session(
+        self,
+        data: dict[str, object],
+        session: ClientSession | None,
+    ) -> bool:
+        if session is None:
+            return True
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent":
+            return True
+        response_request = data.get("response_request")
+        request_payload = response_request if isinstance(response_request, dict) else {}
+        target_user_id = _first_coerced_int(request_payload.get("target_user_id"), data.get("target_user_id"))
+        requested_by_user_id = _first_coerced_int(
+            request_payload.get("requested_by_user_id"),
+            data.get("requested_by_user_id"),
+        )
+        target_login_name = str(
+            request_payload.get("target_login_name")
+            or data.get("target_login_name")
+            or ""
+        ).strip()
+        if target_user_id is None and not target_login_name:
+            return True
+        if target_user_id is not None and target_user_id == user.id:
+            return True
+        if requested_by_user_id is not None and requested_by_user_id == user.id:
+            return True
+        if target_login_name and normalize_login_name(target_login_name) == normalize_login_name(user.login_name):
+            return True
+        return False
 
     @staticmethod
     def _event_conversation_id(data: dict[str, object]) -> int | None:
@@ -1521,6 +1733,10 @@ class WorkspaceJSONServer:
                 return self._agent_raise_hand(client_id, params)
             if method == "agent.response.submit":
                 return self._agent_response_submit(client_id, params)
+            if method == "agent.response.thinking":
+                return self._agent_response_thinking(client_id, params)
+            if method == "agent.address":
+                return self._agent_address(client_id, params)
             if method == "tool.create_request":
                 return self._tool_create_request(client_id, params)
             if method == "tool.get_request":
@@ -2313,6 +2529,7 @@ class WorkspaceJSONServer:
         )
         with self._agent_registrations_lock:
             self._agent_registrations[client_id] = registration
+        restored_memberships = self._agent_restored_conversation_memberships(registration)
         self.broadcast_event(
             "workspace.changed",
             {
@@ -2322,9 +2539,11 @@ class WorkspaceJSONServer:
             },
             persist=False,
         )
+        self._send_agent_subscription_replay(registration, restored_memberships)
         return {
             "client_id": client_id,
             "agent": serialize_agent_registration(registration),
+            "conversation_memberships": restored_memberships,
         }
 
     def _agent_unregister(self, client_id: str) -> dict[str, object]:
@@ -2410,16 +2629,52 @@ class WorkspaceJSONServer:
             registration = self._agent_connectors.get(client_id)
         if registration is None:
             raise PermissionError("Agent connector is not registered.")
-        updates: dict[str, object] = {"last_heartbeat_at": utc_now()}
+        timestamp = utc_now()
+        updates: dict[str, object] = {"last_heartbeat_at": timestamp}
         params = params or {}
+        agent_login_names_for_refresh: list[str] = []
         if "agent_login_names" in params:
-            updates["agent_login_names"] = _list_of_str(params.get("agent_login_names"))
+            agent_login_names_for_refresh = _list_of_str(params.get("agent_login_names"))
+            updates["agent_login_names"] = agent_login_names_for_refresh
         if "admin_agent_login" in params:
             updates["admin_agent_login"] = _optional_str(params.get("admin_agent_login")) or ""
         refreshed = replace(registration, **updates)
         with self._agent_connectors_lock:
             self._agent_connectors[client_id] = refreshed
-        return {"agent_connector": serialize_dataclass(refreshed)}
+        refreshed_agent_login_names = self._refresh_connector_agent_registrations(
+            agent_login_names_for_refresh,
+            timestamp=timestamp,
+        )
+        return {
+            "agent_connector": serialize_dataclass(refreshed),
+            "refreshed_agent_login_names": refreshed_agent_login_names,
+        }
+
+    def _refresh_connector_agent_registrations(
+        self,
+        agent_login_names: list[str],
+        *,
+        timestamp: str,
+    ) -> list[str]:
+        normalized_login_names = {
+            normalize_login_name(login_name)
+            for login_name in agent_login_names
+            if str(login_name or "").strip()
+        }
+        normalized_login_names.discard("")
+        if not normalized_login_names:
+            return []
+        refreshed_login_names: set[str] = set()
+        with self._agent_registrations_lock:
+            for client_id, registration in list(self._agent_registrations.items()):
+                if normalize_login_name(registration.login_name) not in normalized_login_names:
+                    continue
+                self._agent_registrations[client_id] = replace(
+                    registration,
+                    last_heartbeat_at=timestamp,
+                )
+                refreshed_login_names.add(registration.login_name)
+        return sorted(refreshed_login_names)
 
     def _agent_connector_provision_agent_login(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         registration = self._require_agent_connector_registration(client_id)
@@ -3222,7 +3477,7 @@ class WorkspaceJSONServer:
             cause_message_id=_optional_int(params.get("cause_message_id")),
             requested_by_client_id=client_id,
             reason=str(params.get("reason") or ""),
-            host_payload_json={},
+            host_payload_json=_host_payload_param(params),
             request_id=_optional_str(params.get("request_id")),
         )
         event_name = "agent.response_requested" if status == "accepted" else "agent.hand_raised"
@@ -3278,7 +3533,7 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {response_request.conversation_id} was not found")
-        text = _require_str(params, "text")
+        text = _decode_basic_html_entities(_require_str(params, "text"))
         structured = {
             "participant_kind": "agent",
             "participant_role": "agent",
@@ -3338,6 +3593,135 @@ class WorkspaceJSONServer:
             "message": serialize_dataclass(message),
         }
 
+    def _agent_response_thinking(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can submit agent thinking feedback.")
+        response_request = self._require_agent_response_request(params)
+        if response_request.target_user_id is not None and response_request.target_user_id != user.id:
+            raise PermissionError("This response request belongs to a different agent.")
+        if response_request.status not in {"accepted", "completed"}:
+            raise PermissionError(f"Response request {response_request.id} is not accepted.")
+        self._require_session_can_access_conversation(client_id, response_request.conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {response_request.conversation_id} was not found")
+        text = str(params.get("text") if "text" in params else params.get("delta") or "")
+        if not text.strip():
+            return {"message": None}
+        replace = _optional_bool(params.get("replace")) if "replace" in params else "text" in params
+        existing = self._find_agent_response_thinking_message(response_request)
+        previous = existing.content_markdown if existing is not None and not replace else ""
+        content = f"{previous}{text}" if previous else text
+        content = content.strip()
+        structured_json = {
+            "kind": "thinking_feedback",
+            "tool_name": "thinking",
+            "response_request_id": response_request.id,
+            "request_kind": response_request.request_kind,
+            "cause_request_id": response_request.cause_request_id,
+            "cause_message_id": response_request.cause_message_id,
+            "requested_by_client_id": response_request.requested_by_client_id,
+            "agent_user_id": user.id,
+            "agent_login_name": user.login_name,
+            "agent_display_name": user.display_name or user.login_name,
+        }
+        if existing is None:
+            message = self.backend.message_repository.create(
+                conversation_id=response_request.conversation_id,
+                role="tool",
+                content_markdown=content,
+                status="complete",
+                user_id=user.id,
+                content_structured_json=structured_json,
+            )
+        else:
+            message = self.backend.message_repository.update_content(existing.id, content, status="complete")
+            self.backend.message_repository.update_structured_json(message.id, structured_json)
+        self.backend.conversation_repository.touch(response_request.conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "thinking_feedback",
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request_id": response_request.id,
+                "message_id": message.id,
+            },
+        )
+        return {"message": serialize_dataclass(message)}
+
+    def _find_agent_response_thinking_message(self, response_request: AgentResponseRequest) -> Message | None:
+        for message in reversed(self.backend.message_repository.list_by_conversation(response_request.conversation_id)):
+            if message.role != "tool":
+                continue
+            structured = dict(message.content_structured_json or {})
+            if structured.get("kind") != "thinking_feedback":
+                continue
+            if str(structured.get("response_request_id") or "") == response_request.id:
+                return message
+        return None
+
+    def _agent_address(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        registration = self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can use agent.address.")
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        if not self._agent_can_hear_conversation(registration, conversation_id):
+            raise PermissionError("Agent is not present in this conversation.")
+        target_conversation = _optional_str(params.get("target_conversation")) or ""
+        target_agent = _optional_str(params.get("target_agent")) or ""
+        task_text = _optional_str(params.get("task")) or ""
+        if not target_conversation.strip():
+            raise ValueError("agent.address requires target_conversation.")
+        if not target_agent.strip():
+            raise ValueError("agent.address requires target_agent.")
+        if not task_text.strip():
+            raise ValueError("agent.address requires task.")
+        delivery = self.backend.agent_address_service.address(
+            source_conversation_id=conversation_id,
+            target_conversation_ref=target_conversation,
+            target_agent_ref=target_agent,
+            task_text=task_text,
+            caller_agent_name=user.display_name or user.login_name,
+            caller_agent_id=0,
+            caller_user_id=user.id,
+        )
+        target_conversation_record = self.backend.conversation_service.get_conversation(delivery.target_conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_addressed",
+                "conversation_id": delivery.target_conversation_id,
+                "node_id": target_conversation_record.tree_node_id if target_conversation_record is not None else None,
+                "message_id": delivery.message_id,
+            },
+        )
+        address_all_result = (
+            self._dispatch_and_collect_address_all_responses(
+                requested_by_client_id=client_id,
+                delivery=delivery,
+                timeout_seconds=_address_all_timeout_seconds(params.get("timeout_seconds")),
+                stop_requested=None,
+            )
+            if delivery.target_agent_name == ADDRESS_ALL_TARGET
+            else {}
+        )
+        result_text = self._format_agent_address_result(
+            delivery=delivery,
+            address_all_result=address_all_result,
+        )
+        return {
+            "result": result_text,
+            "delivery": serialize_dataclass(delivery),
+            "address_all_result": address_all_result,
+        }
+
     def _require_agent_registration(self, client_id: str) -> AgentRegistration:
         with self._agent_registrations_lock:
             registration = self._agent_registrations.get(client_id)
@@ -3354,7 +3738,25 @@ class WorkspaceJSONServer:
 
     def _list_agent_registrations(self) -> list[AgentRegistration]:
         with self._agent_registrations_lock:
+            self._prune_stale_agent_registrations_locked()
             return list(self._agent_registrations.values())
+
+    def _prune_stale_agent_registrations_locked(self) -> None:
+        now = datetime.now(tz=UTC)
+        stale_client_ids = [
+            client_id
+            for client_id, registration in self._agent_registrations.items()
+            if self._agent_registration_is_stale(registration, now=now)
+        ]
+        for client_id in stale_client_ids:
+            self._agent_registrations.pop(client_id, None)
+
+    def _agent_registration_is_stale(self, registration: AgentRegistration, *, now: datetime) -> bool:
+        last_heartbeat_at = _parse_utc_timestamp(registration.last_heartbeat_at or registration.registered_at)
+        if last_heartbeat_at is None:
+            return False
+        age_seconds = (now - last_heartbeat_at).total_seconds()
+        return age_seconds > self._agent_registration_timeout_seconds
 
     def _list_agent_registrations_for_snapshot(self, conversation_id: int) -> list[AgentRegistration]:
         registrations: list[AgentRegistration] = []
@@ -3386,6 +3788,80 @@ class WorkspaceJSONServer:
                 registration.client_id,
             ),
         )
+
+    def _agent_restored_conversation_memberships(self, registration: AgentRegistration) -> list[dict[str, object]]:
+        if registration.user_id is None:
+            return []
+        memberships = self.backend.agent_conversation_membership_repository.list_for_user(
+            registration.user_id,
+            can_hear_only=True,
+        )
+        if not memberships:
+            return []
+        subscriptions = self.backend.conversation_subscription_repository.list_for_user(
+            registration.user_id,
+            node_ids=set(memberships),
+        )
+        restored: list[dict[str, object]] = []
+        for node_id, membership in sorted(memberships.items()):
+            conversation = self.backend.conversation_repository.get_by_tree_node_id(node_id)
+            if conversation is None or conversation.archived:
+                continue
+            if not self._agent_registration_can_access_conversation(registration, conversation.id):
+                continue
+            payload = serialize_dataclass(membership)
+            payload["conversation_id"] = conversation.id
+            payload["subscription"] = self._serialize_subscription(subscriptions.get(node_id))
+            restored.append(payload)
+        return restored
+
+    def _send_agent_subscription_replay(
+        self,
+        registration: AgentRegistration,
+        restored_memberships: list[dict[str, object]],
+    ) -> None:
+        if registration.user_id is None:
+            return
+        for membership in restored_memberships:
+            subscription = membership.get("subscription")
+            if not isinstance(subscription, dict) or not bool(subscription.get("has_updates")):
+                continue
+            conversation_id = _optional_int(membership.get("conversation_id"))
+            if conversation_id is None:
+                continue
+            conversation = self.backend.conversation_repository.get(conversation_id)
+            if conversation is None:
+                continue
+            latest_message = self._latest_replayable_message(conversation_id)
+            if latest_message is None:
+                continue
+            speaking_context = self._agent_speaking_context_payload(registration, conversation_id)
+            self.send_event(
+                registration.client_id,
+                "chat.message",
+                {
+                    "conversation_id": conversation_id,
+                    "node_id": conversation.tree_node_id,
+                    "message": serialize_dataclass(latest_message),
+                    "reason": "subscription_replay",
+                    "subscription_update_available": True,
+                    "subscription": subscription,
+                    "agent_speaking": speaking_context,
+                    "agent_instruction": speaking_context["instruction"],
+                },
+            )
+
+    def _latest_replayable_message(self, conversation_id: int) -> Message | None:
+        for message in reversed(self.backend.message_repository.list_by_conversation(conversation_id)):
+            role = str(message.role or "").strip().lower()
+            if role in {"system", "tool", "developer"}:
+                continue
+            if str(message.status or "").strip().lower() != "complete":
+                continue
+            if not str(message.content_markdown or "").strip():
+                continue
+            return message
+        return None
 
     def _require_session_can_access_conversation(self, client_id: str, conversation_id: int) -> None:
         session = self._require_client_session(client_id)
@@ -3709,10 +4185,27 @@ class WorkspaceJSONServer:
                 **payload,
                 "agent_speaking": speaking_context,
                 "agent_instruction": speaking_context["instruction"],
+                "backend_tools": self._backend_tools_payload_for_role_agent(
+                    registration,
+                    request.conversation_id,
+                    latest_user_text=str(request.reason or ""),
+                    include_agent_address=not self._response_request_is_agent_address_reply(request),
+                ),
             }
             self.send_event(registration.client_id, "agent.response_requested", agent_payload)
             sent_client_ids.append(registration.client_id)
         return sent_client_ids
+
+    def _response_request_is_agent_address_reply(self, request: AgentResponseRequest) -> bool:
+        if str(request.id or "").startswith("agentaddr_"):
+            return True
+        if request.cause_message_id is None:
+            return False
+        message = self.backend.message_repository.get(request.cause_message_id)
+        if message is None:
+            return False
+        structured = dict(message.content_structured_json or {})
+        return str(structured.get("kind") or "").strip() in {"agent_address", "agent_address_all"}
 
     def _notify_agent_chat_message(
         self,
@@ -3741,6 +4234,11 @@ class WorkspaceJSONServer:
                 **payload,
                 "agent_speaking": speaking_context,
                 "agent_instruction": speaking_context["instruction"],
+                "backend_tools": self._backend_tools_payload_for_role_agent(
+                    registration,
+                    conversation_id,
+                    latest_user_text=message.content_markdown,
+                ),
             }
             self.send_event(registration.client_id, "chat.message", agent_payload)
 
@@ -3904,99 +4402,10 @@ class WorkspaceJSONServer:
         return f"http://{host}:{int(port)}/image-cache/{cache_key}"
 
     def _chat_send(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
-        conversation_id = _require_int(params, "conversation_id")
-        text = _require_str(params, "text")
-        invite_target = _parse_invite_command(text)
-        if invite_target is not None:
-            return self._chat_invite_agent(client_id, conversation_id, invite_target)
-        titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
-        prepared = self.backend.chat_session_service.prepare_send(conversation_id, text)
-        expose_web_image_search = self._should_expose_web_image_search(
-            instructions=prepared.instructions,
-            agent_name=prepared.active_agent.name,
-            latest_user_text=prepared.latest_user_text,
-        )
-        backend_tools = self._build_backend_function_tools(
-            conversation_id=conversation_id,
-            caller_agent_instance_id=prepared.active_agent_instance.id,
-            include_web_image_search=expose_web_image_search,
-        )
-        resolved_provider = resolve_provider_for_model(self._llm_provider, prepared.effective_config.model)
-        request = ProviderStreamRequest(
-            api_key=self.backend.settings_service.get_resolved_api_key(),
-            model=prepared.effective_config.model,
-            messages=prepared.request_messages,
-            latest_user_text=prepared.latest_user_text,
-            instructions=self._augment_instructions_with_backend_tools(
-                prepared.instructions,
-                backend_tools=backend_tools,
-                model=resolved_provider.model,
-            ),
-            tool_loop_context_messages=prepared.tool_loop_context_messages,
-            temperature=prepared.temperature,
-            context_window=prepared.effective_config.context_window,
-            reasoning_effort=prepared.reasoning_effort,
-            previous_response_id=prepared.previous_response_id,
-            conversation_id=conversation_id,
-            assistant_message_id=prepared.assistant_message.id,
-            allow_web_tools=not expose_web_image_search,
-            backend_tools=backend_tools,
-            backend_tool_callback=lambda tool_name, arguments, stop_requested=None: self._execute_backend_function_tool(
-                requested_by_client_id=client_id,
-                conversation_id=conversation_id,
-                caller_agent_instance_id=prepared.active_agent_instance.id,
-                assistant_message_id=prepared.assistant_message.id,
-                tool_name=tool_name,
-                arguments=arguments,
-                stop_requested=stop_requested,
-            ),
-        )
-        stream = ActiveStream(
-            stream_id=uuid.uuid4().hex,
-            client_id=client_id,
-            conversation_id=conversation_id,
-            agent_instance_id=prepared.active_agent_instance.id,
-            assistant_message_id=prepared.assistant_message.id,
-            stop_event=threading.Event(),
-            started_monotonic=time.monotonic(),
-            last_activity_monotonic=time.monotonic(),
-            auth_user=self._refresh_session_user(self._require_client_session(client_id)),
-        )
-        with self._streams_lock:
-            self._streams[stream.stream_id] = stream
-
-        self.broadcast_event(
-            "conversation.changed",
-            {
-                "reason": "chat_prepared",
-                "conversation_id": conversation_id,
-                "node_id": prepared.conversation.tree_node_id,
-                "assistant_message_id": prepared.assistant_message.id,
-                "user_message_id": prepared.user_message.id,
-            },
-        )
-        self._notify_agent_chat_message(
-            conversation_id=conversation_id,
-            message=prepared.user_message,
-            reason="user_message",
-        )
-
-        worker = threading.Thread(
-            target=self._run_chat_stream,
-            args=(stream, request, prepared.conversation.tree_node_id),
-            daemon=True,
-            name=f"workspace-chat-{stream.stream_id[:8]}",
-        )
-        worker.start()
-        return {
-            "stream_id": stream.stream_id,
-            "conversation_id": conversation_id,
-            "assistant_message_id": prepared.assistant_message.id,
-            "user_message_id": prepared.user_message.id,
-            "user_message": serialize_dataclass(prepared.user_message),
-            "assistant_message": serialize_dataclass(prepared.assistant_message),
-            "effective_config": serialize_effective_config(prepared.effective_config),
-        }
+        # Normal chat messages are append-only. Connector agents participate through
+        # conversation membership/subscription events instead of the old built-in
+        # active-agent streaming path.
+        return self._chat_append_message(client_id, params)
 
     def _chat_append_message(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -4763,12 +5172,15 @@ class WorkspaceJSONServer:
                 ProviderFunctionTool(
                     name="agent.address",
                     description=(
-                        "Send a task into another conversation for a specific agent participant there. "
+                        "Send a task into another conversation for a specific agent participant there, "
+                        "or use target_agent='@all' to ask all eligible agents in that room to reply once. "
                         "Use this when the human asks you to tell another chat's agent to do something. "
-                        "Provide the destination as a slash-separated workspace path like "
-                        "'Project / Category / Conversation' or as a numeric conversation id. "
+                        "Provide the destination as the exact conversation title or workspace path from your "
+                        "instructions, such as 'Thinking room', or as a numeric conversation id. "
+                        "Do not copy placeholder path words unless those are the actual room names. "
+                        "Always provide target_agent; use '@all' for thinking-room consultation. "
                         "Provide the target agent as an exact agent name when unique in that conversation, "
-                        "or as an exact label like 'Researcher [instance:12]'."
+                        "as an exact label like 'Researcher [instance:12]', or as '@all'."
                     ),
                     parameters_json_schema={
                         "type": "object",
@@ -4777,20 +5189,28 @@ class WorkspaceJSONServer:
                             "target_conversation": {
                                 "type": "string",
                                 "description": (
-                                    "Destination conversation path like 'Project / Category / Conversation' "
-                                    "or a numeric conversation id."
+                                    "Exact destination conversation title, workspace path, or numeric conversation id. "
+                                    "Use the concrete room named in your instructions, such as 'Thinking room'."
                                 ),
                             },
                             "target_agent": {
                                 "type": "string",
                                 "description": (
                                     "Exact agent name in that conversation when unique, or an exact label "
-                                    "like 'Researcher [instance:12]'."
+                                    "like 'Researcher [instance:12]'. Always provide this. Use '@all' to address "
+                                    "all eligible agents in the destination room, including thinking-room consultation."
                                 ),
                             },
                             "task": {
                                 "type": "string",
                                 "description": "The instruction to deliver to that agent in the destination conversation.",
+                            },
+                            "timeout_seconds": {
+                                "type": "number",
+                                "description": (
+                                    "For target_agent='@all', how long to wait for first replies before returning "
+                                    "the responses received so far. Defaults to 60 seconds."
+                                ),
                             },
                         },
                     },
@@ -4800,6 +5220,67 @@ class WorkspaceJSONServer:
             tools.append(WEB_IMAGE_SEARCH_TOOL)
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
         return tools
+
+    def _backend_tools_payload_for_role_agent(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+        *,
+        latest_user_text: str = "",
+        include_agent_address: bool = True,
+    ) -> list[dict[str, Any]]:
+        _ = (registration, latest_user_text)
+        tools: list[ProviderFunctionTool] = []
+        if include_agent_address and self._can_address_other_conversations(conversation_id):
+            tools.append(self._role_agent_address_tool_definition())
+        tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
+        return [tool_to_canonical_payload(tool) for tool in tools]
+
+    @staticmethod
+    def _role_agent_address_tool_definition() -> ProviderFunctionTool:
+        return ProviderFunctionTool(
+            name="agent.address",
+            description=(
+                "Send a task into another conversation for a specific agent participant there, "
+                "or use target_agent='@all' to ask all eligible role=agent attendees in that destination room to reply once. "
+                "Use this to consult a thinking room or tell another chat's agent to do something. "
+                "The @all target is scoped to the destination conversation, not all agents globally. "
+                "Use the concrete destination room from your instructions, such as 'Thinking room'. "
+                "Always provide target_agent; use '@all' for thinking-room consultation."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["target_conversation", "target_agent", "task"],
+                "properties": {
+                    "target_conversation": {
+                        "type": "string",
+                        "description": (
+                            "Exact destination conversation title, workspace path, or numeric conversation id. "
+                            "Use the concrete room named in your instructions, such as 'Thinking room'."
+                        ),
+                    },
+                    "target_agent": {
+                        "type": "string",
+                        "description": (
+                            "Exact agent name in that conversation when unique, an exact label, or '@all' "
+                            "for all eligible role=agent attendees in the destination conversation. "
+                            "Always provide this; for thinking-room consultation use '@all'."
+                        ),
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "The instruction to deliver in the destination conversation.",
+                    },
+                    "timeout_seconds": {
+                        "type": "number",
+                        "description": (
+                            "For target_agent='@all', how long to wait for first replies before returning "
+                            "the responses received so far. Defaults to 60 seconds."
+                        ),
+                    },
+                },
+            },
+        )
 
     @staticmethod
     def _should_expose_web_image_search(
@@ -4856,8 +5337,9 @@ class WorkspaceJSONServer:
             lines.extend(
                 [
                     "A cross-conversation agent handoff tool is available.",
-                    "Use `agent.address` when the human asks you to tell a named agent in a different conversation to do something.",
+                    "Use `agent.address` when the human asks you to tell another room or a named agent in a different conversation to do something.",
                     "Pass the destination chat as its workspace path or conversation id, and the target agent by exact name when unique.",
+                    "Use target_agent='@all' to ask all eligible agents in the destination room to reply there once.",
                 ]
             )
         if any(tool.name == "web_image_search" for tool in backend_tools):
@@ -5391,7 +5873,6 @@ class WorkspaceJSONServer:
                 task_text=task_text,
                 caller_agent_instance_id=caller_agent_instance_id,
             )
-            result_text = self._format_agent_address_result(delivery=delivery)
             target_conversation_record = self.backend.conversation_service.get_conversation(delivery.target_conversation_id)
             self.broadcast_event(
                 "conversation.changed",
@@ -5401,6 +5882,20 @@ class WorkspaceJSONServer:
                     "node_id": target_conversation_record.tree_node_id if target_conversation_record is not None else None,
                     "message_id": delivery.message_id,
                 },
+            )
+            address_all_result = (
+                self._dispatch_and_collect_address_all_responses(
+                    requested_by_client_id=requested_by_client_id,
+                    delivery=delivery,
+                    timeout_seconds=_address_all_timeout_seconds(arguments.get("timeout_seconds")),
+                    stop_requested=stop_requested,
+                )
+                if delivery.target_agent_name == ADDRESS_ALL_TARGET
+                else {}
+            )
+            result_text = self._format_agent_address_result(
+                delivery=delivery,
+                address_all_result=address_all_result,
             )
             self._persist_inline_tool_message(
                 conversation_id=conversation_id,
@@ -5422,6 +5917,7 @@ class WorkspaceJSONServer:
                     "delivered_message_id": delivery.message_id,
                     "task_text": delivery.text,
                     "status": delivery.status,
+                    "address_all_result": address_all_result,
                 },
             )
             return result_text
@@ -5444,6 +5940,201 @@ class WorkspaceJSONServer:
                 },
             )
             return error_text
+
+    def _dispatch_and_collect_address_all_responses(
+        self,
+        *,
+        requested_by_client_id: str,
+        delivery,
+        timeout_seconds: float,
+        stop_requested: Callable[[], bool] | None,
+    ) -> dict[str, object]:
+        attendees = self._address_all_registered_agent_attendees(
+            delivery=delivery,
+            requested_by_client_id=requested_by_client_id,
+        )
+        dispatched: list[dict[str, object]] = []
+        dispatch_errors: list[dict[str, object]] = []
+        for _registration, user in attendees:
+            request_id = f"agentaddr_{delivery.message_id}_{user.id}"
+            reason = "\n".join(
+                [
+                    f"Addressed @all request from {delivery.caller_agent_name}.",
+                    "Reply once in the thinking room with your focused contribution.",
+                    "",
+                    "Task:",
+                    delivery.text.strip(),
+                ]
+            ).strip()
+            try:
+                request = self._create_agent_response_request(
+                    conversation_id=delivery.target_conversation_id,
+                    target_user=user,
+                    request_kind="direct",
+                    status="accepted",
+                    cause_request_id=None,
+                    cause_message_id=delivery.message_id,
+                    requested_by_client_id=requested_by_client_id,
+                    reason=reason,
+                    host_payload_json={},
+                    request_id=request_id,
+                )
+                self._send_agent_response_request(request)
+                self._broadcast_address_all_response_request_created(request)
+            except Exception as exc:
+                dispatch_errors.append(
+                    {
+                        "target_user_id": user.id,
+                        "target_login_name": user.login_name,
+                        "target_display_name": user.display_name,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                )
+                continue
+            dispatched.append(
+                {
+                    "request_id": request.id,
+                    "target_user_id": user.id,
+                    "target_login_name": user.login_name,
+                    "target_display_name": user.display_name,
+                    "status": "dispatched",
+                }
+            )
+        collected = self._collect_address_all_response_requests(
+            dispatched=dispatched,
+            timeout_seconds=timeout_seconds,
+            stop_requested=stop_requested,
+        )
+        return {
+            "target_kind": "role_agent",
+            "timeout_seconds": timeout_seconds,
+            "dispatched": dispatched,
+            "dispatch_errors": dispatch_errors,
+            **collected,
+        }
+
+    def _address_all_registered_agent_attendees(
+        self,
+        *,
+        delivery,
+        requested_by_client_id: str,
+    ) -> list[tuple[AgentRegistration, User]]:
+        conversation = self.backend.conversation_service.get_conversation(delivery.target_conversation_id)
+        if conversation is None:
+            return []
+        memberships = self.backend.agent_conversation_membership_repository.list_by_node(
+            conversation.tree_node_id,
+            can_hear_only=True,
+        )
+        if not memberships:
+            return []
+        requesting_user_id = self._address_all_requesting_user_id(requested_by_client_id)
+        attendees: list[tuple[AgentRegistration, User]] = []
+        seen_user_ids: set[int] = set()
+        for registration in self._list_agent_registrations():
+            user_id = registration.user_id
+            if user_id is None or user_id in seen_user_ids:
+                continue
+            if requesting_user_id is not None and user_id == requesting_user_id:
+                continue
+            if user_id not in memberships:
+                continue
+            if not self._agent_registration_can_access_conversation(registration, delivery.target_conversation_id):
+                continue
+            user = self.backend.user_repository.get(user_id)
+            if user is None or user.disabled or user.role != "agent":
+                continue
+            attendees.append((registration, user))
+            seen_user_ids.add(user_id)
+        return sorted(
+            attendees,
+            key=lambda item: (
+                item[1].display_name.casefold(),
+                item[1].login_name.casefold(),
+                item[1].id,
+            ),
+        )
+
+    def _address_all_requesting_user_id(self, requested_by_client_id: str) -> int | None:
+        session = self._get_client_session(requested_by_client_id)
+        user = self._refresh_session_user(session) if session is not None else None
+        if user is None or user.role != "agent":
+            return None
+        return user.id
+
+    def _broadcast_address_all_response_request_created(self, request: AgentResponseRequest) -> None:
+        conversation = self.backend.conversation_service.get_conversation(request.conversation_id)
+        if conversation is None:
+            return
+        payload = {
+            "conversation_id": request.conversation_id,
+            "node_id": conversation.tree_node_id,
+            "response_request": serialize_agent_response_request(request),
+        }
+        self.broadcast_event("agent.response_request.created", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_response_request_created",
+                "conversation_id": request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request_id": request.id,
+                "target_user_id": request.target_user_id,
+            },
+        )
+
+    def _collect_address_all_response_requests(
+        self,
+        *,
+        dispatched: list[dict[str, object]],
+        timeout_seconds: float,
+        stop_requested: Callable[[], bool] | None,
+    ) -> dict[str, object]:
+        pending_by_id = {
+            str(item.get("request_id") or ""): item
+            for item in dispatched
+            if str(item.get("request_id") or "").strip()
+        }
+        responses: list[dict[str, object]] = []
+        finished: list[dict[str, object]] = []
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while pending_by_id:
+            if stop_requested and stop_requested():
+                break
+            now = time.monotonic()
+            for request_id, target in list(pending_by_id.items()):
+                request = self.backend.agent_response_request_repository.get(request_id)
+                if request is None:
+                    finished.append({**target, "status": "missing"})
+                    pending_by_id.pop(request_id, None)
+                    continue
+                if request.status == "completed" and request.response_message_id is not None:
+                    message = self.backend.message_repository.get(request.response_message_id)
+                    responses.append(
+                        {
+                            **target,
+                            "status": "completed",
+                            "response_message_id": request.response_message_id,
+                            "text": message.content_markdown if message is not None else "",
+                        }
+                    )
+                    pending_by_id.pop(request_id, None)
+                    continue
+                if request.status in {"cancelled", "declined", "expired"}:
+                    finished.append({**target, "status": request.status})
+                    pending_by_id.pop(request_id, None)
+            if not pending_by_id or now >= deadline:
+                break
+            time.sleep(min(0.25, max(0.0, deadline - now)))
+        timed_out = [{**target, "status": "timed_out"} for target in pending_by_id.values()]
+        return {
+            "responses": responses,
+            "finished_without_response": finished,
+            "timed_out": timed_out,
+            "completed": len(responses),
+            "requested": len(dispatched),
+        }
 
     def _resolve_agent_consult_target(
         self,
@@ -5495,7 +6186,77 @@ class WorkspaceJSONServer:
         return "\n".join(lines).strip()
 
     @staticmethod
-    def _format_agent_address_result(*, delivery) -> str:
+    def _format_agent_address_result(
+        *,
+        delivery,
+        address_all_result: dict[str, object] | None = None,
+    ) -> str:
+        address_all_result = address_all_result or {}
+        if delivery.target_agent_name == ADDRESS_ALL_TARGET:
+            responses = _list_of_mapping(address_all_result.get("responses"))
+            timed_out = _list_of_mapping(address_all_result.get("timed_out"))
+            dispatch_errors = _list_of_mapping(address_all_result.get("dispatch_errors"))
+            finished_without_response = _list_of_mapping(address_all_result.get("finished_without_response"))
+            requested = int(address_all_result.get("requested") or 0)
+            lines = [
+                f"Delivered @all task to {delivery.target_path_label}",
+                f"Conversation id: {delivery.target_conversation_id}",
+                f"Message id: {delivery.message_id}",
+                f"Registered role=agent attendees requested: {requested}",
+            ]
+            if responses:
+                lines.extend(
+                    [
+                        "",
+                        "Thinking room responses:",
+                    ]
+                )
+                for item in responses:
+                    name = str(item.get("target_display_name") or item.get("target_login_name") or "Agent")
+                    text = str(item.get("text") or "").strip() or "(empty response)"
+                    lines.extend(["", f"{name}:", text])
+            elif requested:
+                lines.extend(["", "No responses were received before the timeout."])
+            else:
+                lines.extend(["", "No registered role=agent attendees were available in that room."])
+            if timed_out:
+                lines.extend(
+                    [
+                        "",
+                        "Timed out:",
+                        *(
+                            f"- {item.get('target_display_name') or item.get('target_login_name') or 'Agent'}"
+                            for item in timed_out
+                        ),
+                    ]
+                )
+            if finished_without_response:
+                lines.extend(
+                    [
+                        "",
+                        "Finished without response:",
+                        *(
+                            f"- {item.get('target_display_name') or item.get('target_login_name') or 'Agent'} "
+                            f"({item.get('status')})"
+                            for item in finished_without_response
+                        ),
+                    ]
+                )
+            if dispatch_errors:
+                lines.extend(
+                    [
+                        "",
+                        "Dispatch errors:",
+                        *(
+                            f"- {item.get('target_display_name') or item.get('target_login_name') or 'Agent'}: "
+                            f"{item.get('error')}"
+                            for item in dispatch_errors
+                        ),
+                    ]
+                )
+            lines.extend(["", "Task:", delivery.text.strip()])
+            return "\n".join(lines).strip()
+
         status_line = (
             "Target agent is currently active in that conversation."
             if delivery.target_agent_is_active
@@ -6231,8 +6992,11 @@ def serve_json_server(
     managed_state_file: Path | None = None,
     sqlite_allow_all_logins: bool = False,
     no_auth: bool = False,
+    debug_transport: bool = False,
+    agent_registration_timeout_seconds: float = AGENT_REGISTRATION_IDLE_SECONDS,
 ) -> None:
-    resolved_log_path = configure_backend_logging(log_path)
+    _configure_line_buffered_stdio()
+    resolved_log_path = configure_backend_logging(log_path, level=logging.DEBUG if debug_transport else logging.INFO)
     LOGGER.info(
         "backend_starting host=%s port=%s provider=%s log=%s",
         host,
@@ -6240,6 +7004,7 @@ def serve_json_server(
         provider_config.provider if provider_config is not None else "openai",
         resolved_log_path,
     )
+    flush_backend_logging(LOGGER)
     backend = build_backend_services(
         database_path=database_path,
         database_config=database_config,
@@ -6247,7 +7012,13 @@ def serve_json_server(
         sqlite_allow_all_logins=sqlite_allow_all_logins,
         no_auth=no_auth,
     )
-    with WorkspaceJSONServer((host, port), backend, managed_token=managed_token) as server:
+    with WorkspaceJSONServer(
+        (host, port),
+        backend,
+        managed_token=managed_token,
+        debug_transport=debug_transport,
+        agent_registration_timeout_seconds=agent_registration_timeout_seconds,
+    ) as server:
         server.start_change_poller()
         server.start_tool_lease_poller()
         server.start_client_reaper()
@@ -6287,6 +7058,7 @@ def serve_json_server(
             backend.database.backend,
             backend.database.display_name,
         )
+        flush_backend_logging(LOGGER)
         server.serve_forever()
     if managed_state_file is not None:
         try:
@@ -6298,6 +7070,7 @@ def serve_json_server(
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_line_buffered_stdio()
     argv_list = list(argv) if argv is not None else sys.argv[1:]
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=Path, default=None)
@@ -6348,6 +7121,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude-request-timeout", type=float, default=loaded_config.provider.claude.request_timeout_seconds, help=f"Claude request timeout in seconds, default {loaded_config.provider.claude.request_timeout_seconds}")
     parser.add_argument("--claude-max-tool-rounds", type=int, default=loaded_config.provider.claude.max_tool_rounds, help=f"Maximum Claude tool rounds before failing, default {loaded_config.provider.claude.max_tool_rounds}")
     parser.add_argument("--claude-max-tokens", type=int, default=loaded_config.provider.claude.max_tokens, help=f"Claude max output tokens per request, default {loaded_config.provider.claude.max_tokens}")
+    parser.add_argument(
+        "--agent-registration-timeout",
+        type=float,
+        default=loaded_config.agents.registration_timeout_seconds,
+        help=(
+            "Seconds before an unrefreshed role=agent registration is treated as stale, "
+            f"default {loaded_config.agents.registration_timeout_seconds}"
+        ),
+    )
     parser.add_argument("--log-file", type=Path, default=loaded_config.logging.file, help="Optional backend log file path")
     parser.add_argument(
         "--sqlite-allow-all-logins",
@@ -6363,6 +7145,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--managed-token", default="", help=argparse.SUPPRESS)
     parser.add_argument("--managed-state-file", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print backend transport request/response debug records to stdout.",
+    )
     args = parser.parse_args(argv_list)
     database_config = None
     enabled_provider_names: list[str] = []
@@ -6422,13 +7209,17 @@ def main(argv: list[str] | None = None) -> int:
             managed_state_file=args.managed_state_file,
             sqlite_allow_all_logins=bool(args.sqlite_allow_all_logins),
             no_auth=bool(args.noauth),
+            debug_transport=bool(args.debug),
+            agent_registration_timeout_seconds=max(1.0, float(args.agent_registration_timeout)),
         )
     except KeyboardInterrupt:
         LOGGER.info("backend_stopped reason=keyboard_interrupt")
+        flush_backend_logging(LOGGER)
         return 130
     except Exception as exc:
         configure_backend_logging(args.log_file)
         LOGGER.exception("backend_failed error=%s", exc)
+        flush_backend_logging(LOGGER)
         print(f"Error: {exc}", file=sys.stderr, flush=True)
         return 1
     return 0
@@ -6503,6 +7294,16 @@ def _prefer_longer_text(current_text: str, candidate_text: str) -> str:
     current = current_text or ""
     candidate = candidate_text or ""
     return candidate if len(candidate) >= len(current) else current
+
+
+def _decode_basic_html_entities(text: str) -> str:
+    previous = str(text)
+    for _ in range(3):
+        current = html.unescape(previous)
+        if current == previous:
+            return current
+        previous = current
+    return previous
 
 
 def _classify_progress_phase(*, event_type: object, item: object | None = None, part: object | None = None) -> str:
@@ -6597,6 +7398,14 @@ def _coerce_int(value: object) -> int | None:
         return None
 
 
+def _first_coerced_int(*values: object) -> int | None:
+    for value in values:
+        parsed = _coerce_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _coerce_node_int(value: object) -> int | None:
     if isinstance(value, bool):
         return None
@@ -6653,6 +7462,19 @@ def _optional_str(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _parse_invite_command(value: object) -> str | None:
@@ -6883,6 +7705,21 @@ def _list_of_dict(value: object) -> list[dict[str, object]]:
             raise ValueError("Expected a list of objects.")
         result.append(dict(item))
     return result
+
+
+def _list_of_mapping(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value if isinstance(item, dict)]
+
+
+def _address_all_timeout_seconds(value: object) -> float:
+    parsed = _optional_float(value)
+    if parsed is None:
+        return ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS
+    if parsed != parsed:
+        return ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS
+    return max(0.0, min(300.0, parsed))
 
 
 def _connector_id_from_login(value: object) -> str:

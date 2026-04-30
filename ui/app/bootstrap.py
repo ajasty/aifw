@@ -46,7 +46,7 @@ class AppServices:
     api_metrics_service: RemoteAPIMetricsService
 
 
-def create_main_window(app: QApplication) -> MainWindow:
+def create_main_window(app: QApplication, *, debug: bool = False) -> MainWindow:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORGANIZATION_NAME)
 
@@ -64,10 +64,16 @@ def create_main_window(app: QApplication) -> MainWindow:
         workdir=workdir,
         config_path=config_path,
         managed_state_path=paths.base_dir / "backend-managed.json",
+        debug=debug,
     )
     try:
         process_manager.ensure_running()
-        connection = JSONServerConnection(host=backend_config.server.host, port=backend_config.server.port, parent=app)
+        connection = JSONServerConnection(
+            host=backend_config.server.host,
+            port=backend_config.server.port,
+            parent=app,
+            debug=debug,
+        )
         connection.connect_to_server()
         _ensure_authenticated_connection(connection, backend_config=backend_config, config_path=config_path)
         remote_backend_settings = RemoteBackendSettingsService(connection)

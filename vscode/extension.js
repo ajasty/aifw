@@ -1466,7 +1466,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
           if (match.index > last) {
             blocks.push(renderText(markdown.slice(last, match.index)));
           }
-          blocks.push("<pre><code>" + escapeHtml(match[2]) + "</code></pre>");
+          blocks.push("<pre><code>" + escapeHtml(decodeHtmlEntities(match[2])) + "</code></pre>");
           last = fence.lastIndex;
         }
         if (last < markdown.length) {
@@ -1481,7 +1481,7 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
           .map((part) => part.trim())
           .filter(Boolean);
         return paragraphs.map((part) => {
-          const safe = escapeHtml(part).replace(/\n/g, "<br>");
+          const safe = escapeHtml(decodeHtmlEntities(part)).replace(/\n/g, "<br>");
           return "<p>" + renderInlineCode(safe) + "</p>";
         }).join("");
       }
@@ -1490,6 +1490,26 @@ function getWebviewHtml(webview, initialConfig, initialExecutorStatus) {
         const tick = String.fromCharCode(96);
         const inlineCode = new RegExp(tick + "([^" + tick + "]+)" + tick, "g");
         return safeHtml.replace(inlineCode, "<code>$1</code>");
+      }
+
+      function decodeHtmlEntities(text) {
+        let previous = String(text);
+        for (let index = 0; index < 3; index += 1) {
+          const current = previous
+            .replace(/&nbsp;/g, " ")
+            .replace(/&amp;/g, "&")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/&#x27;/gi, "'")
+            .replace(/&#39;/g, "'");
+          if (current === previous) {
+            return current;
+          }
+          previous = current;
+        }
+        return previous;
       }
 
       function closeTransport(closeRemoteSession) {

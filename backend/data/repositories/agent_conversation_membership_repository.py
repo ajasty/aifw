@@ -28,6 +28,23 @@ class AgentConversationMembershipRepository:
             ).fetchall()
         return {int(row["user_id"]): self._row_to_membership(row) for row in rows}
 
+    def list_for_user(self, user_id: int, *, can_hear_only: bool = False) -> dict[int, AgentConversationMembership]:
+        params: list[object] = [int(user_id)]
+        hear_clause = ""
+        if can_hear_only:
+            hear_clause = " AND can_hear = 1"
+        with self._database.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT *
+                FROM agent_conversation_memberships
+                WHERE user_id = ?{hear_clause}
+                ORDER BY node_id ASC
+                """,
+                params,
+            ).fetchall()
+        return {int(row["node_id"]): self._row_to_membership(row) for row in rows}
+
     def get(self, *, node_id: int, user_id: int) -> AgentConversationMembership | None:
         with self._database.connection() as conn:
             row = conn.execute(

@@ -127,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `16`
+- Current protocol version: `19`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -146,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=16`
+- `ws://127.0.0.1:8765/ws?protocol_version=19`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -174,13 +174,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":16}
+{"protocol_version":19}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":16}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":19}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -191,7 +191,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 16,
+    "protocol_version": 19,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -212,11 +212,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=16` implicitly creates a client session, and the first text
+`/ws?protocol_version=19` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":16}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":19}}
 ```
 
 Important behavior:
@@ -259,13 +259,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `16`
+Current connector protocol version: `19`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 16}` or connect to
-   `/ws?protocol_version=16`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 16`.
+1. Open a session with `{"protocol_version": 19}` or connect to
+   `/ws?protocol_version=19`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 19`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -764,6 +764,71 @@ Notes:
 - it is only meaningful for providers that support remote thread continuation
 - Ollama-backed conversations generally leave it `null`
 
+### `AgentRegistration`
+
+Live registration for a connected role=`agent` worker session.
+
+```json
+{
+  "client_id": "agent-client-id",
+  "user_id": 12,
+  "login_name": "consulting-agent",
+  "display_name": "Consulting Agent",
+  "can_speak": true,
+  "squelch": 0.5,
+  "supported_response_modes": ["text"],
+  "registered_at": "...",
+  "last_heartbeat_at": "..."
+}
+```
+
+### `AgentConnectorRegistration`
+
+Live registration for a connector process that hosts one or more role-agent
+workers.
+
+```json
+{
+  "client_id": "connector-client-id",
+  "user_id": 20,
+  "login_name": "research-connector",
+  "display_name": "Research Connector",
+  "name": "Research Connector",
+  "admin_agent_login": "agentadmin1",
+  "agent_login_names": ["agentadmin1", "consulting-agent"],
+  "registered_at": "...",
+  "last_heartbeat_at": "..."
+}
+```
+
+### `AgentResponseRequest`
+
+Durable request for a role-agent account to answer in a conversation.
+
+```json
+{
+  "id": "agentreq_...",
+  "conversation_id": 100,
+  "target_user_id": 12,
+  "target_login_name": "consulting-agent",
+  "target_display_name": "Consulting Agent",
+  "request_kind": "direct",
+  "status": "accepted",
+  "cause_request_id": null,
+  "cause_message_id": 240,
+  "requested_by_user_id": 1,
+  "requested_by_client_id": "client-id",
+  "response_message_id": null,
+  "reason": "Please answer.",
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+`request_kind` is one of `direct`, `raise_hand`, `default_invite`, or `system`.
+`status` is one of `pending`, `accepted`, `declined`, `completed`, `expired`, or
+`cancelled`.
+
 ### `Message`
 
 ```json
@@ -793,6 +858,7 @@ Notes:
 
 - `system`
 - `user`
+- `agent`
 - `assistant`
 - `tool`
 
@@ -804,7 +870,8 @@ Notes:
 
 Tool-role messages can also carry backend diagnostics. When
 `content_structured_json.kind = "thinking_feedback"`, the message contains
-provider-supplied thinking feedback for the linked assistant turn:
+provider- or connector-supplied thinking feedback for the linked assistant turn
+or role-agent response request:
 
 ```json
 {
@@ -814,6 +881,7 @@ provider-supplied thinking feedback for the linked assistant turn:
     "kind": "thinking_feedback",
     "tool_name": "thinking",
     "assistant_message_id": 201,
+    "response_request_id": "agentreq_...",
     "requested_by_client_id": "client-id"
   }
 }
@@ -1093,14 +1161,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":16}
+{"protocol_version":19}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 16,
+  "protocol_version": 19,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1139,7 +1207,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 16,
+  "protocol_version": 19,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1149,7 +1217,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 16,
+  "protocol_version": 19,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1440,6 +1508,199 @@ Result:
 {
   "request_id": "req-123",
   "accepted": true
+}
+```
+
+### `agent_connector.register`
+
+Registers the current authenticated session as an agent connector host. This is
+the aggregate controller for one or more hosted role=`agent` worker sessions.
+The session must be logged in as an `agent_connector` or `admin` account.
+
+Params:
+
+```json
+{
+  "name": "Research Agent Connector",
+  "admin_agent_login": "agentadmin1",
+  "agent_login_names": ["agentadmin1", "consulting-agent", "named-researcher"]
+}
+```
+
+Result:
+
+```json
+{
+  "client_id": "connector-client-id",
+  "agent_connector": AgentConnectorRegistration
+}
+```
+
+### `agent_connector.heartbeat`
+
+Refreshes agent-connector liveness and may publish the current hosted
+role-agent roster.
+
+Params:
+
+```json
+{
+  "admin_agent_login": "agentadmin1",
+  "agent_login_names": ["agentadmin1", "consulting-agent", "named-researcher"]
+}
+```
+
+When `agent_login_names` is present, the backend refreshes only live role-agent
+registrations whose login names are in the list. Hosted agents omitted from the
+list naturally age out after `agents.registration_timeout_seconds` from
+`backend.yaml`.
+
+Result:
+
+```json
+{
+  "agent_connector": AgentConnectorRegistration,
+  "refreshed_agent_login_names": ["consulting-agent", "named-researcher"]
+}
+```
+
+### `agent_connector.unregister`
+
+Removes the live agent-connector registration for the current session.
+
+Result:
+
+```json
+{
+  "client_id": "connector-client-id",
+  "unregistered": true
+}
+```
+
+### `agent.register`
+
+Registers the current authenticated role=`agent` session as a live connector
+agent worker.
+
+Params:
+
+```json
+{
+  "display_name": "Consulting Agent",
+  "supported_response_modes": ["text"]
+}
+```
+
+Result:
+
+```json
+{
+  "client_id": "agent-client-id",
+  "agent": AgentRegistration,
+  "conversation_memberships": [
+    {
+      "node_id": 25,
+      "user_id": 12,
+      "can_hear": true,
+      "can_speak": true,
+      "squelch": 0.5,
+      "conversation_id": 100,
+      "subscription": ConversationSubscription
+    }
+  ]
+}
+```
+
+Restored memberships are persisted conversation attendance rows for that agent.
+If one has unread subscription updates, the backend enqueues a `chat.message`
+event with `reason = "subscription_replay"`.
+
+### `agent.heartbeat`
+
+Refreshes liveness for one role=`agent` worker session. Agent connectors that
+send aggregate `agent_connector.heartbeat` with `agent_login_names` do not need
+separate worker heartbeats.
+
+Result:
+
+```json
+{"agent": AgentRegistration}
+```
+
+### `agent.raise_hand`
+
+Called by a registered role=`agent` session after it receives an unsolicited
+`chat.message` event and decides its answer would be useful.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "reason": "I can answer this.",
+  "cause_message_id": 240,
+  "cause_request_id": null
+}
+```
+
+If the agent already has speaking permission in the conversation, the response
+request is created with `status = "accepted"` and the backend immediately sends
+`agent.response_requested` back to that agent. Otherwise the request remains
+pending for moderation.
+
+Result:
+
+```json
+{"response_request": AgentResponseRequest}
+```
+
+### `agent.response.thinking`
+
+Adds or replaces thinking/trace feedback for an accepted role-agent response
+request. Registered role=`agent` sessions may call this while processing
+`agent.response_requested`.
+
+Params:
+
+```json
+{
+  "response_request_id": "agentreq_...",
+  "delta": "**Thinking**\n\n...",
+  "replace": false
+}
+```
+
+Result:
+
+```json
+{"message": Message}
+```
+
+The backend persists the trace as a `role = "tool"` message with
+`content_structured_json.kind = "thinking_feedback"` and
+`response_request_id` set to the linked request. It also broadcasts
+`conversation.changed` with `reason = "thinking_feedback"`.
+
+### `agent.response.submit`
+
+Completes an accepted role-agent response request by appending a normal visible
+`role = "agent"` message in that request's conversation.
+
+Params:
+
+```json
+{
+  "response_request_id": "agentreq_...",
+  "text": "Focused answer."
+}
+```
+
+Result:
+
+```json
+{
+  "message": Message,
+  "response_request": AgentResponseRequest
 }
 ```
 
@@ -2791,8 +3052,10 @@ Result:
 ### `agents.address`
 
 Deliver an agent-authored task message into another conversation for a specific
-agent participant there. This persists a visible message in the destination
-conversation and returns structured delivery metadata.
+agent participant there, or use `target_agent_ref = "@all"` to address all
+eligible role-agent attendees in the destination room. This persists a visible
+message in the destination conversation and returns structured delivery
+metadata.
 
 Params:
 
@@ -2807,7 +3070,8 @@ Params:
 ```
 
 `caller_agent_instance_id` is optional. `target_conversation_ref` may be
-replaced with `target_conversation_id`.
+replaced with `target_conversation_id`. `target_agent_ref = "@all"` is scoped to
+the destination conversation. It does not mean every registered agent globally.
 
 Result:
 
@@ -2832,6 +3096,74 @@ Result:
   }
 }
 ```
+
+When `target_agent_ref = "@all"`, `delivery.target_agent_name` is `"@all"`,
+`target_agent_id` and `target_agent_instance_id` are `0`, and the destination
+message has `content_structured_json.kind = "agent_address_all"`.
+
+### `agent.address`
+
+Role=`agent` connector clients use this backend RPC/tool to perform the same
+visible cross-conversation handoff from an accepted `agent.response_requested`
+turn.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "target_conversation": "Thinking room",
+  "target_agent": "@all",
+  "task": "Give one focused diagnostic suggestion.",
+  "timeout_seconds": 60
+}
+```
+
+`target_conversation` may be an exact conversation title, a slash-separated
+workspace path, or a numeric conversation id. `target_agent` is required. Use an
+exact agent name/label for one target, or `"@all"` for all eligible role-agent
+attendees in the destination room.
+
+Result:
+
+```json
+{
+  "result": "Delivered @all task to top / Users / all / bill / thinking / Thinking room\n...",
+  "delivery": AgentAddressResult,
+  "address_all_result": {
+    "target_kind": "role_agent",
+    "timeout_seconds": 60,
+    "requested": 1,
+    "completed": 1,
+    "responses": [
+      {
+        "request_id": "agentaddr_845_12",
+        "target_user_id": 12,
+        "target_login_name": "researcher",
+        "target_display_name": "Researcher",
+        "status": "completed",
+        "response_message_id": 846,
+        "text": "Focused contribution."
+      }
+    ],
+    "timed_out": [],
+    "finished_without_response": [],
+    "dispatch_errors": []
+  }
+}
+```
+
+For `@all`, the backend posts one visible `role = "agent"` handoff message in
+the target room, creates one accepted response request per eligible attendee, and
+waits up to `timeout_seconds` for the first submitted replies. Eligible
+attendees are registered role=`agent` users with `can_hear` membership in the
+destination conversation; the requesting role-agent user is excluded.
+
+Address reply request ids are prefixed with `agentaddr_`. Target agents should
+treat these requests as addressed to them and submit a normal
+`agent.response.submit` reply in the destination room. The backend does not
+advertise `agent.address` back to these reply turns, so responders should not
+route their answer back to the source room.
 
 ### `conversation.export_markdown`
 
@@ -2938,34 +3270,32 @@ Behavior:
 
 - auto-titles the conversation from the first user message when enabled
 - persists the user message immediately
-- creates a pending assistant message immediately
-- starts OpenAI streaming in the backend
+- broadcasts the user message to subscribed/invited connector agents
+- does not create a backend assistant message or start a provider stream
 
 Immediate result:
 
 ```json
 {
-  "stream_id": "stream-uuid",
   "conversation_id": 100,
-  "assistant_message_id": 201,
   "user_message_id": 200,
-  "user_message": Message,
-  "assistant_message": Message,
-  "effective_config": EffectiveConversationConfig
+  "user_message": Message
 }
 ```
 
-Followed by async events described below.
-
 Broadcasts to all clients:
 
-- `conversation.changed` with `reason = "chat_prepared"`
-- `conversation.changed` with `reason = "stream_delta"` during streaming
-- `conversation.changed` with `reason = "thinking_feedback"` when provider-supplied thinking feedback is stored
-- `conversation.changed` with `reason = "chat_completed"`, `chat_cancelled`, or `chat_failed`
+- `conversation.changed` with `reason = "message_appended"`
 
-Backend chat commands are intercepted before message persistence. For protocol
-version 16, both `chat.send` and `chat.append_message` accept:
+Invited connector agents receive `chat.message` events for subscribed
+conversations and may respond through the `agent.raise_hand` /
+`agent.response.submit` flow. These events include `backend_tools`, the
+backend-advertised conversation-scoped tools that the connector agent may
+combine with its own local tools. Clients that need an explicit backend-managed
+agent response should call `chat.respond_as_agent`.
+
+Backend chat commands are intercepted before message persistence. As of protocol
+version 17, both `chat.send` and `chat.append_message` accept:
 
 ```text
 !invite <botname>
@@ -3002,6 +3332,18 @@ Successful command result:
 Invite command failures are normal request errors, so only the requesting client
 receives them.
 
+When a role=`agent` client reconnects and calls `agent.register`, the response
+includes `conversation_memberships` for persisted channel memberships that are
+still visible to that agent. Each item includes the membership fields, the
+`conversation_id`, and the current `subscription` payload when present. If a
+restored subscription has unread updates, the backend also enqueues a
+`chat.message` event to that agent with `reason = "subscription_replay"` and the
+latest replayable chat message.
+
+When an accepted response request is delivered to a role=`agent` connector
+client, the `agent.response_requested` event also includes `backend_tools` with
+the same backend-advertised tool schema shape.
+
 ### `chat.respond_as_agent`
 
 Manually trigger the next assistant turn for a specific agent already present in
@@ -3030,7 +3372,10 @@ Immediate result:
 }
 ```
 
-Followed by the same async `chat.*` events as `chat.send`.
+Followed by async stream events: `chat.delta`, `chat.completed`,
+`chat.cancelled`, or `chat.failed`, plus corresponding `conversation.changed`
+reasons such as `chat_prepared`, `stream_delta`, `thinking_feedback`, and
+`chat_completed`.
 
 ### `chat.summarize_agent`
 
@@ -3330,12 +3675,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=16`.
+server after connecting to `/ws?protocol_version=19`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":16}
+{"client_id":"server-generated-id","protocol_version":19}
 ```
 
 ### `connector.request`
@@ -3546,6 +3891,12 @@ Typical payload:
 The subscription fields are present only for subscribed sessions where this
 event made unread updates available.
 
+For role=`agent` sessions, conversation-scoped broadcast events are additionally
+gated by room attendance. The agent must either be subscribed to the
+conversation or have `agent_conversation_membership.can_hear = true`.
+Workspace visibility alone does not make an agent hear `chat.*`, `agent.*`, or
+`conversation.changed` traffic for that room.
+
 Recommended behavior:
 
 - if that conversation is visible, debounce a `conversation.get_snapshot`
@@ -3565,6 +3916,115 @@ Typical payload:
   "node_id": 25,
   "subscribed": true,
   "subscription": ConversationSubscription
+}
+```
+
+### `chat.message`
+
+Delivered to registered role=`agent` sessions when a message is appended to a
+conversation the agent is allowed to hear. Normal users should use
+`conversation.changed` plus `conversation.get_snapshot`; `chat.message` is the
+connector-agent event that drives unsolicited raise-hand decisions.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "message": Message,
+  "reason": "message_appended",
+  "agent_speaking": {
+    "can_speak": true,
+    "squelch": 0.5,
+    "instruction": "Conversation squelch threshold: ..."
+  },
+  "agent_instruction": "Conversation squelch threshold: ...",
+  "backend_tools": [
+    {
+      "name": "agent.address",
+      "description": "Send a task into another conversation...",
+      "parameters_json_schema": {"type": "object", "properties": {}}
+    }
+  ]
+}
+```
+
+`backend_tools` contains backend-advertised conversation-scoped tools available
+for that turn, such as `agent.address`.
+
+### `agent.response_requested`
+
+Delivered directly to the target registered role=`agent` session when the
+backend accepts a direct response request or an accepted raise-hand request.
+The target agent should answer with `agent.response.submit`.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "response_request": AgentResponseRequest,
+  "agent_speaking": {
+    "can_speak": true,
+    "squelch": 0.5,
+    "instruction": "Conversation squelch threshold: ..."
+  },
+  "agent_instruction": "Conversation squelch threshold: ...",
+  "backend_tools": [
+    {
+      "name": "agent.address",
+      "description": "Send a task into another conversation...",
+      "parameters_json_schema": {"type": "object", "properties": {}}
+    }
+  ]
+}
+```
+
+For `agent.address` reply requests, request ids start with `agentaddr_` and the
+agent is already one of the addressed recipients. The responder should submit a
+normal answer in that same destination room. The backend omits `agent.address`
+from `backend_tools` for those reply turns to prevent handoff loops.
+
+### `agent.response_request.created`
+
+Broadcast when an agent response request is created.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "response_request": AgentResponseRequest
+}
+```
+
+For normal user sessions, delivery follows conversation visibility. For
+role=`agent` sessions, delivery also requires room subscription/attendance, and
+targeted response-request lifecycle broadcasts are limited to the target agent,
+requesting agent, or untargeted request visibility.
+
+### `agent.response_request.updated`
+
+Broadcast when a response request changes status, for example accepted,
+declined, expired, or cancelled. The payload is the same shape as
+`agent.response_request.created`.
+
+### `agent.response_completed`
+
+Broadcast when an agent submits a response message and the linked response
+request is completed.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "message": Message,
+  "response_request": AgentResponseRequest
 }
 ```
 
@@ -3727,7 +4187,11 @@ instructions.
 
 Current backend request policy:
 
-- every `chat.send` goes through the active backend provider
+- `chat.send` only appends the human message and notifies subscribed/invited
+  connector agents
+- backend-managed provider streams start from explicit response APIs such as
+  `chat.respond_as_agent`, summary generation, or backend tool-triggered agent
+  consultation
 - the backend sends `tools=[{"type":"web_search"}]` and `tool_choice="auto"`
   when the active provider is `openai`, unless the resolved reasoning level is
   `minimal`
@@ -3818,11 +4282,11 @@ If you need fallback polling, prefer:
 
 and only request the full snapshot if the token changed.
 
-### 3. Use `chat.delta` only for the initiating chat screen
+### 3. Use `chat.delta` only for explicit backend streams
 
-For the client that started the send:
+For the client that started a backend-managed stream such as
+`chat.respond_as_agent`:
 
-- optimistically append `user_message`
 - show the returned `assistant_message`
 - apply `chat.delta` incrementally for smooth rendering
 - reconcile with `chat.completed`, `chat.cancelled`, `chat.failed`, or a later
@@ -3883,7 +4347,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":16}`
+1. `POST /session/open` with `{"protocol_version":19}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -3892,7 +4356,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=16`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=19`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`
@@ -3909,11 +4373,8 @@ WebSocket:
 
 1. call `chat.send`
 2. render returned `user_message`
-3. render returned placeholder `assistant_message`
-4. process `chat.started`
-5. process zero or more `chat.delta`
-6. finish on `chat.completed`, `chat.cancelled`, or `chat.failed`
-7. reconcile from `conversation.get_snapshot` if anything looks inconsistent
+3. listen for connector-agent replies through normal conversation events
+4. reconcile from `conversation.get_snapshot` if anything looks inconsistent
 
 ### Stop message
 

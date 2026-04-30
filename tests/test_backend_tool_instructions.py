@@ -109,6 +109,17 @@ class BackendToolInstructionTests(unittest.TestCase):
         self.assertIn("Do not call or write `web_fetch`", instructions)
         self.assertIn("no other text", instructions)
 
+    def test_role_agent_address_tool_does_not_advertise_placeholder_path(self) -> None:
+        tool = WorkspaceJSONServer._role_agent_address_tool_definition()
+        schema_text = str(tool.parameters_json_schema)
+
+        self.assertNotIn("Project / Category / Conversation", tool.description)
+        self.assertNotIn("Project / Category / Conversation", schema_text)
+        self.assertIn("Thinking room", tool.description)
+        self.assertIn("Thinking room", schema_text)
+        self.assertIn("Always provide target_agent", tool.description)
+        self.assertIn("thinking-room consultation use '@all'", schema_text)
+
     def test_media_only_response_is_normalized_to_direct_image_url(self) -> None:
         request = ProviderStreamRequest(
             model="gpt-5.4",
@@ -204,6 +215,13 @@ class BackendToolInstructionTests(unittest.TestCase):
         )
         conversation = backend.conversation_repository.get(int(conversation_payload["conversation"]["id"]))
         self.assertIsNotNone(conversation)
+        assert conversation is not None
+        default_agent = backend.agent_service.ensure_default_agent()
+        backend.conversation_service.replace_agent_roster(
+            conversation.id,
+            ordered_agent_ids=[default_agent.id],
+            active_agent_id=default_agent.id,
+        )
         return backend, server, client_id, conversation
 
     @contextmanager

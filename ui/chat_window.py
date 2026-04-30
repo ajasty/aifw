@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui.app.config import FAST_FLUSH_INTERVAL_MS, IDLE_REFRESH_INTERVAL_MS, apply_theme
+from ui.app.config import FAST_FLUSH_INTERVAL_MS, apply_theme
 from client.model_codec import message_from_dict
 from ui.render.bridge import ChatBridge
 from ui.conversation_agents_pane import ConversationAgentsPane
@@ -95,6 +95,7 @@ class ChatWindow(QMainWindow):
     closed_for_conversation = pyqtSignal(int)
     _HEADER_CHIP_HEIGHT = 24
     _HEADER_BUTTON_HEIGHT = 24
+    _PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT = 4
 
     def __init__(self, *, conversation_id: int, services: "AppServices", parent=None) -> None:
         super().__init__(parent)
@@ -300,11 +301,6 @@ class ChatWindow(QMainWindow):
         self._flush_timer.timeout.connect(self._flush_pending_messages)
         self._flush_timer.start()
 
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(IDLE_REFRESH_INTERVAL_MS)
-        self._refresh_timer.timeout.connect(self._refresh_from_timer)
-        self._refresh_timer.start()
-
         self.refresh_from_database(force_full=True)
         self._update_composer_actions()
 
@@ -322,9 +318,6 @@ class ChatWindow(QMainWindow):
         self._run_js("window.chatTranscript.setTheme", theme)
 
     def _submit_current_input(self) -> None:
-        if self._should_default_submit_to_request():
-            self._request_response()
-            return
         self._send_only_message()
 
     def _send_only_message(self) -> None:
@@ -332,14 +325,19 @@ class ChatWindow(QMainWindow):
         if not text:
             return
         try:
-            user_message = self._services.chat_session_service.append_message(self._conversation_id, text)
+            result = self._services.chat_session_service.append_message(self._conversation_id, text)
         except Exception as exc:
             QMessageBox.warning(self, "Unable to Send", str(exc))
             return
 
         self._composer.clear()
-        self.refresh_from_database(force_full=False)
-        self._queue_message_payload(self._services.conversation_service.build_message_payload(user_message))
+        if _is_remote_command_result(result):
+            self.refresh_from_database(force_full=False)
+            self._set_status(str(getattr(result, "message", "") or "Command completed."))
+            self._update_composer_actions()
+            return
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(result))
+        self._flush_pending_messages()
         self._update_composer_actions()
 
     def _request_response(self) -> None:
@@ -347,7 +345,7 @@ class ChatWindow(QMainWindow):
             return
         text = self._composer.toPlainText().strip()
         if text:
-            self._request_with_text(text)
+            self._send_only_message()
             return
         self._request_active_agent_response()
 
@@ -359,6 +357,16 @@ class ChatWindow(QMainWindow):
             return
 
         self._composer.clear()
+        if _is_remote_command_result(prepared):
+            self.refresh_from_database(force_full=False)
+            self._set_status(str(getattr(prepared, "message", "") or "Command completed."))
+            self._update_composer_actions()
+            return
+        if not hasattr(prepared, "stream_id"):
+            self.refresh_from_database(force_full=False)
+            self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared))
+            self._update_composer_actions()
+            return
         self._active_stream_id = prepared.stream_id
         self.refresh_from_database(force_full=False)
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.user_message))
@@ -452,7 +460,6 @@ class ChatWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._geometry_save_timer.stop()
         self._flush_timer.stop()
-        self._refresh_timer.stop()
         self._save_window_geometry()
         self.closed_for_conversation.emit(self._conversation_id)
         super().closeEvent(event)
@@ -595,24 +602,6 @@ class ChatWindow(QMainWindow):
             QMessageBox.warning(self, "Unable to Save Conversation", str(exc))
             return
         self.refresh_from_database(force_full=False)
-
-    def _refresh_from_timer(self) -> None:
-        try:
-            conversation_state_token = self._services.conversation_service.get_state_token(self._conversation_id)
-            global_state_token = self._services.workspace_service.get_state_token()
-        except Exception as exc:
-            self._set_status(str(exc))
-            return
-        if (
-            conversation_state_token == self._last_conversation_state_token
-            and global_state_token == self._last_global_state_token
-        ):
-            return
-        self.refresh_from_database(
-            force_full=False,
-            conversation_state_token=conversation_state_token,
-            global_state_token=global_state_token,
-        )
 
     def _export_transcript(self) -> None:
         default_name = f"conversation-{self._conversation_id}.md"
@@ -797,11 +786,14 @@ class ChatWindow(QMainWindow):
             )
             if summary_text.strip():
                 through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+        messages = list(getattr(snapshot, "messages", []) or [])
+        visible_messages = [message for message in messages if cls._message_counts_for_summary(message)]
+        compressible_through_id = cls._summary_compressible_through_message_id(visible_messages)
         parts = [
             cls._message_context_text(message)
-            for message in list(getattr(snapshot, "messages", []) or [])
-            if cls._message_counts_for_summary(message)
-            and int(getattr(message, "id", 0) or 0) > through_message_id
+            for message in visible_messages
+            if int(getattr(message, "id", 0) or 0) > through_message_id
+            and int(getattr(message, "id", 0) or 0) <= compressible_through_id
         ]
         return cls._joined_context_chars(parts)
 
@@ -1010,10 +1002,12 @@ class ChatWindow(QMainWindow):
             summary_text = cls._effective_summary_text(generated_summary, manual_append)
         if summary_text and through_message_id > 0:
             summarized_parts.append(f"[Conversation summary through message {through_message_id}]\n{summary_text}")
+        preserved_tail_ids = cls._preserved_summary_tail_message_ids(visible_messages)
         summarized_parts.extend(
             cls._message_context_text(message)
             for message in visible_messages
             if int(getattr(message, "id", 0) or 0) > through_message_id
+            or int(getattr(message, "id", 0) or 0) in preserved_tail_ids
         )
 
         unsummarized_chars = cls._joined_context_chars(unsummarized_parts)
@@ -1101,10 +1095,25 @@ class ChatWindow(QMainWindow):
         if summary is None:
             return 0, total_count
         through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
+        compressible_through_id = cls._summary_compressible_through_message_id(visible_messages)
+        through_message_id = min(through_message_id, compressible_through_id) if compressible_through_id > 0 else 0
         summarized_count = sum(
             1 for message in visible_messages if int(getattr(message, "id", 0) or 0) <= through_message_id
         )
         return summarized_count, total_count
+
+    @classmethod
+    def _summary_compressible_through_message_id(cls, visible_messages: list[object]) -> int:
+        if len(visible_messages) <= cls._PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT:
+            return 0
+        return int(getattr(visible_messages[-(cls._PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT + 1)], "id", 0) or 0)
+
+    @classmethod
+    def _preserved_summary_tail_message_ids(cls, visible_messages: list[object]) -> set[int]:
+        return {
+            int(getattr(message, "id", 0) or 0)
+            for message in visible_messages[-cls._PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT:]
+        }
 
     @staticmethod
     def _message_counts_for_summary(message) -> bool:
@@ -1341,6 +1350,8 @@ class ChatWindow(QMainWindow):
             return
         if event_name == "conversation.changed" and conversation_id == self._conversation_id:
             reason = str(data.get("reason") or "")
+            if reason == "message_appended" and self._already_has_message(data.get("user_message_id")):
+                return
             if reason == "summary_started":
                 self._summary_job_id = str(data.get("summary_job_id") or "") or self._summary_job_id
                 self._summary_running = True
@@ -1362,6 +1373,13 @@ class ChatWindow(QMainWindow):
             "agent.speaking_permission.changed",
         } and conversation_id == self._conversation_id:
             self.refresh_from_database(force_full=False)
+
+    def _already_has_message(self, message_id: object) -> bool:
+        try:
+            numeric_id = int(message_id)
+        except (TypeError, ValueError):
+            return False
+        return numeric_id in self._pending_messages or numeric_id in self._known_message_versions
 
     def _executor_event_affects_current_conversation(self, data: dict[str, object]) -> bool:
         scope = str(data.get("scope") or "").strip().lower()
@@ -1506,25 +1524,24 @@ class ChatWindow(QMainWindow):
         if snapshot is None:
             return None
         active_agent_id = snapshot.effective_config.active_agent_id
-        if active_agent_id is not None:
+        if active_agent_id is not None and not self._agent_is_builtin_default(snapshot, active_agent_id):
             return active_agent_id
         if snapshot.agent_instances:
-            return snapshot.agent_instances[0].agent_id
+            for agent_instance in snapshot.agent_instances:
+                if not self._agent_is_builtin_default(snapshot, agent_instance.agent_id):
+                    return agent_instance.agent_id
         return None
 
     def _should_default_submit_to_request(self) -> bool:
-        if self._active_stream_id is not None:
-            return False
-        snapshot = self._latest_snapshot
-        if snapshot is None:
-            snapshot = self._require_snapshot_for_participants()
-        if snapshot is None:
-            return False
-        return not self._services.conversation_service.has_other_human_participants(
-            snapshot.messages,
-            current_user_id=self._services.settings_service.get_authenticated_user_id(),
-            current_user_display_name=self._services.settings_service.get_user_display_name(),
-        )
+        return False
+
+    @staticmethod
+    def _agent_is_builtin_default(snapshot, agent_id: int) -> bool:
+        for agent in getattr(snapshot, "agents", []) or []:
+            if int(getattr(agent, "id", 0) or 0) != int(agent_id):
+                continue
+            return str(getattr(agent, "builtin_key", "") or "").strip() == "default"
+        return False
 
     def _update_composer_actions(self) -> None:
         has_text = bool(self._composer.toPlainText().strip())
@@ -1534,7 +1551,7 @@ class ChatWindow(QMainWindow):
             else False
         )
         self._send_button.setEnabled(has_text)
-        self._request_button.setEnabled(self._active_stream_id is None and (has_text or can_request_without_text))
+        self._request_button.setEnabled(self._active_stream_id is None and can_request_without_text)
         self._stop_button.setEnabled(self._active_stream_id is not None)
         self._update_summary_button(self._latest_snapshot)
 
@@ -1544,6 +1561,10 @@ def _coerce_float(value: object) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _is_remote_command_result(value: object) -> bool:
+    return bool(str(getattr(value, "command", "") or "").strip() and hasattr(value, "payload"))
 
 
 def _format_stream_status(

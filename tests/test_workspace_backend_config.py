@@ -18,6 +18,7 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
         config.auth.saved_password = "s3cr3t"
         config.provider.ollama.request_timeout_seconds = 123.0
         config.provider.ollama.stream_idle_timeout_seconds = 45.0
+        config.agents.registration_timeout_seconds = 33.0
 
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "backend-config.yaml"
@@ -28,6 +29,7 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
         self.assertEqual(loaded.auth.saved_password, "s3cr3t")
         self.assertEqual(loaded.provider.ollama.request_timeout_seconds, 123.0)
         self.assertEqual(loaded.provider.ollama.stream_idle_timeout_seconds, 45.0)
+        self.assertEqual(loaded.agents.registration_timeout_seconds, 33.0)
 
     def test_db_stanza_alias(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -49,6 +51,24 @@ class WorkspaceBackendConfigTests(unittest.TestCase):
 
         self.assertEqual(loaded.database.backend, "sqlite")
         self.assertEqual(loaded.database.sqlite_path, sqlite_path)
+
+    def test_agents_registration_timeout_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "backend.yaml"
+            path.write_text(
+                "\n".join(
+                    [
+                        "agents:",
+                        "  registration_timeout_seconds: 12.5",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            loaded = load_workspace_backend_config(path)
+
+        self.assertEqual(loaded.agents.registration_timeout_seconds, 12.5)
 
 
 if __name__ == "__main__":

@@ -67,6 +67,32 @@ class _ThinkingOnlyStubProvider(_StubProvider):
 
 
 class BackendAgentInstructTests(unittest.TestCase):
+    def test_chat_send_appends_without_invoking_default_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="firewall",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result = server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Only invited bots reply."})
+            messages = backend.message_repository.list_by_conversation(conversation.id)
+
+            self.assertIn("user_message", result)
+            self.assertNotIn("stream_id", result)
+            self.assertNotIn("assistant_message", result)
+            self.assertEqual([message.role for message in messages], ["user"])
+            self.assertEqual(stub_provider.requests, [])
+
     def test_backend_tools_include_agent_instruct_for_other_participants(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -190,11 +216,21 @@ class BackendAgentInstructTests(unittest.TestCase):
                 root_node.id,
                 title="firewall",
             )
+            default_agent = backend.agent_service.ensure_default_agent()
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[default_agent.id],
+                active_agent_id=default_agent.id,
+            )
             server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
             server._llm_provider = stub_provider
             client_id = server.open_client_session()
 
-            result = server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Handle this."})
+            server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Handle this."})
+            result = server._chat_respond_as_agent(
+                client_id,
+                {"conversation_id": conversation.id, "agent_id": default_agent.id},
+            )
             _wait_for_server_streams(server)
 
             deadline = time.monotonic() + 1.0
@@ -250,12 +286,25 @@ class BackendAgentInstructTests(unittest.TestCase):
                 },
             )
             conversation_id = int(conversation_payload["conversation"]["id"])
+            default_agent = backend.agent_service.ensure_default_agent()
+            backend.conversation_service.replace_agent_roster(
+                conversation_id,
+                ordered_agent_ids=[default_agent.id],
+                active_agent_id=default_agent.id,
+            )
 
-            result = server.dispatch(
+            server.dispatch(
                 client_id,
                 {
                     "method": "chat.send",
                     "params": {"conversation_id": conversation_id, "text": "itsthesamepicture.jpg"},
+                },
+            )
+            result = server.dispatch(
+                client_id,
+                {
+                    "method": "chat.respond_as_agent",
+                    "params": {"conversation_id": conversation_id, "agent_id": default_agent.id},
                 },
             )
             _wait_for_server_streams(server)
@@ -343,6 +392,17 @@ class BackendAgentInstructTests(unittest.TestCase):
                 status="complete",
                 content_structured_json={"participant_kind": "human", "participant_name": "User"},
             )
+            for index in range(1, 5):
+                backend.message_repository.create(
+                    conversation_id=conversation.id,
+                    role="assistant" if index % 2 else "user",
+                    content_markdown=f"Recent tail state {index} that remains raw.",
+                    status="complete",
+                    content_structured_json={
+                        "participant_kind": "agent" if index % 2 else "human",
+                        "participant_name": "Default" if index % 2 else "User",
+                    },
+                )
             previous_summary = backend.conversation_summary_repository.create(
                 conversation_id=conversation.id,
                 summary_markdown="Earlier generated summary.",
@@ -408,6 +468,17 @@ class BackendAgentInstructTests(unittest.TestCase):
                 status="complete",
                 content_structured_json={"participant_kind": "human", "participant_name": "User"},
             )
+            for index in range(1, 5):
+                backend.message_repository.create(
+                    conversation_id=conversation.id,
+                    role="assistant" if index % 2 else "user",
+                    content_markdown=f"Configured-agent tail state {index}.",
+                    status="complete",
+                    content_structured_json={
+                        "participant_kind": "agent" if index % 2 else "human",
+                        "participant_name": "Default" if index % 2 else "User",
+                    },
+                )
 
             server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
             server._llm_provider = stub_provider
@@ -429,7 +500,12 @@ class BackendAgentInstructTests(unittest.TestCase):
             self.assertEqual(stored_summary.created_by_agent_id, summary_agent.id)
             self.assertEqual(stored_summary.created_by_agent_name, "compact-agent")
             self.assertTrue(stub_provider.requests)
-            self.assertIn("compact-agent", stub_provider.requests[-1].instructions)
+            request = stub_provider.requests[-1]
+            request_text = "\n".join(item["content"] for item in request.messages)
+            self.assertIn("compact-agent", request.instructions)
+            self.assertIn("Summarize using the configured agent.", request_text)
+            self.assertNotIn("Configured-agent tail state 1.", request_text)
+            self.assertNotIn("Configured-agent tail state 4.", request_text)
             _wait_for_server_summary_jobs(server)
 
     def test_update_conversation_summary_append_rpc_preserves_generated_summary(self) -> None:

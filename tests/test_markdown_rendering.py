@@ -47,6 +47,22 @@ class MarkdownRenderingTests(unittest.TestCase):
         self.assertIn('alt="a &quot;quote&quot; &amp; tag"', html)
         self.assertIn('src="https://example.com/meme.png?x=1&amp;y=2"', html)
 
+    def test_text_entities_are_decoded_before_display_escape(self) -> None:
+        html = render_markdown("I can&#39;t find &amp; fix &lt;this&gt;")
+
+        self.assertIn("I can&#x27;t find &amp; fix &lt;this&gt;", html)
+        self.assertNotIn("&amp;#39;", html)
+        self.assertNotIn("&amp;amp;", html)
+        self.assertNotIn("&amp;lt;", html)
+
+    def test_double_escaped_text_entities_are_decoded_before_display_escape(self) -> None:
+        html = render_markdown("I can&amp;#39;t find &amp;amp; fix &amp;lt;this&amp;gt;")
+
+        self.assertIn("I can&#x27;t find &amp; fix &lt;this&gt;", html)
+        self.assertNotIn("&amp;#39;", html)
+        self.assertNotIn("&amp;amp;", html)
+        self.assertNotIn("&amp;lt;", html)
+
     def test_qt_transcript_csp_allows_remote_images(self) -> None:
         template = Path("ui/render/chat_template.html").read_text(encoding="utf-8")
 

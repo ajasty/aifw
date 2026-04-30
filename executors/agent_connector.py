@@ -13,7 +13,8 @@ import signal
 import sqlite3
 import sys
 import threading
-from typing import Callable
+import time
+from typing import Any, Callable
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -38,6 +39,23 @@ from backend.config import (
     _load_yaml_mapping,
     load_workspace_backend_config,
 )
+from backend.llm_backends.base import format_tool_error_result
+from backend.llm_backends.ollama_web_tools import (
+    FallbackWebToolClient,
+    FallbackWebToolConfig,
+    format_web_fetch_result,
+    format_web_search_result,
+)
+from executors.tool_support import (
+    ProviderFunctionTool,
+    WEB_FETCH_TOOL,
+    WEB_SEARCH_TOOL,
+    extract_harmony_tool_calls,
+    extract_xml_tool_calls,
+    preferred_tool_format_for_model,
+    render_tool_format_guidance,
+    tool_to_function_call_payload,
+)
 from lib.workspace_paths import get_app_paths
 from lib.workspace_transport.headless import ExecutorJSONConnection
 
@@ -47,6 +65,13 @@ DEFAULT_DATABASE_FILENAME = "agent-connector.sqlite3"
 DEFAULT_AGENT_MAX_CONTEXT_MESSAGES = 24
 DEFAULT_AGENT_SQUELCH = 0.5
 HEARTBEAT_INTERVAL_SECONDS = 10.0
+AGENT_CONNECTOR_MAX_TOOL_ROUNDS = 6
+AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS = 90.0
+AGENT_CONNECTOR_TRACE_VALUE_LIMIT = 6000
+CONNECTOR_MANAGEMENT_NOOP_TEXT = (
+    "I did not modify the connector. I could not extract a supported connector "
+    "management command from that request, so no create/update/list/verify action was run."
+)
 
 
 @dataclass(slots=True)
@@ -119,7 +144,9 @@ class AgentConnectorConfig:
     identity: ConnectorIdentitySettings = field(default_factory=ConnectorIdentitySettings)
     admin: ConnectorAdminSettings = field(default_factory=ConnectorAdminSettings)
     agents: list[ConnectorAgentSeed] = field(default_factory=list)
+    heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS
     verbose: bool = False
+    debug: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -466,9 +493,13 @@ class AgentConnectorStore:
 
 
 class OllamaChatClient:
-    def __init__(self, settings: OllamaConnectorSettings) -> None:
+    def __init__(self, settings: OllamaConnectorSettings, *, debug: bool = False) -> None:
         self._settings = settings
         self._chat_url = f"{settings.base_url.rstrip('/')}/api/chat"
+        self._debug = debug
+        self._web_tool_client = FallbackWebToolClient(
+            FallbackWebToolConfig(request_timeout_seconds=min(30.0, settings.request_timeout_seconds))
+        )
 
     def chat(
         self,
@@ -476,7 +507,88 @@ class OllamaChatClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float | None,
+        backend_tools: list[ProviderFunctionTool] | None = None,
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
+        allow_local_web_tools: bool = False,
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
+        available_tools = _available_agent_connector_tools(
+            backend_tools=backend_tools or [],
+            backend_tool_callback=backend_tool_callback,
+            allow_local_web_tools=allow_local_web_tools,
+        )
+        working_messages = _messages_with_agent_connector_tool_guidance(
+            messages,
+            model=model,
+            tools=available_tools,
+        )
+
+        for _round in range(AGENT_CONNECTOR_MAX_TOOL_ROUNDS + 1):
+            response = self._chat_round(
+                model=model,
+                messages=working_messages,
+                temperature=temperature,
+                tools=available_tools,
+            )
+            message = response.get("message")
+            message_payload = dict(message) if isinstance(message, dict) else {}
+            content = str(message_payload.get("content") or response.get("response") or "")
+            thinking = str(message_payload.get("thinking") or response.get("thinking") or "").strip()
+            if thinking and trace_callback is not None:
+                trace_callback({"type": "thinking", "text": thinking, "round": _round})
+            tool_calls = _extract_agent_connector_tool_calls(response, tools=available_tools, model=model)
+            if not tool_calls:
+                return content
+            if _round >= AGENT_CONNECTOR_MAX_TOOL_ROUNDS:
+                raise RuntimeError("Ollama exceeded the agent connector tool round limit.")
+            assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
+            raw_tool_calls = message_payload.get("tool_calls")
+            if isinstance(raw_tool_calls, list):
+                assistant_message["tool_calls"] = raw_tool_calls
+            working_messages.append(assistant_message)
+            for tool_name, arguments in tool_calls:
+                if trace_callback is not None:
+                    trace_callback(
+                        {
+                            "type": "tool_call",
+                            "tool_name": tool_name,
+                            "arguments": arguments,
+                            "round": _round,
+                        }
+                    )
+                result = self._execute_tool(
+                    tool_name,
+                    arguments,
+                    backend_tools=backend_tools or [],
+                    backend_tool_callback=backend_tool_callback,
+                )
+                if trace_callback is not None:
+                    trace_callback(
+                        {
+                            "type": "tool_result",
+                            "tool_name": tool_name,
+                            "arguments": arguments,
+                            "result": result,
+                            "round": _round,
+                        }
+                    )
+                working_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_name": tool_name,
+                        "content": result,
+                    }
+                )
+        raise RuntimeError("Ollama exceeded the agent connector tool round limit.")
+
+    def _chat_round(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float | None,
+        tools: list[ProviderFunctionTool],
+    ) -> dict[str, object]:
         payload: dict[str, object] = {
             "model": model,
             "messages": messages,
@@ -484,11 +596,46 @@ class OllamaChatClient:
         }
         if temperature is not None:
             payload["options"] = {"temperature": float(temperature)}
+        if tools:
+            payload["tools"] = [tool_to_function_call_payload(tool) for tool in tools]
+        if self._debug:
+            _debug_dump("ollama.request", {"url": self._chat_url, "payload": payload})
         response = self._post_json(payload, timeout=self._settings.request_timeout_seconds)
-        message = response.get("message")
-        if isinstance(message, dict):
-            return str(message.get("content") or "")
-        return str(response.get("response") or "")
+        if self._debug:
+            _debug_dump("ollama.response", response)
+        return response
+
+    def _execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        backend_tools: list[ProviderFunctionTool],
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+    ) -> str:
+        name = str(tool_name or "").strip()
+        try:
+            if self._debug:
+                _debug_dump("tool.request", {"tool_name": name, "arguments": arguments})
+            if name == "web_search":
+                query = str(arguments.get("query") or "").strip()
+                max_results = _optional_int(arguments.get("max_results"))
+                result = format_web_search_result(self._web_tool_client.web_search(query, max_results))
+            elif name == "web_fetch":
+                url = str(arguments.get("url") or "").strip()
+                result = format_web_fetch_result(self._web_tool_client.web_fetch(url))
+            elif backend_tool_callback is not None and any(tool.name == name for tool in backend_tools):
+                result = backend_tool_callback(name, arguments)
+            else:
+                result = format_tool_error_result(name, f"Unknown or unavailable tool: {name}", status="unknown_tool")
+            if self._debug:
+                _debug_dump("tool.response", {"tool_name": name, "content": result})
+            return result
+        except Exception as exc:
+            result = format_tool_error_result(name, exc)
+            if self._debug:
+                _debug_dump("tool.response.error", {"tool_name": name, "content": result})
+            return result
 
     def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -500,8 +647,19 @@ class OllamaChatClient:
                 body = response.read()
         except urllib_error.HTTPError as exc:
             body = exc.read()
+            if self._debug:
+                _debug_dump(
+                    "ollama.response.error",
+                    {
+                        "url": self._chat_url,
+                        "status": exc.code,
+                        "body": body.decode("utf-8", errors="replace"),
+                    },
+                )
             raise RuntimeError(_extract_http_error_message(body) or f"Ollama request failed: HTTP {exc.code}") from exc
         except urllib_error.URLError as exc:
+            if self._debug:
+                _debug_dump("ollama.response.error", {"url": self._chat_url, "error": str(exc.reason or exc)})
             raise RuntimeError(f"Ollama request failed: {exc.reason or exc}") from exc
         try:
             decoded = json.loads(body.decode("utf-8"))
@@ -563,6 +721,7 @@ class AgentConnectorRuntime:
                 ollama=self.ollama,
                 stop_event=self.stop_event,
                 manager=self,
+                aggregate_heartbeat=self._connector_connection is not None,
             )
             self._workers[normalized] = worker
             worker.start()
@@ -611,7 +770,8 @@ class AgentConnectorRuntime:
                 message="Connector backend registration is not available; backend agent login was not provisioned.",
             )
         with request_lock:
-            payload = connection.request(
+            payload = _backend_request(
+                connection,
                 "agent_connector.provision_agent_login",
                 {
                     "login_name": seed.login_name,
@@ -619,6 +779,7 @@ class AgentConnectorRuntime:
                     "password": password,
                 },
                 timeout=30.0,
+                debug=self.config.debug,
             )
         agent_login = payload.get("agent_login") if isinstance(payload.get("agent_login"), dict) else {}
         return BackendAgentProvisionResult(
@@ -635,19 +796,29 @@ class AgentConnectorRuntime:
         request_lock = self._connector_request_lock
         if connection is None or request_lock is None:
             return
-        agent_login_names = [agent.login_name for agent in self.store.list_enabled_agents()]
+        agent_login_names = self.agent_heartbeat_login_names()
         try:
             with request_lock:
-                connection.request(
+                _backend_request(
+                    connection,
                     "agent_connector.heartbeat",
                     {
                         "admin_agent_login": self.config.admin.admin_agent_login,
                         "agent_login_names": agent_login_names,
                     },
                     timeout=10.0,
+                    debug=self.config.debug,
                 )
         except Exception:
             return
+
+    def agent_heartbeat_login_names(self) -> list[str]:
+        with self._lock:
+            return sorted(
+                worker.agent.login_name
+                for worker in self._workers.values()
+                if worker.is_alive and worker.agent.enabled and worker.agent.model.strip()
+            )
 
     def stop_all(self) -> None:
         for worker in self.workers:
@@ -673,12 +844,14 @@ class AgentWorker:
         ollama: OllamaChatClient,
         stop_event: threading.Event,
         manager: AgentConnectorRuntime | None = None,
+        aggregate_heartbeat: bool = False,
     ) -> None:
         self.agent = agent
         self._config = config
         self._ollama = ollama
         self._stop_event = stop_event
         self._manager = manager
+        self._aggregate_heartbeat = aggregate_heartbeat
         self._connection: ExecutorJSONConnection | None = None
         self._thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
@@ -707,16 +880,18 @@ class AgentWorker:
         self._connection = connection
         try:
             connection.connect()
-            auth_status = _authenticate_agent_connection(connection, agent=self.agent)
+            auth_status = _authenticate_agent_connection(connection, agent=self.agent, debug=self._config.debug)
             self._user_id = _optional_int(auth_status.get("user_id"))
             display_name = self.agent.display_name or str(auth_status.get("display_name") or self.agent.login_name)
-            registration = connection.request(
+            registration = _backend_request(
+                connection,
                 "agent.register",
                 {
                     "display_name": display_name,
                     "supported_response_modes": ["text"],
                 },
                 timeout=15.0,
+                debug=self._config.debug,
             )
             registered_agent = registration.get("agent") if isinstance(registration.get("agent"), dict) else {}
             self._log(
@@ -724,13 +899,19 @@ class AgentWorker:
                 f"{registered_agent.get('display_name') or display_name} "
                 f"as {self.agent.login_name} using {self.agent.model}"
             )
-            self._heartbeat_thread = threading.Thread(
-                target=_heartbeat_loop,
-                args=(connection, self._stop_event),
-                daemon=True,
-                name=f"agent-heartbeat-{self.agent.login_name}",
-            )
-            self._heartbeat_thread.start()
+            if not self._aggregate_heartbeat:
+                self._heartbeat_thread = threading.Thread(
+                    target=_heartbeat_loop,
+                    args=(
+                        connection,
+                        self._stop_event,
+                        self._config.heartbeat_interval_seconds,
+                        self._config.debug,
+                    ),
+                    daemon=True,
+                    name=f"agent-heartbeat-{self.agent.login_name}",
+                )
+                self._heartbeat_thread.start()
             self._event_loop(connection)
         except BaseException as exc:
             self.error = exc
@@ -739,7 +920,7 @@ class AgentWorker:
         finally:
             if connection.is_connected:
                 try:
-                    connection.request("agent.unregister", {}, timeout=5.0)
+                    _backend_request(connection, "agent.unregister", {}, timeout=5.0, debug=self._config.debug)
                 except Exception:
                     pass
             connection.close()
@@ -751,6 +932,11 @@ class AgentWorker:
             event = connection.next_event(timeout=1.0)
             if event is None:
                 continue
+            if self._config.debug:
+                _debug_dump(
+                    f"backend.event.{self.agent.login_name}.{event.event}",
+                    {"event": event.event, "data": event.data},
+                )
             if event.event == "connection.closed":
                 if self._stop_event.is_set():
                     return
@@ -781,28 +967,50 @@ class AgentWorker:
             return
         squelch = _event_squelch(payload)
         message_id = _optional_int(message.get("id"))
+        addressed_reason = _addressed_agent_reason(message, agent=self.agent)
+        snapshot: dict[str, object] | None = None
+        is_management_request = False
         if self._config.verbose:
             self._log(
                 f"heard {message.get('role') or 'message'} "
                 f"in conversation {conversation_id}: {_single_line(str(message.get('content_markdown') or ''))}"
             )
-        snapshot = connection.request(
-            "conversation.get_snapshot",
-            {"conversation_id": conversation_id},
-            timeout=30.0,
-        )
-        decision_messages = build_raise_hand_decision_messages(
-            agent=self.agent,
-            snapshot=snapshot,
-            event_payload=payload,
-            latest_message=message,
-        )
-        raw_decision = self._ollama.chat(
-            model=self.agent.model,
-            messages=decision_messages,
-            temperature=_agent_temperature(self.agent, self._config.ollama),
-        )
-        decision = parse_raise_hand_decision(raw_decision, threshold=squelch)
+        if not addressed_reason and _message_has_explicit_agent_address(message):
+            if self._config.verbose:
+                self._log("staying quiet, message was addressed to another agent")
+            return
+        latest_text = str(message.get("content_markdown") or "")
+        if bool(self.agent.connector_admin) and _looks_like_management_request(latest_text):
+            is_management_request = True
+        if is_management_request:
+            decision = RaiseHandDecision(
+                speak=True,
+                score=1.0,
+                reason="connector management request",
+            )
+        elif addressed_reason:
+            decision = RaiseHandDecision(speak=True, score=1.0, reason=addressed_reason)
+        else:
+            if snapshot is None:
+                snapshot = _backend_request(
+                    connection,
+                    "conversation.get_snapshot",
+                    {"conversation_id": conversation_id},
+                    timeout=30.0,
+                    debug=self._config.debug,
+                )
+            decision_messages = build_raise_hand_decision_messages(
+                agent=self.agent,
+                snapshot=snapshot,
+                event_payload=payload,
+                latest_message=message,
+            )
+            raw_decision = self._ollama.chat(
+                model=self.agent.model,
+                messages=decision_messages,
+                temperature=_agent_temperature(self.agent, self._config.ollama),
+            )
+            decision = parse_raise_hand_decision(raw_decision, threshold=squelch)
         if not decision.speak:
             if self._config.verbose:
                 self._log(f"staying quiet, score={decision.score:.2f}, squelch={squelch:.2f}")
@@ -816,7 +1024,13 @@ class AgentWorker:
             params["cause_request_id"] = cause_request_id
         if message_id is not None:
             params["cause_message_id"] = message_id
-        response_request = connection.request("agent.raise_hand", params, timeout=30.0).get("response_request")
+        response_request = _backend_request(
+            connection,
+            "agent.raise_hand",
+            params,
+            timeout=30.0,
+            debug=self._config.debug,
+        ).get("response_request")
         if self._config.verbose:
             status = response_request.get("status") if isinstance(response_request, dict) else "unknown"
             self._log(f"raised hand, score={decision.score:.2f}, status={status}")
@@ -827,11 +1041,15 @@ class AgentWorker:
         conversation_id = _optional_int(response_request.get("conversation_id") or payload.get("conversation_id"))
         if not request_id or conversation_id is None:
             return
-        self._log(f"response requested: {request_id}")
-        snapshot = connection.request(
+        backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(payload)]
+        tool_suffix = f"; backend_tools={', '.join(backend_tool_names)}" if backend_tool_names else ""
+        self._log(f"response requested: {request_id} in conversation {conversation_id}{tool_suffix}")
+        snapshot = _backend_request(
+            connection,
             "conversation.get_snapshot",
             {"conversation_id": conversation_id},
             timeout=30.0,
+            debug=self._config.debug,
         )
         management_result = self._maybe_handle_management_request(
             snapshot=snapshot,
@@ -839,13 +1057,15 @@ class AgentWorker:
             response_request=response_request,
         )
         if management_result is not None:
-            connection.request(
+            _backend_request(
+                connection,
                 "agent.response.submit",
                 {
                     "response_request_id": request_id,
                     "text": management_result,
                 },
                 timeout=30.0,
+                debug=self._config.debug,
             )
             self._log(f"submitted management result: {request_id}")
             return
@@ -859,19 +1079,136 @@ class AgentWorker:
             model=self.agent.model,
             messages=response_messages,
             temperature=_agent_temperature(self.agent, self._config.ollama),
+            backend_tools=_backend_tools_from_event_payload(payload),
+            backend_tool_callback=lambda tool_name, arguments: self._execute_backend_tool_request(
+                connection,
+                conversation_id=conversation_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                request_message_id=_optional_int(response_request.get("cause_message_id")),
+            ),
+            allow_local_web_tools=True,
+            trace_callback=lambda event: self._submit_agent_response_trace(
+                connection,
+                response_request_id=request_id,
+                event=event,
+            ),
         ).strip()
+        if _is_connector_management_artifact(response_text):
+            self._log(f"response request {request_id} produced stale management artifact; skipping submit")
+            return
         if not response_text:
             self._log(f"response request {request_id} produced empty text; skipping submit")
             return
-        connection.request(
+        _backend_request(
+            connection,
             "agent.response.submit",
             {
                 "response_request_id": request_id,
                 "text": response_text,
             },
             timeout=30.0,
+            debug=self._config.debug,
         )
         self._log(f"submitted response: {request_id}")
+
+    def _submit_agent_response_trace(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        event: dict[str, Any],
+    ) -> None:
+        delta = _format_agent_response_trace_event(event)
+        if not delta:
+            return
+        try:
+            _backend_request(
+                connection,
+                "agent.response.thinking",
+                {
+                    "response_request_id": response_request_id,
+                    "delta": delta,
+                    "replace": False,
+                },
+                timeout=10.0,
+                debug=self._config.debug,
+            )
+        except Exception as exc:
+            if self._config.verbose:
+                self._log(f"thinking trace skipped: {exc}")
+
+    def _execute_backend_tool_request(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        conversation_id: int,
+        tool_name: str,
+        arguments: dict[str, Any],
+        request_message_id: int | None = None,
+    ) -> str:
+        params: dict[str, object] = {
+            "conversation_id": conversation_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+        }
+        if request_message_id is not None:
+            params["request_message_id"] = request_message_id
+        if tool_name == "agent.address":
+            address_params: dict[str, object] = {
+                "conversation_id": conversation_id,
+                **arguments,
+            }
+            if not str(address_params.get("target_agent") or "").strip():
+                address_params["target_agent"] = "@all"
+            result = _backend_request(
+                connection,
+                "agent.address",
+                address_params,
+                timeout=max(30.0, min(self._config.ollama.request_timeout_seconds, AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS) + 5.0),
+                debug=self._config.debug,
+            )
+            return str(result.get("result") or "")
+        created = _backend_request(
+            connection,
+            "tool.create_request",
+            params,
+            timeout=30.0,
+            debug=self._config.debug,
+        )
+        tool_request = _as_mapping(created.get("tool_request"))
+        tool_request_id = _optional_int(tool_request.get("id"))
+        if tool_request_id is None:
+            return format_tool_error_result(tool_name, "Backend did not return a tool request id.")
+        deadline = time.monotonic() + max(1.0, min(self._config.ollama.request_timeout_seconds, AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS))
+        last_status = str(tool_request.get("status") or "").strip()
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            refreshed_payload = _backend_request(
+                connection,
+                "tool.get_request",
+                {"tool_request_id": tool_request_id},
+                timeout=15.0,
+                debug=self._config.debug,
+            )
+            refreshed = _as_mapping(refreshed_payload.get("tool_request"))
+            status = str(refreshed.get("status") or "").strip()
+            last_status = status or last_status
+            if status == "complete":
+                result = refreshed.get("result_json")
+                if isinstance(result, dict):
+                    return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+                if result is not None:
+                    return str(result)
+                return format_tool_error_result(tool_name, "Tool completed with no result.", status="tool_failed")
+            if status in {"error", "timed_out", "cancelled"}:
+                error_text = str(refreshed.get("error_text") or f"Backend tool request {tool_request_id} ended as {status}.")
+                return format_tool_error_result(tool_name, error_text, status=f"tool_{status}")
+            time.sleep(0.25)
+        return format_tool_error_result(
+            tool_name,
+            f"Timed out waiting for backend tool request {tool_request_id}; last status was {last_status or 'unknown'}.",
+            status="tool_timed_out",
+        )
 
     def _maybe_handle_management_request(
         self,
@@ -890,15 +1227,14 @@ class AgentWorker:
         if requester_user_id is not None:
             management_response_request["requested_by_user_id"] = requester_user_id
         admin_settings = self._manager.store.get_connector_admin_settings()
-        allowed_user_ids = self.agent.owner_user_ids + self.agent.modifier_user_ids
         can_use_admin_agent = _is_authorized_connector_admin_request(
             acting_agent=self.agent,
             admin_settings=admin_settings,
             requester_user_id=requester_user_id,
         )
-        if not can_use_admin_agent and requester_user_id not in allowed_user_ids:
+        if not can_use_admin_agent:
             return None
-        host_command = parse_management_command_payload(_as_mapping(response_request.get("host_payload_json")))
+        host_command = _parse_host_management_command_payload(_as_mapping(response_request.get("host_payload_json")))
         if host_command.action != "none":
             result = self._manager.execute_management_command(
                 acting_agent=self.agent,
@@ -908,29 +1244,30 @@ class AgentWorker:
             if result.updated_agent is not None and result.updated_agent.login_name == self.agent.login_name:
                 self.agent = result.updated_agent
             return result.message
-        request_text = _management_request_text(snapshot=snapshot, response_request=response_request)
-        command = parse_management_command_from_request_text(request_text)
-        raw_command = ""
-        if command.action == "none":
-            command_messages = build_management_command_messages(
+        request_text = _management_request_text(
+            snapshot=snapshot,
+            response_request=management_response_request,
+        )
+        if not _looks_like_management_request(request_text):
+            return None
+        if not can_use_admin_agent:
+            return (
+                "Connector management requires a structured admin-tool request to the connector "
+                "admin agent by a backend user with connector admin rights."
+            )
+        raw_command = self._ollama.chat(
+            model=self.agent.model,
+            messages=build_management_command_messages(
                 agent=self.agent,
                 snapshot=snapshot,
                 event_payload=event_payload,
                 response_request=management_response_request,
-            )
-            raw_command = self._ollama.chat(
-                model=self.agent.model,
-                messages=command_messages,
-                temperature=0.0,
-            )
-            command = parse_management_command(raw_command)
-        if command.action == "none" and _looks_like_management_request(request_text):
-            return (
-                "I did not modify the connector. I could not extract a supported connector "
-                "management command from that request, so no create/update/list/verify action was run."
-            )
+            ),
+            temperature=_agent_temperature(self.agent, self._config.ollama),
+        )
+        command = parse_management_command(raw_command)
         if command.action == "none":
-            return None
+            return CONNECTOR_MANAGEMENT_NOOP_TEXT
         result = self._manager.execute_management_command(
             acting_agent=self.agent,
             response_request=management_response_request,
@@ -963,6 +1300,7 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
     database_payload = _as_mapping(payload.get("database")) or _as_mapping(payload.get("db"))
     ollama_payload = _as_mapping(payload.get("ollama")) or _as_mapping(payload.get("llm"))
     connector_payload = _as_mapping(payload.get("connector")) or _as_mapping(payload.get("agent_connector"))
+    runtime_payload = _as_mapping(payload.get("runtime"))
     agent_seeds = _parse_agent_seeds(payload.get("agents") or payload.get("seed_agents"))
     admin_agent_login = _as_text(
         connector_payload.get("admin_agent_login")
@@ -1005,7 +1343,17 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
         ),
         admin=ConnectorAdminSettings(admin_agent_login=admin_agent_login, admin_user_ids=admin_user_ids),
         agents=agent_seeds,
+        heartbeat_interval_seconds=max(
+            1.0,
+            _as_float(
+                connector_payload.get("heartbeat_interval_seconds")
+                or runtime_payload.get("heartbeat_interval_seconds")
+                or payload.get("heartbeat_interval_seconds"),
+                HEARTBEAT_INTERVAL_SECONDS,
+            ),
+        ),
         verbose=_as_bool(payload.get("verbose"), default=False),
+        debug=_as_bool(payload.get("debug"), default=False),
     )
     return config
 
@@ -1053,16 +1401,44 @@ def build_response_messages(
     event_payload: dict[str, object],
     response_request: dict[str, object],
 ) -> list[dict[str, str]]:
+    tool_context = _agent_tool_context_prompt(agent=agent, event_payload=event_payload)
+    is_address_reply = _is_agent_address_response_request(response_request)
+    task_parts = [
+        "You were explicitly invited to respond in this chat.",
+        (
+            "Follow your local agent instructions before writing a final chat message. "
+            "If those instructions require a tool call or consultation, call the tool first and wait for its result."
+        ),
+        "After required tools have returned, write the next chat message as yourself. Be helpful, concise, and direct.",
+        (
+            "Use only the tools listed for this turn, and do not claim to inspect files, search the web, "
+            "run commands, or take external actions unless a tool result from this response path supports it."
+        ),
+    ]
+    if is_address_reply:
+        task_parts.append(
+            "This request is an agent.address consultation addressed to you in this room. "
+            "If it came from @all, you are one of the addressed agents. "
+            "Reply here with your focused contribution as the final chat message. "
+            "Do not call agent.address to reply or route your answer back to the source room."
+        )
+    if tool_context:
+        task_parts.append(tool_context)
+    else:
+        task_parts.append("No tools were advertised for this turn.")
+    task_parts.extend(
+        [
+            "Ignore prior connector-management status or error messages in the transcript; do not repeat them as your answer.",
+            (
+                "If the user asks you to create, update, list, or verify connector agents, do not claim the action happened "
+                "unless this connector has already returned a persisted management receipt in this same response path."
+            ),
+        ]
+    )
     system_prompt = _agent_system_prompt(
         agent=agent,
         event_payload=event_payload,
-        task=(
-            "You were explicitly invited to respond in this chat. "
-            "Write the next chat message as yourself. Be helpful, concise, and direct. "
-            "This connector has no general tool access, so do not claim to inspect files, run commands, or take external actions. "
-            "If the user asks you to create, update, list, or verify connector agents, do not claim the action happened "
-            "unless this connector has already returned a persisted management receipt in this same response path."
-        ),
+        task=" ".join(task_parts),
     )
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(_snapshot_transcript_messages(snapshot, max_messages=agent.max_context_messages))
@@ -1076,6 +1452,303 @@ def build_response_messages(
     details_text = "\n".join(details) if details else "No extra request details were provided."
     messages.append({"role": "user", "content": f"Now respond to the accepted agent request.\n{details_text}"})
     return messages
+
+
+def _is_agent_address_response_request(response_request: dict[str, object]) -> bool:
+    request_id = str(response_request.get("id") or "").strip()
+    if request_id.startswith("agentaddr_"):
+        return True
+    reason = str(response_request.get("reason") or "").casefold()
+    return "addressed @all request" in reason or "agent.address" in reason
+
+
+def _agent_tool_context_prompt(
+    *,
+    agent: ConnectorAgentRecord | ConnectorAgentSeed,
+    event_payload: dict[str, object],
+) -> str:
+    tools = _available_agent_connector_tools(
+        backend_tools=_backend_tools_from_event_payload(event_payload),
+        backend_tool_callback=lambda _name, _arguments: "",
+        allow_local_web_tools=True,
+    )
+    if not tools:
+        return ""
+    lines = [
+        "Tools available to this connector turn: " + ", ".join(tool.name for tool in tools) + ".",
+        (
+            "Local connector tools are executed by this connector process. Backend tools are routed through the "
+            "workspace backend to connected executors or backend services, including cross-conversation handoff."
+        ),
+    ]
+    backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(event_payload)]
+    if backend_tool_names:
+        lines.append("Backend-advertised tools: " + ", ".join(backend_tool_names) + ".")
+    if "agent.address" in backend_tool_names:
+        lines.append(
+            "If your local instructions or the user's request call for consulting another room, "
+            "call `agent.address` before writing a final answer. Do not simulate the consultation in prose."
+        )
+        lines.append(
+            "For target_conversation, use the exact destination room named in your local instructions, "
+            "for example `Thinking room`; never copy placeholder path text from a tool schema."
+        )
+        lines.append(
+            "Always include target_agent. For thinking-room consultation, use target_agent=`@all`."
+        )
+    tool_guidance = _agent_tool_calling_guidance(model=agent.model, tools=tools)
+    if tool_guidance:
+        lines.append(tool_guidance)
+    return "\n\n".join(lines)
+
+
+def _backend_tools_from_event_payload(event_payload: dict[str, object]) -> list[ProviderFunctionTool]:
+    raw_tools = event_payload.get("backend_tools")
+    if not isinstance(raw_tools, list):
+        return []
+    tools: list[ProviderFunctionTool] = []
+    seen: set[str] = set()
+    for raw_tool in raw_tools:
+        tool = _provider_tool_from_payload(raw_tool)
+        if tool is None or tool.name in seen:
+            continue
+        seen.add(tool.name)
+        tools.append(tool)
+    return tools
+
+
+def _provider_tool_from_payload(raw_tool: object) -> ProviderFunctionTool | None:
+    payload = _as_mapping(raw_tool)
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return None
+    description = str(payload.get("description") or "").strip()
+    schema = payload.get("parameters_json_schema") or payload.get("parameters")
+    parameters_json_schema = dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
+    return ProviderFunctionTool(
+        name=name,
+        description=description,
+        parameters_json_schema=parameters_json_schema,
+    )
+
+
+def _available_agent_connector_tools(
+    *,
+    backend_tools: list[ProviderFunctionTool],
+    backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+    allow_local_web_tools: bool,
+) -> list[ProviderFunctionTool]:
+    tools: list[ProviderFunctionTool] = []
+    seen: set[str] = set()
+
+    def add(tool: ProviderFunctionTool) -> None:
+        if not tool.name or tool.name in seen:
+            return
+        seen.add(tool.name)
+        tools.append(tool)
+
+    if allow_local_web_tools:
+        add(WEB_SEARCH_TOOL)
+        add(WEB_FETCH_TOOL)
+    if backend_tool_callback is not None:
+        for tool in backend_tools:
+            add(tool)
+    return tools
+
+
+def _agent_tool_calling_guidance(*, model: str, tools: list[ProviderFunctionTool]) -> str:
+    if not tools:
+        return ""
+    guidance = render_tool_format_guidance(tools, tool_format=preferred_tool_format_for_model(model))
+    if guidance:
+        return guidance
+    return (
+        "When a tool is needed, use the native tool interface. If the runtime cannot emit a native tool call, "
+        "emit exactly one JSON object and no final answer text in this shape: "
+        "{\"tool_calls\":[{\"tool_name\":\"TOOL_NAME\",\"arguments\":{\"arg\":\"value\"}}]}. "
+        "The connector will execute the tool and call you again with the result; then write the final answer."
+    )
+
+
+def _format_agent_response_trace_event(event: dict[str, Any]) -> str:
+    event_type = str(event.get("type") or "").strip()
+    if event_type == "thinking":
+        text = _trace_text(event.get("text"))
+        if not text:
+            return ""
+        return f"\n\n**Thinking**\n\n{text}"
+    if event_type == "tool_call":
+        tool_name = str(event.get("tool_name") or "tool").strip() or "tool"
+        arguments = event.get("arguments")
+        arguments_text = _trace_json(arguments if isinstance(arguments, dict) else {})
+        return f"\n\n**Tool call: `{tool_name}`**\n\n```json\n{arguments_text}\n```"
+    if event_type == "tool_result":
+        tool_name = str(event.get("tool_name") or "tool").strip() or "tool"
+        result_text = _trace_text(event.get("result"))
+        if not result_text:
+            result_text = "(empty result)"
+        return f"\n\n**Tool result: `{tool_name}`**\n\n```text\n{result_text}\n```"
+    return ""
+
+
+def _trace_json(value: object) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    except Exception:
+        text = str(value or "")
+    return _trace_text(text)
+
+
+def _trace_text(value: object) -> str:
+    text = str(value or "").strip()
+    if len(text) <= AGENT_CONNECTOR_TRACE_VALUE_LIMIT:
+        return text
+    omitted = len(text) - AGENT_CONNECTOR_TRACE_VALUE_LIMIT
+    return f"{text[:AGENT_CONNECTOR_TRACE_VALUE_LIMIT].rstrip()}\n... ({omitted} chars omitted)"
+
+
+def _messages_with_agent_connector_tool_guidance(
+    messages: list[dict[str, str]],
+    *,
+    model: str,
+    tools: list[ProviderFunctionTool],
+) -> list[dict[str, Any]]:
+    working_messages: list[dict[str, Any]] = [dict(message) for message in messages]
+    guidance = _agent_tool_calling_guidance(model=model, tools=tools)
+    if not guidance:
+        return working_messages
+    if any(guidance in str(message.get("content") or "") for message in working_messages):
+        return working_messages
+    for message in working_messages:
+        if str(message.get("role") or "").strip() != "system":
+            continue
+        current = str(message.get("content") or "").strip()
+        message["content"] = f"{current}\n\n{guidance}" if current else guidance
+        return working_messages
+    return [{"role": "system", "content": guidance}, *working_messages]
+
+
+def _extract_agent_connector_tool_calls(
+    response: dict[str, object],
+    *,
+    tools: list[ProviderFunctionTool],
+    model: str,
+) -> list[tuple[str, dict[str, Any]]]:
+    if not tools:
+        return []
+    allowed_names = {tool.name for tool in tools}
+    message = response.get("message")
+    message_payload = dict(message) if isinstance(message, dict) else {}
+    native_calls = _extract_native_tool_calls(message_payload.get("tool_calls"), allowed_names=allowed_names)
+    if native_calls:
+        return native_calls
+    content = str(message_payload.get("content") or response.get("response") or "")
+    tool_format = preferred_tool_format_for_model(model)
+    if tool_format == "openai_harmony":
+        return [
+            (name, arguments)
+            for name, arguments in extract_harmony_tool_calls(content, tools)
+            if name in allowed_names
+        ]
+    if tool_format == "xml":
+        return [
+            (name, arguments)
+            for name, arguments in extract_xml_tool_calls(content, tools)
+            if name in allowed_names
+        ]
+    return _extract_json_tool_calls_from_content(content, allowed_names=allowed_names)
+
+
+def _extract_native_tool_calls(raw_calls: object, *, allowed_names: set[str]) -> list[tuple[str, dict[str, Any]]]:
+    if not isinstance(raw_calls, list):
+        return []
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for raw_call in raw_calls:
+        payload = _as_mapping(raw_call)
+        function = _as_mapping(payload.get("function"))
+        requested_name = str(
+            function.get("name")
+            or payload.get("name")
+            or payload.get("tool_name")
+            or payload.get("tool")
+            or payload.get("action")
+            or ""
+        ).strip()
+        name = _resolve_allowed_tool_name(requested_name, allowed_names=allowed_names)
+        if not name:
+            continue
+        arguments = _parse_tool_arguments(function.get("arguments", payload.get("arguments", payload.get("args"))))
+        if not arguments:
+            arguments = _inline_tool_arguments(payload)
+        calls.append((name, arguments))
+    return calls
+
+
+def _extract_json_tool_calls_from_content(text: str, *, allowed_names: set[str]) -> list[tuple[str, dict[str, Any]]]:
+    parsed = _extract_first_json_object(text)
+    if not parsed:
+        return []
+    if isinstance(parsed.get("tool_calls"), list):
+        raw_calls = list(parsed.get("tool_calls") or [])
+    else:
+        raw_calls = [parsed]
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for raw_call in raw_calls:
+        payload = _as_mapping(raw_call)
+        function = _as_mapping(payload.get("function"))
+        requested_name = str(
+            function.get("name")
+            or payload.get("name")
+            or payload.get("tool_name")
+            or payload.get("tool")
+            or payload.get("action")
+            or ""
+        ).strip()
+        name = _resolve_allowed_tool_name(requested_name, allowed_names=allowed_names)
+        if not name:
+            continue
+        arguments = _parse_tool_arguments(function.get("arguments", payload.get("arguments", payload.get("args"))))
+        if not arguments:
+            arguments = _inline_tool_arguments(payload)
+        calls.append((name, arguments))
+    return calls
+
+
+def _resolve_allowed_tool_name(requested_name: str, *, allowed_names: set[str]) -> str:
+    name = str(requested_name or "").strip()
+    if not name:
+        return ""
+    if name in allowed_names:
+        return name
+    normalized_name = _normalize_tool_name_for_match(name)
+    for allowed_name in sorted(allowed_names):
+        if _normalize_tool_name_for_match(allowed_name) == normalized_name:
+            return allowed_name
+    return ""
+
+
+def _normalize_tool_name_for_match(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().casefold()).strip("_")
+
+
+def _inline_tool_arguments(payload: dict[str, object]) -> dict[str, Any]:
+    ignored = {"action", "args", "arguments", "function", "name", "tool", "tool_calls", "tool_name"}
+    return {key: value for key, value in payload.items() if key not in ignored}
+
+
+def _parse_tool_arguments(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return {}
 
 
 def build_management_command_messages(
@@ -1141,12 +1814,23 @@ def _management_request_text(
         cause_message_id = _optional_int(response_request.get("cause_message_id"))
         candidate_messages = raw_messages[-8:]
         if cause_message_id is not None:
-            matched = [
-                item
-                for item in raw_messages
-                if _optional_int(_as_mapping(item).get("id")) == cause_message_id
-            ]
-            candidate_messages = matched or candidate_messages[-3:]
+            matched_index = next(
+                (
+                    index
+                    for index, item in enumerate(raw_messages)
+                    if _optional_int(_as_mapping(item).get("id")) == cause_message_id
+                ),
+                None,
+            )
+            if matched_index is None:
+                candidate_messages = candidate_messages[-3:]
+            else:
+                matched_message = _as_mapping(raw_messages[matched_index])
+                matched_text = str(matched_message.get("content_markdown") or "").strip()
+                if _is_management_context_followup(matched_text):
+                    candidate_messages = raw_messages[max(0, matched_index - 6) : matched_index + 1]
+                else:
+                    candidate_messages = [raw_messages[matched_index]]
         else:
             candidate_messages = candidate_messages[-3:]
         for raw_message in candidate_messages:
@@ -1158,6 +1842,28 @@ def _management_request_text(
             if content:
                 parts.append(content)
     return "\n".join(parts)
+
+
+def _is_management_context_followup(text: str) -> bool:
+    lowered = " ".join(str(text or "").lower().split()).strip(" .,!?:;")
+    if not lowered:
+        return False
+    return lowered in {
+        "create it",
+        "create one",
+        "create that",
+        "make it",
+        "make one",
+        "make that",
+        "add it",
+        "add one",
+        "add that",
+        "provision it",
+        "provision one",
+        "provision that",
+        "do it",
+        "try again",
+    }
 
 
 def _management_authorizing_user_id(
@@ -1191,29 +1897,69 @@ def _looks_like_management_request(text: str) -> bool:
     lowered = str(text or "").lower()
     return (
         _looks_like_create_agent_request(lowered)
+        or _looks_like_update_instructions_request(lowered)
+        or _looks_like_agent_settings_request(lowered)
         or _looks_like_list_agents_request(lowered)
         or _looks_like_verify_agent_request(lowered)
         or ("respond_to_agent_messages" in lowered and "agent" in lowered)
-        or ("instruction" in lowered and "agent" in lowered and any(word in lowered for word in ("update", "change", "set")))
     )
 
 
 def _looks_like_create_agent_request(lowered: str) -> bool:
-    return "agent" in lowered and any(
-        word in lowered
-        for word in ("create", "add", "new", "make", "provision", "instantiate", "spin up")
+    return _contains_agent_word(lowered) and _contains_any_word(
+        lowered,
+        ("create", "add", "new", "make", "provision", "instantiate", "spin up"),
     )
 
 
 def _looks_like_list_agents_request(lowered: str) -> bool:
-    return "agent" in lowered and any(
-        phrase in lowered
-        for phrase in ("list", "current", "show", "what agents", "which agents", "any other agents")
+    return _contains_agent_word(lowered) and _contains_any_word(
+        lowered,
+        ("list", "current", "show", "what agents", "which agents", "any other agents"),
+    )
+
+
+def _looks_like_agent_settings_request(lowered: str) -> bool:
+    return (
+        _contains_any_word(
+            lowered,
+            ("settings", "details", "configuration", "config", "instructions", "reasoning", "effort", "thinking"),
+        )
+        and (
+            _contains_agent_word(lowered)
+            or re.search(r"\b[\w.-]+\s+(?:settings|details|configuration|config)\b", lowered) is not None
+        )
+    )
+
+
+def _looks_like_update_instructions_request(lowered: str) -> bool:
+    return (
+        _contains_any_word(lowered, ("instruction", "instructions"))
+        and _contains_agent_word(lowered)
+        and _contains_any_word(lowered, ("update", "change", "set", "replace"))
     )
 
 
 def _looks_like_verify_agent_request(lowered: str) -> bool:
-    return "agent" in lowered and any(word in lowered for word in ("verify", "status", "check", "exists", "created"))
+    return _contains_agent_word(lowered) and _contains_any_word(
+        lowered,
+        ("verify", "status", "check", "exists", "created"),
+    )
+
+
+def _contains_any_word(text: str, words: tuple[str, ...]) -> bool:
+    return any(_contains_word(text, word) for word in words)
+
+
+def _contains_word(text: str, word: str) -> bool:
+    escaped = re.escape(word.strip()).replace(r"\ ", r"\s+")
+    if not escaped:
+        return False
+    return re.search(rf"\b{escaped}\b", text) is not None
+
+
+def _contains_agent_word(text: str) -> bool:
+    return re.search(r"\bagents?\b", text) is not None
 
 
 def parse_raise_hand_decision(text: str, *, threshold: float) -> RaiseHandDecision:
@@ -1292,33 +2038,106 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
     )
 
 
+def _management_command_host_payload(command: ManagementCommand) -> dict[str, object]:
+    if command.action == "none":
+        return {}
+    arguments: dict[str, object] = {}
+    if command.login_name:
+        arguments["login_name"] = command.login_name
+    if command.display_name:
+        arguments["display_name"] = command.display_name
+    if command.password:
+        arguments["password"] = command.password
+    if command.password_env:
+        arguments["password_env"] = command.password_env
+    if command.model:
+        arguments["model"] = command.model
+    if command.instructions:
+        arguments["instructions"] = command.instructions
+    if command.action == "create_agent":
+        arguments["enabled"] = bool(command.enabled)
+        arguments["max_context_messages"] = int(command.max_context_messages)
+    if command.temperature is not None:
+        arguments["temperature"] = command.temperature
+    if command.respond_to_agent_messages is not None:
+        arguments["respond_to_agent_messages"] = bool(command.respond_to_agent_messages)
+    if command.connector_admin:
+        arguments["connector_admin"] = True
+    if command.owner_user_ids:
+        arguments["owner_user_ids"] = list(command.owner_user_ids)
+    if command.modifier_user_ids:
+        arguments["modifier_user_ids"] = list(command.modifier_user_ids)
+    return {
+        "host": "agent_connector",
+        "tool": command.action,
+        "arguments": arguments,
+    }
+
+
+def _parse_host_management_command_payload(payload: dict[str, object]) -> ManagementCommand:
+    if not isinstance(payload, dict) or not payload:
+        return ManagementCommand(action="none")
+    params = _as_mapping(payload.get("params")) or _as_mapping(payload.get("parameters"))
+    if not params:
+        params = _as_mapping(payload.get("arguments")) or _as_mapping(payload.get("input"))
+    values = {**payload, **params}
+    host = _as_text(values.get("host") or values.get("target_host"), "").lower().replace("-", "_")
+    if host != "agent_connector":
+        return ManagementCommand(action="none")
+    return parse_management_command_payload(payload)
+
+
 def parse_management_command_from_request_text(text: str) -> ManagementCommand:
     source = " ".join(str(text or "").split())
     if not source:
         return ManagementCommand(action="none")
     lowered = source.lower()
+    if _looks_like_create_agent_request(lowered):
+        display_name = (
+            _extract_named_value(source)
+            or _extract_quoted_agent_name_after_new_agent(source)
+            or _extract_agent_name_after_create(source)
+        )
+        login_name = _extract_labeled_value(source, ("login_name", "login")) or _login_name_from_display_name(display_name)
+        model = _extract_labeled_value(source, ("model",))
+        password_env = _extract_labeled_value(source, ("password_env", "password env", "env"))
+        password = _extract_labeled_value(source, ("password",))
+        instructions = _extract_labeled_text(source, ("instructions", "instruction", "system instructions", "system prompt"))
+        if login_name or display_name or model:
+            return ManagementCommand(
+                action="create_agent",
+                login_name=login_name,
+                display_name=display_name,
+                password=password,
+                password_env=password_env,
+                model=model,
+                instructions=instructions,
+            )
+    if _looks_like_update_instructions_request(lowered):
+        login_name = _extract_labeled_value(source, ("login_name", "login", "target_login_name", "target"))
+        display_name = ""
+        if not login_name:
+            login_name, display_name = _extract_agent_settings_reference(source)
+        instructions = (
+            _extract_labeled_text(source, ("instructions", "instruction", "system instructions", "system prompt"))
+            or _extract_replacement_instructions_text(source)
+        )
+        if login_name or display_name or instructions:
+            return ManagementCommand(
+                action="update_instructions",
+                login_name=login_name,
+                display_name=display_name,
+                instructions=instructions,
+            )
+    if _looks_like_agent_settings_request(lowered):
+        login_name, display_name = _extract_agent_settings_reference(source)
+        return ManagementCommand(action="verify_agent", login_name=login_name, display_name=display_name)
     if _looks_like_list_agents_request(lowered):
         return ManagementCommand(action="list_agents")
     if _looks_like_verify_agent_request(lowered):
         login_name, display_name = _extract_agent_reference(source)
         return ManagementCommand(action="verify_agent", login_name=login_name, display_name=display_name)
-    if not _looks_like_create_agent_request(lowered):
-        return ManagementCommand(action="none")
-    display_name = _extract_named_value(source) or _extract_agent_name_after_create(source)
-    login_name = _extract_labeled_value(source, ("login_name", "login")) or _login_name_from_display_name(display_name)
-    model = _extract_labeled_value(source, ("model",))
-    password_env = _extract_labeled_value(source, ("password_env", "password env", "env"))
-    password = _extract_labeled_value(source, ("password",))
-    if not login_name and not display_name and not model:
-        return ManagementCommand(action="none")
-    return ManagementCommand(
-        action="create_agent",
-        login_name=login_name,
-        display_name=display_name,
-        password=password,
-        password_env=password_env,
-        model=model,
-    )
+    return ManagementCommand(action="none")
 
 
 def _extract_named_value(text: str) -> str:
@@ -1348,6 +2167,17 @@ def _extract_agent_name_after_create(text: str) -> str:
     return _clean_extracted_name(value)
 
 
+def _extract_quoted_agent_name_after_new_agent(text: str) -> str:
+    match = re.search(
+        r"\b(?:new|create|add|make|provision|instantiate|spin\s+up)\s+(?:a\s+|an\s+)*agent\s*,?\s*['\"]([^'\"]+)['\"]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    return _clean_extracted_name(match.group(1))
+
+
 def _extract_agent_reference(text: str) -> tuple[str, str]:
     named = _extract_named_value(text)
     if named:
@@ -1368,6 +2198,24 @@ def _extract_agent_reference(text: str) -> tuple[str, str]:
     return _login_name_from_display_name(display_name), display_name
 
 
+def _extract_agent_settings_reference(text: str) -> tuple[str, str]:
+    patterns = [
+        r"\b(?:settings|details|configuration|config|instructions|reasoning|effort|thinking)\s+(?:for|on|of)\s+agent\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
+        r"\b(?:settings|details|configuration|config|instructions|reasoning|effort|thinking)\s+(?:for|on|of)\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})\s+agent\b",
+        r"\b(?:give|get|show|tell)\s+(?:me\s+)?(?:details|settings|configuration|config|instructions|reasoning|effort|thinking)\s+(?:for|on|of)\s+agent\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
+        r"\bagent\s+['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
+        r"\b([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\s+(?:settings|details|configuration|config|instructions|reasoning|effort|thinking)\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        display_name = _clean_agent_reference(match.group(1))
+        if display_name:
+            return _login_name_from_display_name(display_name), display_name
+    return "", ""
+
+
 def _extract_labeled_value(text: str, labels: tuple[str, ...]) -> str:
     for label in labels:
         escaped = re.escape(label).replace("\\ ", r"\s+")
@@ -1380,10 +2228,63 @@ def _extract_labeled_value(text: str, labels: tuple[str, ...]) -> str:
     return ""
 
 
+def _extract_labeled_text(text: str, labels: tuple[str, ...]) -> str:
+    for label in labels:
+        escaped = re.escape(label).replace("\\ ", r"\s+")
+        quoted_pattern = rf"\b{escaped}\b\s*(?:are|is|=|:)?\s*(['\"])(.*?)\1"
+        quoted = re.search(quoted_pattern, text, flags=re.IGNORECASE)
+        if quoted:
+            return " ".join(quoted.group(2).split()).strip()
+        bare_pattern = (
+            rf"\b{escaped}\b\s*(?:are|is|=|:)\s*"
+            rf"(.+?)(?=\s+\b(?:enabled|temperature|max_context_messages|respond_to_agent_messages|owners?|modifiers?)\b|$)"
+        )
+        bare = re.search(bare_pattern, text, flags=re.IGNORECASE)
+        if bare:
+            value = " ".join(bare.group(1).split()).strip(" '\".,;")
+            if value:
+                return value
+    return ""
+
+
+def _extract_replacement_instructions_text(text: str) -> str:
+    patterns = [
+        r"\binstructions?\s+(?:for|on|of)\s+(?:agent\s+)?['\"]?[A-Za-z0-9][A-Za-z0-9_.-]{0,80}['\"]?\s+(?:to|as)\s*(['\"])(.*?)\1",
+        r"\bagent\s+['\"]?[A-Za-z0-9][A-Za-z0-9_.-]{0,80}['\"]?\s+instructions?\s+(?:to|as)\s*(['\"])(.*?)\1",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return " ".join(match.group(2).split()).strip()
+    bare_patterns = [
+        r"\binstructions?\s+(?:for|on|of)\s+(?:agent\s+)?['\"]?[A-Za-z0-9][A-Za-z0-9_.-]{0,80}['\"]?\s+(?:to|as)\s*(.+)$",
+        r"\bagent\s+['\"]?[A-Za-z0-9][A-Za-z0-9_.-]{0,80}['\"]?\s+instructions?\s+(?:to|as)\s*(.+)$",
+    ]
+    for pattern in bare_patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            value = " ".join(match.group(1).split()).strip(" '\".,;")
+            if value:
+                return value
+    return ""
+
+
 def _clean_extracted_name(value: str) -> str:
     text = " ".join(str(value or "").split()).strip(" '\".,;")
     text = re.split(r"\s*,?\s*(?:using|with|model|password|instructions?)\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
     return text.strip(" '\".,;")
+
+
+def _clean_agent_reference(value: str) -> str:
+    text = " ".join(str(value or "").split()).strip(" '\".,;:!")
+    text = re.split(
+        r"\s*,?\s*(?:including|specifically|with|and|to|as|etc\.?|settings|details|configuration|config|instructions|reasoning|effort|thinking)\b",
+        text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    text = re.sub(r"\s+agent$", "", text, flags=re.IGNORECASE).strip(" '\".,;:!")
+    return text
 
 
 def _strip_leading_agent_name_marker(value: str) -> str:
@@ -1408,6 +2309,19 @@ def execute_management_command(
         return ManagementExecutionResult(handled=False, success=True, message="")
     requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
     admin_settings = store.get_connector_admin_settings()
+    if not _is_authorized_connector_admin_request(
+        acting_agent=acting_agent,
+        admin_settings=admin_settings,
+        requester_user_id=requester_user_id,
+    ):
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message=(
+                "Connector management requires a structured admin-tool request to the connector "
+                "admin agent by a backend user with connector admin rights."
+            ),
+        )
     if command.action == "create_agent":
         return _execute_create_agent_command(
             store,
@@ -1729,7 +2643,7 @@ def _execute_verify_agent_command(
     return ManagementExecutionResult(
         handled=True,
         success=True,
-        message="Connector agent verified:\n- " + _format_agent_record_summary(target),
+        message="Connector agent verified:\n" + _format_agent_record_details(target),
         affected_login_name=target.login_name,
         updated_agent=target if target.login_name == acting_agent.login_name else None,
     )
@@ -1800,6 +2714,22 @@ def _format_agent_record_summary(agent: ConnectorAgentRecord) -> str:
         f"id={agent.id} login={agent.login_name} display={agent.display_name!r} "
         f"model={agent.model or 'unset'} status={'+'.join(flags)} "
         f"credential={credential} owners={owners} modifiers={modifiers}"
+    )
+
+
+def _format_agent_record_details(agent: ConnectorAgentRecord) -> str:
+    instructions = agent.instructions.strip() or "(empty)"
+    temperature = "default" if agent.temperature is None else str(agent.temperature)
+    return "\n".join(
+        [
+            f"- {_format_agent_record_summary(agent)}",
+            f"- instructions: {instructions}",
+            f"- temperature: {temperature}",
+            f"- max_context_messages: {agent.max_context_messages}",
+            f"- respond_to_agent_messages: {str(agent.respond_to_agent_messages).lower()}",
+            f"- connector_admin: {str(agent.connector_admin).lower()}",
+            "- reasoning/thinking/effort: not configured per connector agent; the model/backend defaults apply.",
+        ]
     )
 
 
@@ -1876,19 +2806,26 @@ def _parse_agent_seed(raw_agent: object, *, index: int) -> ConnectorAgentSeed:
     )
 
 
-def _authenticate_agent_connection(connection: ExecutorJSONConnection, *, agent: ConnectorAgentRecord) -> dict[str, object]:
-    status = connection.request("auth.status", {}, timeout=15.0)
+def _authenticate_agent_connection(
+    connection: ExecutorJSONConnection,
+    *,
+    agent: ConnectorAgentRecord,
+    debug: bool = False,
+) -> dict[str, object]:
+    status = _backend_request(connection, "auth.status", {}, timeout=15.0, debug=debug)
     password = _resolve_agent_password(
         agent=agent,
         password_optional=bool(status.get("sqlite_allow_all_logins", False)),
     )
-    status = connection.request(
+    status = _backend_request(
+        connection,
         "auth.login",
         {
             "login_name": agent.login_name,
             "password": password,
         },
         timeout=30.0,
+        debug=debug,
     )
     if not bool(status.get("authenticated")):
         raise RuntimeError(f"Backend authentication failed for agent {agent.login_name!r}.")
@@ -1903,15 +2840,17 @@ def _register_connector_connection(
     agents: list[ConnectorAgentRecord],
     stop_event: threading.Event,
     request_lock: threading.RLock | None = None,
+    agent_login_names_provider: Callable[[], list[str]] | None = None,
 ) -> tuple[ExecutorJSONConnection | None, threading.Thread | None]:
     identity = config.identity
     if not identity.login_name.strip():
         return None, None
     connection = ExecutorJSONConnection(host=config.backend.host, port=config.backend.port)
     connection.connect()
-    auth_status = _authenticate_connector_connection(connection, identity=identity)
+    auth_status = _authenticate_connector_connection(connection, identity=identity, debug=config.debug)
     display_name = identity.display_name or str(auth_status.get("display_name") or identity.login_name)
-    registration = connection.request(
+    registration = _backend_request(
+        connection,
         "agent_connector.register",
         {
             "name": display_name,
@@ -1919,6 +2858,7 @@ def _register_connector_connection(
             "agent_login_names": [agent.login_name for agent in agents],
         },
         timeout=15.0,
+        debug=config.debug,
     )
     connector_payload = registration.get("agent_connector") if isinstance(registration.get("agent_connector"), dict) else {}
     print(
@@ -1927,7 +2867,14 @@ def _register_connector_connection(
     )
     heartbeat = threading.Thread(
         target=_connector_heartbeat_loop,
-        args=(connection, stop_event, request_lock),
+        args=(
+            connection,
+            stop_event,
+            config.heartbeat_interval_seconds,
+            request_lock,
+            config.debug,
+            agent_login_names_provider,
+        ),
         daemon=True,
         name="agent-connector-heartbeat",
     )
@@ -1939,22 +2886,25 @@ def _authenticate_connector_connection(
     connection: ExecutorJSONConnection,
     *,
     identity: ConnectorIdentitySettings,
+    debug: bool = False,
 ) -> dict[str, object]:
     login_name = identity.login_name.strip()
     if not login_name:
         raise RuntimeError("Connector login_name is required to register an agent connector.")
-    status = connection.request("auth.status", {}, timeout=15.0)
+    status = _backend_request(connection, "auth.status", {}, timeout=15.0, debug=debug)
     password = _resolve_connector_password(
         identity=identity,
         password_optional=bool(status.get("sqlite_allow_all_logins", False)),
     )
-    status = connection.request(
+    status = _backend_request(
+        connection,
         "auth.login",
         {
             "login_name": login_name,
             "password": password,
         },
         timeout=30.0,
+        debug=debug,
     )
     if not bool(status.get("authenticated")):
         raise RuntimeError(f"Backend authentication failed for connector {login_name!r}.")
@@ -1999,10 +2949,15 @@ def _resolve_connector_password(*, identity: ConnectorIdentitySettings, password
     )
 
 
-def _heartbeat_loop(connection: ExecutorJSONConnection, stop_event: threading.Event) -> None:
-    while not stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
+def _heartbeat_loop(
+    connection: ExecutorJSONConnection,
+    stop_event: threading.Event,
+    heartbeat_interval_seconds: float,
+    debug: bool = False,
+) -> None:
+    while not stop_event.wait(heartbeat_interval_seconds):
         try:
-            connection.request("agent.heartbeat", {}, timeout=10.0)
+            _backend_request(connection, "agent.heartbeat", {}, timeout=10.0, debug=debug)
         except Exception:
             return
 
@@ -2010,15 +2965,21 @@ def _heartbeat_loop(connection: ExecutorJSONConnection, stop_event: threading.Ev
 def _connector_heartbeat_loop(
     connection: ExecutorJSONConnection,
     stop_event: threading.Event,
+    heartbeat_interval_seconds: float,
     request_lock: threading.RLock | None = None,
+    debug: bool = False,
+    agent_login_names_provider: Callable[[], list[str]] | None = None,
 ) -> None:
-    while not stop_event.wait(HEARTBEAT_INTERVAL_SECONDS):
+    while not stop_event.wait(heartbeat_interval_seconds):
+        params: dict[str, object] = {}
+        if agent_login_names_provider is not None:
+            params["agent_login_names"] = agent_login_names_provider()
         try:
             if request_lock is None:
-                connection.request("agent_connector.heartbeat", {}, timeout=10.0)
+                _backend_request(connection, "agent_connector.heartbeat", params, timeout=10.0, debug=debug)
             else:
                 with request_lock:
-                    connection.request("agent_connector.heartbeat", {}, timeout=10.0)
+                    _backend_request(connection, "agent_connector.heartbeat", params, timeout=10.0, debug=debug)
         except Exception:
             return
 
@@ -2059,6 +3020,8 @@ def _snapshot_transcript_messages(snapshot: dict[str, object], *, max_messages: 
         content = str(message.get("content_markdown") or "").strip()
         if not content:
             continue
+        if _is_connector_management_artifact(content):
+            continue
         role = _llm_role_for_message(message)
         if role is None:
             continue
@@ -2067,6 +3030,14 @@ def _snapshot_transcript_messages(snapshot: dict[str, object], *, max_messages: 
             content = f"{speaker}: {content}"
         transcript.append({"role": role, "content": content})
     return transcript
+
+
+def _is_connector_management_artifact(content: str) -> bool:
+    normalized = " ".join(str(content or "").split())
+    if not normalized:
+        return False
+    marker = "I did not modify the connector. I could not extract a supported connector management command"
+    return marker in normalized
 
 
 def _llm_role_for_message(message: dict[str, object]) -> str | None:
@@ -2115,6 +3086,55 @@ def _should_consider_chat_message(
     if is_agent_authored and not respond_to_agent_messages:
         return False
     return True
+
+
+def _addressed_agent_reason(
+    message: dict[str, object],
+    *,
+    agent: ConnectorAgentRecord | ConnectorAgentSeed,
+) -> str:
+    content = str(message.get("content_markdown") or "").strip()
+    if not content:
+        return ""
+    addressed_names = _extract_addressed_agent_names(content)
+    if not addressed_names:
+        return ""
+    if not {_normalize_address_name(item) for item in addressed_names} & _addressable_agent_names(agent):
+        return ""
+    label = agent.display_name.strip() or agent.login_name.strip() or "agent"
+    return f"directly addressed to {label}"
+
+
+def _message_has_explicit_agent_address(message: dict[str, object]) -> bool:
+    content = str(message.get("content_markdown") or "").strip()
+    return bool(content and _extract_addressed_agent_names(content))
+
+
+def _extract_addressed_agent_names(content: str) -> list[str]:
+    names = re.findall(r"(?:^|\s)@([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\b", content)
+    command = re.match(r"\s*!([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\b", content)
+    if command:
+        names.append(command.group(1))
+    leading = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\s*(?=[:,!]\s*|\b(?:respond|reply)\b)", content, flags=re.IGNORECASE)
+    if leading:
+        names.append(leading.group(1))
+    return names
+
+
+def _addressable_agent_names(agent: ConnectorAgentRecord | ConnectorAgentSeed) -> set[str]:
+    names = {
+        _normalize_address_name(agent.login_name),
+        _normalize_address_name(agent.display_name),
+    }
+    if getattr(agent, "connector_admin", False):
+        names.add("admin")
+    names.discard("")
+    return names
+
+
+def _normalize_address_name(value: object) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().casefold())
+    return normalized.strip("-")
 
 
 def _message_matches_own_agent_identity(
@@ -2219,7 +3239,7 @@ def _normalize_management_action(value: object) -> str:
         "modify_instructions",
     }:
         return "update_instructions"
-    return normalized
+    return "none"
 
 
 def _parse_user_id_tuple(value: object) -> tuple[int, ...]:
@@ -2346,6 +3366,41 @@ def _extract_http_error_message(body: bytes) -> str | None:
     return str(message).strip() if message else None
 
 
+def _debug_dump(label: str, payload: object) -> None:
+    try:
+        body = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    except Exception:
+        body = repr(payload)
+    print(f"[agent-connector:debug] {label}:\n{body}", flush=True)
+
+
+def _configure_line_buffered_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(line_buffering=True, write_through=True)
+        except Exception:
+            pass
+
+
+def _backend_request(
+    connection: ExecutorJSONConnection,
+    method: str,
+    params: dict[str, object],
+    *,
+    timeout: float,
+    debug: bool = False,
+) -> dict[str, object]:
+    if debug:
+        _debug_dump(f"backend.request.{method}", {"method": method, "params": params})
+    response = connection.request(method, params, timeout=timeout)
+    if debug:
+        _debug_dump(f"backend.response.{method}", response)
+    return response
+
+
 def _single_line(value: str, *, limit: int = 140) -> str:
     text = " ".join(str(value or "").split())
     if len(text) <= limit:
@@ -2397,6 +3452,7 @@ def _cli_seed(args: argparse.Namespace) -> ConnectorAgentSeed | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_line_buffered_stdio()
     parser = argparse.ArgumentParser(description="Run out-of-process Ollama-backed role=agent connectors.")
     parser.add_argument("--config", type=Path, default=None, help="YAML config path for the agent connector")
     parser.add_argument("--db", "--database", dest="database_path", type=Path, default=None, help="Connector SQLite DB")
@@ -2412,6 +3468,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--connector-name", default="", help="Connector display name shown to the backend")
     parser.add_argument("--verbose", action="store_true", help="Print connector events and decisions")
+    parser.add_argument("--debug", action="store_true", help="Dump full backend and Ollama request/response JSON")
     parser.add_argument("--login", default="", help="Seed/filter a single role=agent login")
     parser.add_argument("--password", default="", help="Password for --login when seeding from CLI")
     parser.add_argument("--password-env", default="", help="Environment variable containing the password for --login")
@@ -2452,6 +3509,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.verbose:
         config.verbose = True
+    if args.debug:
+        config.debug = True
 
     try:
         seed = _cli_seed(args)
@@ -2487,7 +3546,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     stop_event = threading.Event()
-    ollama = OllamaChatClient(config.ollama)
+    ollama = OllamaChatClient(config.ollama, debug=config.debug)
     runtime = AgentConnectorRuntime(
         config=config,
         store=store,
@@ -2521,6 +3580,7 @@ def main(argv: list[str] | None = None) -> int:
             agents=agents,
             stop_event=stop_event,
             request_lock=connector_request_lock,
+            agent_login_names_provider=runtime.agent_heartbeat_login_names,
         )
         runtime.set_connector_connection(connector_connection, connector_request_lock)
         runtime.start_initial_agents(agents)
@@ -2535,7 +3595,13 @@ def main(argv: list[str] | None = None) -> int:
         stop_event.set()
         if connector_connection is not None and connector_connection.is_connected:
             try:
-                connector_connection.request("agent_connector.unregister", {}, timeout=5.0)
+                _backend_request(
+                    connector_connection,
+                    "agent_connector.unregister",
+                    {},
+                    timeout=5.0,
+                    debug=config.debug,
+                )
             except Exception:
                 pass
             connector_connection.close()

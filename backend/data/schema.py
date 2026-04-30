@@ -1091,8 +1091,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             """
         )
 
-    default_agent_id = _ensure_builtin_default_agent(conn)
-    _ensure_agent_instances(conn, default_agent_id=default_agent_id)
+    _ensure_builtin_default_agent(conn)
+    _ensure_agent_instances(conn)
 
 
 def ensure_tree_node_stable_ids(conn: object) -> int:
@@ -1376,7 +1376,7 @@ def _ensure_builtin_default_agent(conn: object) -> int:
     return int(cursor.lastrowid)
 
 
-def _ensure_agent_instances(conn: object, *, default_agent_id: int) -> None:
+def _ensure_agent_instances(conn: object) -> None:
     conversations = conn.execute(
         """
         SELECT id, remote_conversation_id, created_at, updated_at
@@ -1397,16 +1397,6 @@ def _ensure_agent_instances(conn: object, *, default_agent_id: int) -> None:
             (conversation_id,),
         ).fetchall()
         if not instances:
-            timestamp = _clean_optional_text(row["updated_at"]) or _clean_optional_text(row["created_at"]) or _migration_timestamp()
-            conn.execute(
-                """
-                INSERT INTO agent_instances (
-                    conversation_id, agent_id, sort_order, is_active, openai_response_id, state_json, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (conversation_id, default_agent_id, 0, 1, remote_response_id, None, timestamp, timestamp),
-            )
             continue
 
         active_instances = [item for item in instances if bool(item["is_active"])]

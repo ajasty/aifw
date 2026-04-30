@@ -20,8 +20,16 @@
 
   function decodeHtmlEntities(text) {
     const textarea = document.createElement("textarea");
-    textarea.innerHTML = text;
-    return textarea.value;
+    let previous = String(text);
+    for (let index = 0; index < 3; index += 1) {
+      textarea.innerHTML = previous;
+      const current = textarea.value;
+      if (current === previous) {
+        return current;
+      }
+      previous = current;
+    }
+    return previous;
   }
 
   function nearBottom() {
@@ -431,6 +439,7 @@
     status.textContent = message.status || "complete";
     timestamp.textContent = formatMetaLine(message);
     body.innerHTML = message.html || "";
+    decodeVisibleTextEntities(body);
     decorateImages(body);
     decorateCodeBlocks(body);
     scheduleMinimapUpdate();
@@ -438,6 +447,17 @@
     if (stickToBottom) {
       scrollToBottom();
     }
+  }
+
+  function decodeVisibleTextEntities(container) {
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    while (walker.nextNode()) {
+      textNodes.push(walker.currentNode);
+    }
+    textNodes.forEach((node) => {
+      node.nodeValue = decodeHtmlEntities(node.nodeValue || "");
+    });
   }
 
   function markMessage(messageId, status) {

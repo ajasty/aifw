@@ -16,6 +16,7 @@ DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS = 600.0
 DEFAULT_CLAUDE_MAX_TOOL_ROUNDS = 6
 DEFAULT_CLAUDE_MAX_TOKENS = 8192
+DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS = 45.0
 
 
 @dataclass(slots=True)
@@ -104,11 +105,17 @@ class AuthSettings:
 
 
 @dataclass(slots=True)
+class AgentSettings:
+    registration_timeout_seconds: float = DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS
+
+
+@dataclass(slots=True)
 class WorkspaceBackendConfig:
     server: ServerSettings = field(default_factory=ServerSettings)
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
     provider: ProviderSettings = field(default_factory=ProviderSettings)
     auth: AuthSettings = field(default_factory=AuthSettings)
+    agents: AgentSettings = field(default_factory=AgentSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
 
 
@@ -229,6 +236,9 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"  saved_login_name: {json.dumps(config.auth.saved_login_name)}",
         f"  saved_password: {json.dumps(config.auth.saved_password)}",
         "",
+        "agents:",
+        f"  registration_timeout_seconds: {float(config.agents.registration_timeout_seconds)}",
+        "",
         "logging:",
         f"  file: {json.dumps(str(log_path) if log_path is not None else '')}",
         "",
@@ -251,6 +261,7 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
     vllm_payload = _as_mapping(provider_payload.get("vllm"))
     claude_payload = _as_mapping(provider_payload.get("claude"))
     auth_payload = _as_mapping(payload.get("auth"))
+    agents_payload = _as_mapping(payload.get("agents")) or _as_mapping(payload.get("agent"))
     logging_payload = _as_mapping(payload.get("logging"))
     provider_kind = _normalize_provider_kind(provider_payload.get("kind"))
     provider_enabled = _provider_enabled_settings(
@@ -322,6 +333,17 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
             no_auth=_as_bool(auth_payload.get("no_auth"), default=False),
             saved_login_name=_as_text(auth_payload.get("saved_login_name"), ""),
             saved_password=_as_text(auth_payload.get("saved_password"), ""),
+        ),
+        agents=AgentSettings(
+            registration_timeout_seconds=max(
+                1.0,
+                _as_float(
+                    agents_payload.get("registration_timeout_seconds")
+                    or agents_payload.get("timeout_seconds")
+                    or payload.get("agent_registration_timeout_seconds"),
+                    DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS,
+                ),
+            ),
         ),
         logging=LoggingSettings(
             file=_as_path(logging_payload.get("file")),
@@ -529,6 +551,8 @@ def _provider_enabled_settings(
 __all__ = [
     "DEFAULT_BACKEND_HOST",
     "DEFAULT_BACKEND_PORT",
+    "DEFAULT_AGENT_REGISTRATION_TIMEOUT_SECONDS",
+    "AgentSettings",
     "WorkspaceBackendConfig",
     "default_backend_config_path",
     "default_backend_database_path",

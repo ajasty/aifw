@@ -515,16 +515,31 @@ class RemotePreparedAgentResponse:
     effective_config: EffectiveConversationConfig
 
 
+@dataclass(slots=True)
+class RemoteCommandResult:
+    command: str
+    message: str
+    payload: dict[str, object]
+
+
 class RemoteChatSessionService:
     def __init__(self, connection: JSONServerConnection) -> None:
         self._connection = connection
 
-    def append_message(self, conversation_id: int, text: str) -> Message:
+    def append_message(self, conversation_id: int, text: str) -> Message | RemoteCommandResult:
         payload = self._connection.request("chat.append_message", {"conversation_id": conversation_id, "text": text})
+        command = _remote_command_result(payload)
+        if command is not None:
+            return command
         return message_from_dict(dict(payload["user_message"]))
 
-    def send_message(self, conversation_id: int, text: str) -> RemotePreparedChatSession:
+    def send_message(self, conversation_id: int, text: str) -> RemotePreparedChatSession | Message | RemoteCommandResult:
         payload = self._connection.request("chat.send", {"conversation_id": conversation_id, "text": text})
+        command = _remote_command_result(payload)
+        if command is not None:
+            return command
+        if "stream_id" not in payload:
+            return message_from_dict(dict(payload["user_message"]))
         return RemotePreparedChatSession(
             conversation_id=int(payload["conversation_id"]),
             stream_id=str(payload["stream_id"]),
@@ -586,6 +601,17 @@ class RemoteChatSessionService:
             {"stream_id": stream_id, "conversation_id": conversation_id},
         )
         return [str(item) for item in payload.get("stopped_stream_ids", [])]
+
+
+def _remote_command_result(payload: dict[str, object]) -> RemoteCommandResult | None:
+    command = str(payload.get("command") or "").strip()
+    if not command:
+        return None
+    return RemoteCommandResult(
+        command=command,
+        message=str(payload.get("message") or "Command completed."),
+        payload=dict(payload),
+    )
 
 
 class RemoteConversationService:

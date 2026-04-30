@@ -83,7 +83,7 @@ def _consume_code_block(lines: list[str], start_index: int, language: str) -> tu
             break
         code_lines.append(lines[index])
         index += 1
-    code = html.unescape("\n".join(code_lines))
+    code = _unescape_html_entities("\n".join(code_lines))
     language_label = html.escape(language.strip() or "text")
     escaped = html.escape(code)
     block = f"""
@@ -193,7 +193,8 @@ def _render_inline(text: str) -> str:
         placeholders.append(raw)
         return f"@@INLINE{len(placeholders) - 1}@@"
 
-    working = INLINE_CODE_RE.sub(lambda match: stash(f"<code>{html.escape(html.unescape(match.group(1)))}</code>"), text)
+    text = _unescape_html_entities(text)
+    working = INLINE_CODE_RE.sub(lambda match: stash(f"<code>{html.escape(_unescape_html_entities(match.group(1)))}</code>"), text)
     escaped = html.escape(working)
     escaped = IMAGE_RE.sub(lambda match: stash(_render_image(match.group(2), match.group(1))), escaped)
     escaped = STRONG_RE.sub(r"<strong>\1</strong>", escaped)
@@ -201,7 +202,7 @@ def _render_inline(text: str) -> str:
     escaped = LINK_RE.sub(
         lambda match: (
             stash(
-                f'<a href="{html.escape(html.unescape(match.group(2)), quote=True)}">'
+                f'<a href="{html.escape(_unescape_html_entities(match.group(2)), quote=True)}">'
                 f"{match.group(1)}</a>"
             )
         ),
@@ -215,16 +216,26 @@ def _render_inline(text: str) -> str:
 
 
 def _render_image(src: str, alt: str) -> str:
-    source = html.unescape(src).strip()
+    source = _unescape_html_entities(src).strip()
     if not source.lower().startswith(("http://", "https://")):
         return html.escape(source)
     if not _is_direct_media_url(source):
         return _render_image_placeholder("Image URL is not direct media", source)
     return (
         f'<img src="{html.escape(source, quote=True)}" '
-        f'alt="{html.escape(html.unescape(alt), quote=True)}" '
+        f'alt="{html.escape(_unescape_html_entities(alt), quote=True)}" '
         'loading="lazy" referrerpolicy="no-referrer">'
     )
+
+
+def _unescape_html_entities(text: str) -> str:
+    previous = str(text)
+    for _ in range(3):
+        current = html.unescape(previous)
+        if current == previous:
+            return current
+        previous = current
+    return previous
 
 
 def _is_direct_media_url(source: str) -> bool:

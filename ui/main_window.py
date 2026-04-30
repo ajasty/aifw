@@ -1694,7 +1694,7 @@ class MainWindow(QMainWindow):
             layout = QVBoxLayout(container)
             layout.setContentsMargins(0, 0, 0, 0)
             editor = QTextEdit()
-            editor.setPlainText("" if value is None else str(value))
+            editor.setPlainText(_decode_basic_html_entities("" if value is None else str(value)))
             editor.setReadOnly(disabled)
             apply_button = QPushButton("Apply")
             apply_button.setEnabled(not disabled)
@@ -1711,7 +1711,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(apply_button)
             return container
         line = QLineEdit()
-        line.setText("" if value is None else str(value))
+        line.setText(_decode_basic_html_entities("" if value is None else str(value)))
         line.setPlaceholderText(str(field.get("placeholder") or ""))
         line.setReadOnly(disabled)
         line.editingFinished.connect(
@@ -2331,6 +2331,16 @@ def _coerce_interface_text_value(text: str, current_value: object) -> object:
         except ValueError:
             return text
     return text
+
+
+def _decode_basic_html_entities(text: str) -> str:
+    previous = str(text)
+    for _ in range(3):
+        current = html.unescape(previous)
+        if current == previous:
+            return current
+        previous = current
+    return previous
 
 
 def _interface_payload_has_update(payload: object) -> bool:

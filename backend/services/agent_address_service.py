@@ -10,6 +10,9 @@ from lib.workspace_protocol.codec import serialize_workspace_snapshot
 from lib.workspace_protocol.contracts import AgentAddressResult
 
 
+ADDRESS_ALL_TARGET = "@all"
+
+
 class AgentAddressService:
     def __init__(
         self,
@@ -36,6 +39,9 @@ class AgentAddressService:
         target_agent_ref: str,
         task_text: str,
         caller_agent_instance_id: int | None = None,
+        caller_agent_name: str | None = None,
+        caller_agent_id: int = 0,
+        caller_user_id: int | None = None,
     ) -> AgentAddressResult:
         prompt = task_text.strip()
         if not prompt:
@@ -45,20 +51,87 @@ class AgentAddressService:
             raise ValueError("target_agent_ref is required")
 
         source_snapshot = self._conversation_service.get_snapshot(source_conversation_id)
-        caller_instance = self._resolve_caller_agent_instance(
-            conversation_id=source_conversation_id,
-            agent_instances=source_snapshot.agent_instances,
-            caller_agent_instance_id=caller_agent_instance_id,
-        )
-        caller_agent = self._agent_service.get_agent(caller_instance.agent_id)
-        if caller_agent is None:
-            raise LookupError(f"Agent {caller_instance.agent_id} was not found")
+        caller_name = str(caller_agent_name or "").strip()
+        if caller_name:
+            resolved_caller_agent_id = int(caller_agent_id or 0)
+            resolved_caller_instance_id = 0
+        else:
+            caller_instance = self._resolve_caller_agent_instance(
+                conversation_id=source_conversation_id,
+                agent_instances=source_snapshot.agent_instances,
+                caller_agent_instance_id=caller_agent_instance_id,
+            )
+            caller_agent = self._agent_service.get_agent(caller_instance.agent_id)
+            if caller_agent is None:
+                raise LookupError(f"Agent {caller_instance.agent_id} was not found")
+            caller_name = caller_agent.name
+            resolved_caller_agent_id = caller_agent.id
+            resolved_caller_instance_id = caller_instance.id
 
         target_conversation = self._resolve_target_conversation(
             conversation_id=target_conversation_id,
             conversation_ref=target_conversation_ref,
         )
         target_snapshot = self._conversation_service.get_snapshot(target_conversation.conversation_id)
+        source_path_label = " / ".join(node.title for node in source_snapshot.path)
+        target_path_label = " / ".join(node.title for node in target_snapshot.path)
+        human_name = self._settings_service.get_user_display_name()
+        if self._is_all_target(requested_target):
+            content = self._compose_addressed_message(
+                source_conversation_title=source_snapshot.conversation.title,
+                source_path_label=source_path_label,
+                caller_agent_name=caller_name,
+                target_agent_name=ADDRESS_ALL_TARGET,
+                human_name=human_name,
+                task_text=prompt,
+                reply_instruction=(
+                    "Attending agents: reply once in this thinking room with your focused contribution. "
+                    "The originating agent will synthesize the first replies back in the source conversation."
+                ),
+            )
+            message = self._message_repository.create(
+                conversation_id=target_snapshot.conversation.id,
+                role="agent",
+                content_markdown=content,
+                status="complete",
+                user_id=caller_user_id,
+                agent_instance_id=resolved_caller_instance_id or None,
+                agent_name_snapshot=caller_name,
+                content_structured_json={
+                    "participant_kind": "agent",
+                    "participant_role": "agent",
+                    "participant_name": caller_name,
+                    "kind": "agent_address_all",
+                    "source_conversation_id": source_snapshot.conversation.id,
+                    "source_conversation_title": source_snapshot.conversation.title,
+                    "source_path_label": source_path_label,
+                    "caller_agent_id": resolved_caller_agent_id,
+                    "caller_agent_instance_id": resolved_caller_instance_id,
+                    "caller_agent_name": caller_name,
+                    "caller_user_id": caller_user_id,
+                    "target_selector": ADDRESS_ALL_TARGET,
+                    "target_path_label": target_path_label,
+                    "human_name": human_name,
+                },
+            )
+            self._conversation_repository.touch(target_snapshot.conversation.id)
+            return AgentAddressResult(
+                source_conversation_id=source_snapshot.conversation.id,
+                source_path_label=source_path_label,
+                caller_agent_id=resolved_caller_agent_id,
+                caller_agent_instance_id=resolved_caller_instance_id,
+                caller_agent_name=caller_name,
+                target_conversation_id=target_snapshot.conversation.id,
+                target_conversation_title=target_snapshot.conversation.title,
+                target_path_label=target_path_label,
+                target_agent_id=0,
+                target_agent_instance_id=0,
+                target_agent_name=ADDRESS_ALL_TARGET,
+                target_agent_is_active=False,
+                message_id=message.id,
+                text=prompt,
+            )
+
         target_agent_instance, target_agent = self._resolve_target_agent(
             conversation_id=target_snapshot.conversation.id,
             target_agent_ref=requested_target,
@@ -66,46 +139,48 @@ class AgentAddressService:
             agents=target_snapshot.agents,
         )
 
-        source_path_label = " / ".join(node.title for node in source_snapshot.path)
-        target_path_label = " / ".join(node.title for node in target_snapshot.path)
         content = self._compose_addressed_message(
             source_conversation_title=source_snapshot.conversation.title,
             source_path_label=source_path_label,
-            caller_agent_name=caller_agent.name,
+            caller_agent_name=caller_name,
             target_agent_name=target_agent.name,
-            human_name=self._settings_service.get_user_display_name(),
+            human_name=human_name,
             task_text=prompt,
         )
         message = self._message_repository.create(
             conversation_id=target_snapshot.conversation.id,
-            role="user",
+            role="agent",
             content_markdown=content,
             status="complete",
-            agent_name_snapshot=caller_agent.name,
+            user_id=caller_user_id,
+            agent_instance_id=resolved_caller_instance_id or None,
+            agent_name_snapshot=caller_name,
             content_structured_json={
                 "participant_kind": "agent",
-                "participant_name": caller_agent.name,
+                "participant_role": "agent",
+                "participant_name": caller_name,
                 "kind": "agent_address",
                 "source_conversation_id": source_snapshot.conversation.id,
                 "source_conversation_title": source_snapshot.conversation.title,
                 "source_path_label": source_path_label,
-                "caller_agent_id": caller_agent.id,
-                "caller_agent_instance_id": caller_instance.id,
-                "caller_agent_name": caller_agent.name,
+                "caller_agent_id": resolved_caller_agent_id,
+                "caller_agent_instance_id": resolved_caller_instance_id,
+                "caller_agent_name": caller_name,
+                "caller_user_id": caller_user_id,
                 "target_agent_id": target_agent.id,
                 "target_agent_instance_id": target_agent_instance.id,
                 "target_agent_name": target_agent.name,
                 "target_path_label": target_path_label,
-                "human_name": self._settings_service.get_user_display_name(),
+                "human_name": human_name,
             },
         )
         self._conversation_repository.touch(target_snapshot.conversation.id)
         return AgentAddressResult(
             source_conversation_id=source_snapshot.conversation.id,
             source_path_label=source_path_label,
-            caller_agent_id=caller_agent.id,
-            caller_agent_instance_id=caller_instance.id,
-            caller_agent_name=caller_agent.name,
+            caller_agent_id=resolved_caller_agent_id,
+            caller_agent_instance_id=resolved_caller_instance_id,
+            caller_agent_name=caller_name,
             target_conversation_id=target_snapshot.conversation.id,
             target_conversation_title=target_snapshot.conversation.title,
             target_path_label=target_path_label,
@@ -116,6 +191,10 @@ class AgentAddressService:
             message_id=message.id,
             text=prompt,
         )
+
+    @staticmethod
+    def _is_all_target(target_agent_ref: str) -> bool:
+        return target_agent_ref.strip().casefold() == ADDRESS_ALL_TARGET
 
     def _resolve_target_conversation(
         self,
@@ -201,20 +280,31 @@ class AgentAddressService:
         target_agent_name: str,
         human_name: str,
         task_text: str,
+        reply_instruction: str = "",
     ) -> str:
-        return "\n".join(
-            [
-                "[Agent handoff]",
-                f"From conversation: {source_conversation_title}",
-                f"From path: {source_path_label}",
-                f"Human participant: {human_name or 'User'}",
-                f"From agent: {caller_agent_name}",
-                f"Addressed to: {target_agent_name}",
-                "",
-                "Task:",
-                task_text.strip(),
-            ]
-        ).strip()
+        if target_agent_name == ADDRESS_ALL_TARGET:
+            addressed = "everyone here"
+            opening = (
+                f"@all, I need focused input for a question from {human_name or 'the user'} "
+                f"in {source_conversation_title}."
+            )
+        else:
+            addressed = target_agent_name
+            opening = (
+                f"{target_agent_name}, I need your help with a question from {human_name or 'the user'} "
+                f"in {source_conversation_title}."
+            )
+        lines = [
+            opening,
+            "",
+            f"Source room: {source_path_label}",
+            f"Asked by: {caller_agent_name}",
+            f"Addressed to: {addressed}",
+        ]
+        if reply_instruction.strip():
+            lines.extend(["", reply_instruction.strip()])
+        lines.extend(["", task_text.strip()])
+        return "\n".join(lines).strip()
 
 
-__all__ = ["AgentAddressService"]
+__all__ = ["ADDRESS_ALL_TARGET", "AgentAddressService"]

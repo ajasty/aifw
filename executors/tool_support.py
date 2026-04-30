@@ -17,7 +17,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "web_image_search": "Search image results and return direct media URLs.",
     "agent.consult": "Ask another participant privately; target_agent must match enum.",
     "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
-    "agent.address": "Send task to an agent in another conversation.",
+    "agent.address": "Send task to an agent or @all in another conversation.",
     "file.read": "Full file read only. No line args; use read_span for line ranges.",
     "file.write": "Write full file content.",
     "file.mkdir": "Create directory.",

@@ -272,6 +272,8 @@ class AgentConsultService:
                 f"- You are the consulted agent: {target_agent_name}",
                 f"- Context mode: {context_mode}",
                 "- Respond to the requesting agent, not directly to the human.",
+                "- Write only as the consulted agent. Do not emit transcript speaker labels or write a message as another participant.",
+                "- Do not claim that connector agents were created, updated, listed, or verified unless a real connector management result is present in the request context.",
                 "- Treat this as a private consultation unless the caller chooses to relay your answer.",
                 "- Prefer concise, actionable answers that another agent can use immediately.",
             ]

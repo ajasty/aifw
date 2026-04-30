@@ -2,12 +2,81 @@ from __future__ import annotations
 
 import unittest
 
-from client.remote_services import RemoteConversationService
+from client.remote_services import RemoteChatSessionService, RemoteCommandResult, RemoteConversationService
 from lib.workspace_protocol.entities import Message
 
 
 class _DummySettingsService:
     pass
+
+
+class _FakeConnection:
+    def __init__(self, payload: dict[str, object]) -> None:
+        self.payload = payload
+        self.requests: list[tuple[str, dict[str, object]]] = []
+
+    def request(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        self.requests.append((method, dict(params or {})))
+        return dict(self.payload)
+
+
+class RemoteChatSessionServiceTests(unittest.TestCase):
+    def test_invite_command_result_does_not_require_stream_id_for_request_reply(self) -> None:
+        service = RemoteChatSessionService(
+            _FakeConnection(
+                {
+                    "command": "invite",
+                    "conversation_id": 10,
+                    "message": "Invited Helper.",
+                }
+            )
+        )
+
+        result = service.send_message(10, "!invite helper")
+
+        self.assertIsInstance(result, RemoteCommandResult)
+        assert isinstance(result, RemoteCommandResult)
+        self.assertEqual(result.command, "invite")
+        self.assertEqual(result.message, "Invited Helper.")
+
+    def test_invite_command_result_does_not_require_user_message_for_send_only(self) -> None:
+        service = RemoteChatSessionService(
+            _FakeConnection(
+                {
+                    "command": "invite",
+                    "conversation_id": 10,
+                    "message": "Invited Helper.",
+                }
+            )
+        )
+
+        result = service.append_message(10, "!invite helper")
+
+        self.assertIsInstance(result, RemoteCommandResult)
+
+    def test_send_message_accepts_append_only_response(self) -> None:
+        service = RemoteChatSessionService(
+            _FakeConnection(
+                {
+                    "conversation_id": 10,
+                    "user_message_id": 7,
+                    "user_message": {
+                        "id": 7,
+                        "conversation_id": 10,
+                        "role": "user",
+                        "content_markdown": "hello invited bots",
+                        "created_at": "",
+                        "updated_at": "",
+                    },
+                }
+            )
+        )
+
+        result = service.send_message(10, "hello invited bots")
+
+        self.assertIsInstance(result, Message)
+        assert isinstance(result, Message)
+        self.assertEqual(result.content_markdown, "hello invited bots")
 
 
 class RemoteConversationServiceTests(unittest.TestCase):

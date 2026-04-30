@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
@@ -70,7 +71,11 @@ class BackendAuthTests(unittest.TestCase):
                 password_hash=hash_password("adminpw"),
                 role="admin",
             )
-            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server = WorkspaceJSONServer(
+                ("127.0.0.1", 0),
+                backend,
+                agent_registration_timeout_seconds=1.0,
+            )
             client_id = server.open_client_session()
             server.dispatch(
                 client_id,
@@ -259,6 +264,7 @@ class BackendAuthTests(unittest.TestCase):
 
             heartbeat = server.dispatch(connector_client, {"method": "agent_connector.heartbeat", "params": {}})
             self.assertEqual(heartbeat["agent_connector"]["login_name"], "research-connector")
+            self.assertEqual(heartbeat["refreshed_agent_login_names"], [])
             provisioned = server.dispatch(
                 connector_client,
                 {
@@ -277,6 +283,26 @@ class BackendAuthTests(unittest.TestCase):
             self.assertEqual(provisioned["agent_login"]["role"], "agent")
             self.assertTrue(provisioned["agent_login"]["created"])
             self.assertTrue(verify_password("agentpw", backend.user_repository.get_password_hash("research-agent")))
+            agent_client = server.open_client_session()
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "auth.login",
+                    "params": _auth_params(login_name="research-agent", password="agentpw"),
+                },
+            )
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Research Agent", "supported_response_modes": ["text"]},
+                },
+            )
+            with server._agent_registrations_lock:
+                server._agent_registrations[agent_client] = replace(
+                    server._agent_registrations[agent_client],
+                    last_heartbeat_at="2000-01-01T00:00:00.000+00:00",
+                )
             refreshed = server.dispatch(
                 connector_client,
                 {
@@ -287,6 +313,28 @@ class BackendAuthTests(unittest.TestCase):
             self.assertEqual(
                 refreshed["agent_connector"]["agent_login_names"],
                 ["research-admin", "research-agent"],
+            )
+            self.assertEqual(refreshed["refreshed_agent_login_names"], ["research-agent"])
+            self.assertIn(
+                "research-agent",
+                [registration.login_name for registration in server._list_agent_registrations()],
+            )
+            with server._agent_registrations_lock:
+                server._agent_registrations[agent_client] = replace(
+                    server._agent_registrations[agent_client],
+                    last_heartbeat_at="2000-01-01T00:00:00.000+00:00",
+                )
+            omitted = server.dispatch(
+                connector_client,
+                {
+                    "method": "agent_connector.heartbeat",
+                    "params": {"agent_login_names": ["research-admin"]},
+                },
+            )
+            self.assertEqual(omitted["refreshed_agent_login_names"], [])
+            self.assertNotIn(
+                "research-agent",
+                [registration.login_name for registration in server._list_agent_registrations()],
             )
             unregistered = server.dispatch(connector_client, {"method": "agent_connector.unregister", "params": {}})
             self.assertTrue(unregistered["unregistered"])

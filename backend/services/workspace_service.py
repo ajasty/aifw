@@ -1593,12 +1593,6 @@ class WorkspaceService:
             model_cache=model_override,
             instruction_cache=instruction_override,
         )
-        default_agent = self._agent_repository.ensure_default_agent()
-        self._agent_instance_repository.create(
-            conversation_id=conversation.id,
-            agent_id=default_agent.id,
-            is_active=True,
-        )
         current_user_id = self._settings_service.get_current_user_id()
         if current_user_id is not None:
             self._conversation_subscription_repository.set_subscribed(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 
 from lib.workspace_defaults import ollama_reasoning_requests_thinking
 from backend.shared_settings import BackendSettingsService
@@ -15,6 +16,9 @@ from backend.models.conversation import Conversation
 from backend.models.conversation_summary import ConversationSummary
 from backend.models.message import Message
 from backend.services.conversation_service import ConversationService, EffectiveConversationConfig
+
+
+_PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT = 4
 
 
 @dataclass(slots=True)
@@ -348,9 +352,19 @@ class ChatSessionService:
             snapshot.messages,
             existing_summary=snapshot.summary,
         )
+        if through_message_id <= 0:
+            raise ValueError(
+                "At least five model-visible messages are required before a conversation can be summarized "
+                "while preserving the latest four messages."
+            )
+        has_existing_summary_context = any(
+            item.get("role") == "system"
+            and str(item.get("content") or "").startswith("[Conversation summary through message ")
+            for item in request_messages
+        )
         summary_prompt = self._conversation_summary_prompt(
             agent_name=summarizer_agent.name,
-            has_existing_summary=snapshot.summary is not None,
+            has_existing_summary=has_existing_summary_context,
         )
         request_messages.append({"role": "user", "content": summary_prompt})
         human_name = self._settings_service.get_user_display_name()
@@ -396,7 +410,7 @@ class ChatSessionService:
             raise LookupError(f"Message {message_id} was not found")
         if message.conversation_id != conversation_id:
             raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
-        content = final_text if final_text else message.content_markdown
+        content = _decode_basic_html_entities(final_text if final_text else message.content_markdown)
         updated = self._message_repository.update_content(message_id, content, status="complete")
         structured = dict(message.content_structured_json or {})
         if usage_payload:
@@ -458,7 +472,7 @@ class ChatSessionService:
         if message.conversation_id != conversation_id:
             raise LookupError(f"Message {message_id} was not found in conversation {conversation_id}")
 
-        content = partial_text if partial_text else message.content_markdown
+        content = _decode_basic_html_entities(partial_text if partial_text else message.content_markdown)
         updated = self._message_repository.update_content(message_id, content, status="complete")
 
         structured = dict(message.content_structured_json or {})
@@ -488,7 +502,12 @@ class ChatSessionService:
         summary = self._conversation_summary_repository.get_latest(conversation_id)
         if summary is None or not self._summary_context_text(summary).strip() or summary.through_message_id <= 0:
             return self._build_response_input(messages), False
-        newer_messages = [message for message in messages if int(message.id) > summary.through_message_id]
+        preserved_tail_ids = self._preserved_summary_tail_message_ids(messages)
+        newer_messages = [
+            message
+            for message in messages
+            if int(message.id) > summary.through_message_id or int(message.id) in preserved_tail_ids
+        ]
         return [
             self._summary_context_message(summary),
             *self._build_response_input(newer_messages),
@@ -501,14 +520,22 @@ class ChatSessionService:
         *,
         existing_summary: ConversationSummary | None,
     ) -> tuple[list[dict[str, str]], int]:
-        through_message_id = cls._latest_summarizable_message_id(messages)
+        through_message_id = cls._summary_compressible_through_message_id(messages)
+        compressible_messages = [
+            message for message in messages if through_message_id > 0 and int(message.id) <= through_message_id
+        ]
         if (
             existing_summary is None
             or not existing_summary.summary_markdown.strip()
             or existing_summary.through_message_id <= 0
+            or existing_summary.through_message_id > through_message_id
         ):
-            return cls._build_response_input(messages), through_message_id
-        newer_messages = [message for message in messages if int(message.id) > existing_summary.through_message_id]
+            return cls._build_response_input(compressible_messages), through_message_id
+        newer_messages = [
+            message
+            for message in compressible_messages
+            if int(message.id) > existing_summary.through_message_id
+        ]
         return [
             cls._summary_context_message(existing_summary, include_manual_append=False),
             *cls._build_response_input(newer_messages),
@@ -540,13 +567,21 @@ class ChatSessionService:
         return "\n\n".join(part for part in parts if part).strip()
 
     @classmethod
-    def _latest_summarizable_message_id(cls, messages: list[Message]) -> int:
-        latest_id = 0
-        for message in messages:
-            if not cls._message_is_model_visible(message):
-                continue
-            latest_id = max(latest_id, int(message.id))
-        return latest_id
+    def _summary_compressible_through_message_id(cls, messages: list[Message]) -> int:
+        visible_messages = [message for message in messages if cls._message_is_model_visible(message)]
+        if len(visible_messages) <= _PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT:
+            return 0
+        return int(visible_messages[-(_PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT + 1)].id)
+
+    @classmethod
+    def _preserved_summary_tail_message_ids(cls, messages: list[Message]) -> set[int]:
+        visible_messages = [message for message in messages if cls._message_is_model_visible(message)]
+        if not visible_messages:
+            return set()
+        return {
+            int(message.id)
+            for message in visible_messages[-_PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT:]
+        }
 
     @classmethod
     def _build_response_input(cls, messages: list[Message]) -> list[dict[str, str]]:
@@ -608,6 +643,9 @@ class ChatSessionService:
                 "- Messages can identify either human or agent participants; use those participant labels instead of assuming all user turns are human.",
                 f"- You are currently responding as the agent '{active_agent_name}'.",
                 "- Use these participant labels to distinguish human input from prior agent-authored turns.",
+                "- Write only as the current agent. Do not emit transcript speaker labels or write a message as another participant.",
+                "- Creating, updating, listing, or verifying connector agents requires a real connector management action. If no tool result or connector receipt is present, say that no agent was created or changed.",
+                "- Do not invent connector-local agent records, backend user ids, credentials, database readback receipts, or messages from admin agents.",
                 "- If the agent instructions specify an exact output format, that format is mandatory even when it is not conversational.",
                 "- If the agent instructions require a media-only URL or image response, search-result pages, meme-generator pages, galleries, and article pages are not media; use a direct image URL ending in .gif, .jpg, .jpeg, .png, .webp, or .avif.",
             ]
@@ -684,6 +722,7 @@ class ChatSessionService:
                 "- Produce only a concise durable summary for future context.",
                 "- Do not continue the main task, ask follow-up questions, or call tools.",
                 "- Preserve concrete facts, decisions, constraints, files or paths, completed actions, current state, open tasks, blockers, and cautions.",
+                "- The latest four model-visible messages are preserved outside this summary as raw transcript; do not infer or recreate omitted tail turns.",
                 "- If an existing summary is present, replace it with an updated summary that incorporates the newer transcript.",
             ]
         ).strip()
@@ -772,3 +811,13 @@ class ChatSessionService:
                 return False
             return bool(message.content_markdown.strip())
         return False
+
+
+def _decode_basic_html_entities(text: str) -> str:
+    previous = str(text)
+    for _ in range(3):
+        current = html.unescape(previous)
+        if current == previous:
+            return current
+        previous = current
+    return previous

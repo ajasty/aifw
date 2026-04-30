@@ -7,6 +7,7 @@ from pathlib import Path
 from backend.auth import hash_password
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
+from backend.models.tool_request import ExecutorRegistration
 from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
 
 
@@ -66,6 +67,14 @@ class AgentConnectorTests(unittest.TestCase):
             )
             self.assertEqual(snapshot["agent_registrations"][0]["user_id"], agent.id)
             self.assertTrue(snapshot["agent_registrations"][0]["can_speak"])
+            server._executors["file-client"] = ExecutorRegistration(
+                client_id="file-client",
+                name="Files",
+                allowed_roots=[temp_dir],
+                scope="conversation",
+                target_node_id=backend.conversation_service.get_conversation(conversation_id).tree_node_id,
+                supported_tools=["read_file"],
+            )
 
             server.dispatch(
                 admin_client,
@@ -77,6 +86,10 @@ class AgentConnectorTests(unittest.TestCase):
             chat_events = _events_named(_drain(server, agent_client), "chat.message")
             self.assertEqual(len(chat_events), 1)
             self.assertEqual(chat_events[0]["data"]["message"]["content_markdown"], "welcome in")
+            self.assertEqual(
+                {tool["name"] for tool in chat_events[0]["data"]["backend_tools"]},
+                {"read_file"},
+            )
 
             raised = server.dispatch(
                 agent_client,
@@ -86,7 +99,74 @@ class AgentConnectorTests(unittest.TestCase):
                 },
             )
             self.assertEqual(raised["response_request"]["status"], "accepted")
-            self.assertEqual(len(_events_named(_drain(server, agent_client), "agent.response_requested")), 1)
+            response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+            self.assertEqual(
+                {tool["name"] for tool in response_events[0]["data"]["backend_tools"]},
+                {"read_file"},
+            )
+
+    def test_registered_role_agent_receives_address_tool_when_other_room_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, agent_client)
+
+            _project, root_node = backend.workspace_service.create_project("Lab", "")
+            _, source_conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="source",
+            )
+            backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="thinking room",
+            )
+            backend.agent_conversation_membership_repository.set_membership(
+                node_id=source_conversation.tree_node_id,
+                user_id=agent.id,
+                invited_by_user_id=None,
+                can_hear=True,
+                can_speak=True,
+                source="test",
+            )
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": source_conversation.id, "text": "consult the thinking room"},
+                },
+            )
+            chat_events = _events_named(_drain(server, agent_client), "chat.message")
+
+            self.assertEqual(len(chat_events), 1)
+            self.assertIn(
+                "agent.address",
+                {tool["name"] for tool in chat_events[0]["data"]["backend_tools"]},
+            )
 
     def test_chat_invite_command_errors_are_private_request_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -125,6 +205,77 @@ class AgentConnectorTests(unittest.TestCase):
                     },
                 )
             self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
+    def test_agent_register_restores_invited_subscriptions_after_reconnect(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            first_agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, first_agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                first_agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, first_agent_client)
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            _drain(server, first_agent_client)
+
+            server.close_client_session(first_agent_client)
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "while you were away"},
+                },
+            )
+
+            reconnected_agent_client = server.open_client_session()
+            _login(server, reconnected_agent_client, "helper", "agentpw")
+            registered = server.dispatch(
+                reconnected_agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+
+            restored = registered["conversation_memberships"]
+            self.assertEqual(len(restored), 1)
+            self.assertEqual(restored[0]["conversation_id"], conversation_id)
+            self.assertTrue(restored[0]["can_hear"])
+            self.assertTrue(restored[0]["can_speak"])
+            self.assertTrue(restored[0]["subscription"]["has_updates"])
+
+            replay_events = _events_named(_drain(server, reconnected_agent_client), "chat.message")
+            self.assertEqual(len(replay_events), 1)
+            self.assertEqual(replay_events[0]["data"]["reason"], "subscription_replay")
+            self.assertEqual(replay_events[0]["data"]["message"]["content_markdown"], "while you were away")
+            self.assertTrue(replay_events[0]["data"]["subscription_update_available"])
+            self.assertEqual(replay_events[0]["data"]["agent_speaking"]["squelch"], 0.5)
 
     def test_registered_agent_must_join_before_hearing_chat(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -329,6 +480,34 @@ class AgentConnectorTests(unittest.TestCase):
                     "arguments": {"login_name": "helper"},
                 },
             )
+            thinking = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.thinking",
+                    "params": {
+                        "response_request_id": response_request["id"],
+                        "delta": "\n\n**Thinking**\n\nI should verify the agent.",
+                    },
+                },
+            )
+            thinking_more = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.thinking",
+                    "params": {
+                        "response_request_id": response_request["id"],
+                        "delta": "\n\n**Tool call: `verify_agent`**",
+                    },
+                },
+            )
+            self.assertEqual(thinking["message"]["role"], "tool")
+            self.assertEqual(thinking["message"]["content_structured_json"]["kind"], "thinking_feedback")
+            self.assertEqual(
+                thinking["message"]["content_structured_json"]["response_request_id"],
+                response_request["id"],
+            )
+            self.assertEqual(thinking["message"]["id"], thinking_more["message"]["id"])
+            self.assertIn("verify_agent", thinking_more["message"]["content_markdown"])
 
             submitted = server.dispatch(
                 agent_client,
@@ -336,12 +515,13 @@ class AgentConnectorTests(unittest.TestCase):
                     "method": "agent.response.submit",
                     "params": {
                         "response_request_id": response_request["id"],
-                        "text": "Here is the agent response.",
+                        "text": "Here is the agent&#39;s response &amp;amp; note.",
                     },
                 },
             )
             self.assertEqual(submitted["message"]["role"], "agent")
             self.assertEqual(submitted["message"]["user_id"], agent.id)
+            self.assertEqual(submitted["message"]["content_markdown"], "Here is the agent's response & note.")
             self.assertEqual(submitted["message"]["content_structured_json"]["response_request_id"], response_request["id"])
             self.assertEqual(submitted["response_request"]["status"], "completed")
             self.assertEqual(submitted["response_request"]["response_message_id"], submitted["message"]["id"])
@@ -415,18 +595,29 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(snapshot["agent_registrations"][0]["squelch"], 0.82)
             _drain(server, agent_client)
 
+            host_payload = {
+                "host": "agent_connector",
+                "tool": "list_agents",
+                "arguments": {},
+            }
             raised_again = server.dispatch(
                 agent_client,
                 {
                     "method": "agent.raise_hand",
-                    "params": {"conversation_id": conversation_id, "reason": "auto permission"},
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "reason": "connector management: list_agents",
+                        "host_payload": host_payload,
+                    },
                 },
             )
             self.assertEqual(raised_again["response_request"]["status"], "accepted")
             self.assertEqual(raised_again["response_request"]["request_kind"], "raise_hand")
+            self.assertNotIn("host_payload_json", raised_again["response_request"])
             response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
             self.assertEqual(len(response_events), 1)
             self.assertEqual(response_events[0]["data"]["agent_speaking"]["squelch"], 0.82)
+            self.assertEqual(response_events[0]["data"]["response_request"]["host_payload_json"], host_payload)
 
 
 def _login(server: WorkspaceJSONServer, client_id: str, login_name: str, password: str) -> None:

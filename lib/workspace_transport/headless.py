@@ -16,8 +16,8 @@ class ExecutorEvent:
 
 
 class ExecutorJSONConnection:
-    def __init__(self, *, host: str, port: int) -> None:
-        self._client = HTTPWorkspaceClientCore(host=host, port=port)
+    def __init__(self, *, host: str, port: int, debug: bool = False) -> None:
+        self._client = HTTPWorkspaceClientCore(host=host, port=port, debug=debug, debug_label="headless")
         self._reader_thread: threading.Thread | None = None
         self._event_queue: queue.Queue[ExecutorEvent] = queue.Queue()
         self._closed = False
