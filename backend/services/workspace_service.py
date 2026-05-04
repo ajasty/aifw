@@ -478,6 +478,19 @@ class WorkspaceService:
             raise ValueError("A container node cannot be moved into itself or one of its descendants.")
         return self._tree_repository.update_parent(node.id, new_parent.id)
 
+    def set_node_hidden(self, node_id: int, hidden: bool) -> TreeNode:
+        node = self._require_node_right(node_id, "write")
+        if node is None:
+            raise LookupError(f"Tree node {node_id} was not found")
+        if node.node_type == "project":
+            raise ValueError("Workspace roots cannot be hidden.")
+        metadata = dict(node.metadata_json or {})
+        if hidden:
+            metadata["hidden"] = True
+        else:
+            metadata.pop("hidden", None)
+        return self._tree_repository.update_metadata(node.id, metadata)
+
     def get_category_drop_options(self, node_id: int, target_parent_id: int) -> CategoryDropOptions:
         node = self.get_node(node_id)
         target_parent = self.get_node(target_parent_id)
@@ -583,6 +596,7 @@ class WorkspaceService:
         conversation_id: int,
         *,
         subscribed: bool,
+        identity_id: int | None = None,
         current_event_id: int = 0,
     ):
         conversation = self._require_conversation_right(conversation_id, "browse")
@@ -590,6 +604,7 @@ class WorkspaceService:
         return self._conversation_subscription_repository.set_subscribed(
             node_id=int(conversation.tree_node_id),
             user_id=user_id,
+            identity_id=identity_id,
             subscribed=bool(subscribed),
             current_event_id=current_event_id,
         )

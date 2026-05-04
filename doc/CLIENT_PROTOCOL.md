@@ -127,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `19`
+- Current protocol version: `22`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -146,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=19`
+- `ws://127.0.0.1:8765/ws?protocol_version=22`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -174,13 +174,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":19}
+{"protocol_version":22}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":19}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":22}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -191,7 +191,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 19,
+    "protocol_version": 21,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -212,11 +212,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=19` implicitly creates a client session, and the first text
+`/ws?protocol_version=22` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":19}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":22}}
 ```
 
 Important behavior:
@@ -259,13 +259,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `19`
+Current connector protocol version: `21`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 19}` or connect to
-   `/ws?protocol_version=19`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 19`.
+1. Open a session with `{"protocol_version": 21}` or connect to
+   `/ws?protocol_version=22`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 21`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -500,6 +500,7 @@ instruction behavior.
   "remote_alias": null,
   "local_alias": null,
   "subscription": null,
+  "hidden": false,
   "metadata_json": {},
   "created_at": "...",
   "updated_at": "..."
@@ -516,13 +517,26 @@ connecting to the remote backend.
 `local_alias` is `null` for ordinary nodes. When present, the node is a local
 shortcut to another category in the same workspace.
 
+`hidden` is a client-facing boolean derived from `metadata_json["hidden"]`.
+Clients should hide hidden nodes and their descendants by default and offer a
+local "show hidden" view toggle.
+
 `subscription` is present only for visible conversation nodes when the current
 user is subscribed:
 
 ```json
 {
   "node_id": 10,
-  "user_id": 3,
+  "user_id": null,
+  "identity_id": 12,
+  "identity": {
+    "id": 12,
+    "stable_id": "ident_7Jm...",
+    "kind": "facet",
+    "display_name": "Work Bill",
+    "link_policy": "private",
+    "disclosed_owner_user_id": null
+  },
   "subscribed": true,
   "last_event_id": 42,
   "last_seen_event_id": 39,
@@ -531,6 +545,12 @@ user is subscribed:
   "updated_at": "..."
 }
 ```
+
+`identity_id` is the identity selected by the subscribing user. If the client
+does not choose one, the backend uses that account's core identity for human
+users or agent identity for role=`agent` users. `identity` is a participant-safe
+summary of the selected identity; non-disclosing facets do not expose their
+owning `user_id`.
 
 `node_type` is one of:
 
@@ -610,6 +630,73 @@ Database-only note:
   rollout
 - the current `User` protocol payload above does not serialize
   `access_group_ids_json` yet
+
+### `Identity`
+
+Participant presentation identity for a human user or role-agent account.
+
+```json
+{
+  "id": 12,
+  "stable_id": "ident_7Jm...",
+  "kind": "facet",
+  "display_name": "Work Bill",
+  "description": "",
+  "link_policy": "private",
+  "disclosed_owner_user_id": null,
+  "disabled": false,
+  "created_at": "...",
+  "updated_at": "...",
+  "browser_storage_key": "idstore_8K...",
+  "exposures": [
+    {
+      "handle": "exp_R4...",
+      "key": "is_human",
+      "disclosure_mode": "verify_only",
+      "verification_state": "self_asserted"
+    }
+  ],
+  "credentials": [
+    {
+      "name": "google",
+      "grantor": "Google",
+      "payload": {"scope": ["email"]},
+      "rights": ["oauth"]
+    }
+  ]
+}
+```
+
+`kind` is one of:
+
+- `core`
+- `facet`
+- `agent`
+
+`link_policy` is one of:
+
+- `private`
+- `disclosed`
+
+Core identities are the default presentation identity for human users. Facets
+are additional local identities owned by a human account. Role=`agent` users get
+one `agent` identity and do not have facets yet.
+
+`disclosed_owner_user_id` is present only when the identity intentionally allows
+linkage back to the owning backend user. `browser_storage_key` is returned only
+by identity-management calls for the current authenticated user; participant
+summaries embedded in messages and subscriptions omit it.
+
+`exposures` is a metadata-backed v0.4 handle list. Current-user management
+responses include private exposure values when present. Public identity queries
+return only handle/type/mode metadata, not raw values. Full exposure verification
+is still a later protocol slice.
+
+`credentials` is a private metadata-backed JSON list for third-party grants
+attached to the identity. Management payloads can include credential JSON;
+public identity queries return an empty credential list. Each credential has a
+stable local `name`, usually derived from the `grantor`, plus an arbitrary
+`payload`.
 
 ### Access Group Schema Groundwork
 
@@ -835,19 +922,25 @@ Durable request for a role-agent account to answer in a conversation.
 {
   "id": 200,
   "conversation_id": 100,
-  "role": "assistant",
+  "role": "user",
   "content_markdown": "Hello",
-  "agent_instance_id": 7,
-  "agent_name_snapshot": "Researcher",
-  "content_structured_json": {
-    "participant_kind": "agent",
-    "participant_name": "Researcher",
-    "usage": {
-      "input_tokens": 123,
-      "output_tokens": 456,
-      "total_tokens": 579
-    }
+  "user_id": 3,
+  "identity_id": 12,
+  "identity": {
+    "id": 12,
+    "stable_id": "ident_7Jm...",
+    "kind": "facet",
+    "display_name": "Work Bill",
+    "link_policy": "private",
+    "disclosed_owner_user_id": null
   },
+  "identity_display_name_snapshot": "Work Bill",
+  "identity_public_id_snapshot": "ident_7Jm...",
+  "identity_kind_snapshot": "facet",
+  "identity_link_disclosed": false,
+  "agent_instance_id": null,
+  "agent_name_snapshot": null,
+  "content_structured_json": null,
   "status": "complete",
   "created_at": "...",
   "updated_at": "..."
@@ -890,6 +983,17 @@ or role-agent response request:
 Clients should treat thinking feedback like latest tool output: hide it by
 default, and only reveal it for the current or most recently completed assistant
 turn when the user enables tool/diagnostic output.
+
+Identity notes:
+
+- `identity_id` and `identity` describe the presentation identity used for
+  authorship when the message was created.
+- `user_id` is redacted to `null` for private identities. It is only exposed in
+  normal message payloads when the identity linkage was disclosed.
+- snapshot fields preserve the visible identity name and public ID even if the
+  identity is renamed later.
+- `identity_link_disclosed = false` means normal participant surfaces should not
+  reveal that identity's owning user or core identity.
 
 ### `ConversationSummary`
 
@@ -1161,14 +1265,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":19}
+{"protocol_version":22}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 19,
+  "protocol_version": 21,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1207,7 +1311,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 19,
+  "protocol_version": 21,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1217,7 +1321,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 19,
+  "protocol_version": 21,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1262,6 +1366,184 @@ Result:
 
 The returned payload has the same shape as `auth.status` plus a refreshed
 `settings` snapshot.
+
+### `identity.list`
+
+Lists the current authenticated user's identities, including disabled identities
+so management UIs can show prior facets.
+
+Params:
+
+```json
+{}
+```
+
+Result:
+
+```json
+{"identities": [Identity, "..."]}
+```
+
+The returned identities include private current-user management fields such as
+`browser_storage_key`. Participant summaries embedded in messages and
+subscriptions are smaller and omit those fields.
+
+### `identity.query`
+
+Returns public information for one identity on this backend by stable ID. This
+is the first identity-server query interface: an AIFW backend can answer
+identity lookups without exposing the local owner graph.
+
+Params:
+
+```json
+{"stable_id": "ident_7Jm..."}
+```
+
+Result:
+
+```json
+{"identity": Identity}
+```
+
+The result omits private fields such as `browser_storage_key` and
+`parent_identity_id`. Private identities do not disclose `owner_user_id`.
+Exposure entries are reduced to public handle metadata.
+
+### `identity.create`
+
+Creates a human facet for the current authenticated `admin` or `user` account.
+Role-agent accounts have one default agent identity and cannot create facets in
+this version.
+
+Params:
+
+```json
+{
+  "name": "Work Bill",
+  "description": "",
+  "link_policy": "private",
+  "exposures": [
+    {
+      "key": "is_human",
+      "value": true,
+      "disclosure_mode": "verify_only"
+    }
+  ],
+  "credentials": [
+    {
+      "grantor": "Google",
+      "payload": {"scope": ["email"]},
+      "rights": ["oauth"]
+    }
+  ]
+}
+```
+
+`display_name` is accepted as an alias for `name` for UI compatibility.
+`link_policy` defaults to `private`. Use `disclosed` only when the facet should
+intentionally reveal linkage to the owning backend user. Exposure entries get
+opaque `exp_...` handles if the caller does not supply one.
+
+Result:
+
+```json
+{"identity": Identity}
+```
+
+The backend-advertised tool form uses the same name, `identity.create`, and the
+same parameters.
+
+### `identity.update`
+
+Updates an identity owned by the current authenticated user.
+
+Params:
+
+```json
+{
+  "identity_id": 12,
+  "display_name": "Work Bill",
+  "description": "Work-facing profile",
+  "link_policy": "private"
+}
+```
+
+Omitted profile fields keep their previous values.
+
+Result:
+
+```json
+{"identity": Identity}
+```
+
+### `identity.alter`
+
+Changes non-name aspects of an identity the current user has rights to manage.
+The owner can alter their own identities; admins can alter any local identity.
+If no identity target is supplied, the backend uses the current account's
+default core or agent identity.
+
+Params:
+
+```json
+{
+  "identity_id": 12,
+  "description": "Updated work-facing note",
+  "link_policy": "private",
+  "disabled": false,
+  "add_exposures": [
+    {
+      "key": "citizen_of_us",
+      "value": true,
+      "disclosure_mode": "verify_only"
+    }
+  ],
+  "remove_exposure_handles": ["exp_old..."],
+  "add_credentials": [
+    {
+      "grantor": "Google",
+      "payload": {"scope": ["email"]},
+      "rights": ["oauth"]
+    }
+  ],
+  "remove_credential_names": ["old_grantor"]
+}
+```
+
+`stable_id` or `identity_stable_id` may be used instead of `identity_id`.
+`identity.alter` intentionally does not accept `name` or `display_name`; use
+`identity.update` for explicit UI-driven renames. Sending `exposures` replaces
+the exposure list, while `add_exposures` appends entries. Sending `credentials`
+replaces the private credential list, while `add_credentials` adds or replaces
+credentials by normalized name.
+
+Result:
+
+```json
+{"identity": Identity}
+```
+
+The backend-advertised tool form uses the same name, `identity.alter`, and the
+same parameters.
+
+### `identity.disable`
+
+Disables a facet owned by the current authenticated user.
+
+Params:
+
+```json
+{"identity_id": 12}
+```
+
+Result:
+
+```json
+{"identity": Identity}
+```
+
+Core human identities and default agent identities cannot be disabled.
 
 ### `executor.register`
 
@@ -1685,6 +1967,12 @@ The backend persists the trace as a `role = "tool"` message with
 
 Completes an accepted role-agent response request by appending a normal visible
 `role = "agent"` message in that request's conversation.
+
+For private command requests created by `!@<name> <message>`, where
+`host_payload_json.kind = "private_agent_command"`, the backend completes the
+request without appending a public message. The response is returned to the
+requesting client as `chat.private_response`; the completed response request has
+`response_message_id = null`.
 
 Params:
 
@@ -2570,6 +2858,33 @@ Broadcasts:
 
 - `workspace.changed` with `reason = "local_alias_created"`
 
+### `workspace.set_node_hidden`
+
+Params:
+
+```json
+{
+  "node_id": 10,
+  "hidden": true
+}
+```
+
+Sets or clears the metadata-backed hidden flag for a writable local node.
+Hidden nodes remain in `workspace.load` results, but clients should filter them
+and their descendants unless a local "show hidden" UI setting is enabled.
+
+Result:
+
+```json
+{
+  "node": TreeNode
+}
+```
+
+Broadcasts:
+
+- `workspace.changed` with `reason = "node_hidden_updated"`
+
 ### `workspace.update_category_settings`
 
 Params:
@@ -2734,8 +3049,17 @@ bot accounts.
 Params:
 
 ```json
-{"conversation_id": 100, "subscribed": true}
+{
+  "conversation_id": 100,
+  "subscribed": true,
+  "identity_id": 12
+}
 ```
+
+`identity_id` is optional. Clients may send `identity_stable_id` instead. If
+neither is supplied, the backend uses the current account's default core or
+agent identity. Explicit identities must belong to the current authenticated
+user and must not be disabled.
 
 Result:
 
@@ -3262,9 +3586,15 @@ Params:
 ```json
 {
   "conversation_id": 100,
-  "text": "Write a summary of this plan."
+  "text": "Write a summary of this plan.",
+  "identity_id": 12
 }
 ```
+
+`identity_id` is optional. Clients may send `identity_stable_id` instead. If
+neither is supplied, the backend uses the current account's default core or
+agent identity. Explicit identities must belong to the current authenticated
+user and must not be disabled.
 
 Behavior:
 
@@ -3282,6 +3612,8 @@ Immediate result:
   "user_message": Message
 }
 ```
+
+`chat.append_message` accepts the same params and returns the same shape.
 
 Broadcasts to all clients:
 
@@ -3331,6 +3663,41 @@ Successful command result:
 
 Invite command failures are normal request errors, so only the requesting client
 receives them.
+
+Protocol version 22 adds a private inline command:
+
+```text
+!@<name> <message>
+```
+
+The backend resolves `<name>` against a registered role=`agent` already present
+in the conversation, or a connected subscribed member of that conversation. The
+command text is not persisted as a public chat message. For role-agent targets,
+the backend creates an accepted private `AgentResponseRequest` with
+`host_payload_json.kind = "private_agent_command"` and sends
+`agent.response_requested` directly to the target agent. That request is omitted
+from ordinary response-request snapshots except for the requester and target.
+
+Successful private agent command result:
+
+```json
+{
+  "command": "private_agent_message",
+  "conversation_id": 100,
+  "node_id": 25,
+  "target_user_id": 12,
+  "target_login_name": "helper",
+  "target_display_name": "Helper",
+  "response_request": AgentResponseRequest,
+  "message": Message,
+  "status_message": "Sent privately to Helper."
+}
+```
+
+For connected human members, the result uses `command = "private_message"` and
+the backend sends `chat.private_message` only to that target user's active
+sessions. Missing, ambiguous, disconnected, or not-present targets are normal
+request errors visible only to the requesting client.
 
 When a role=`agent` client reconnects and calls `agent.register`, the response
 includes `conversation_memberships` for persisted channel memberships that are
@@ -3675,12 +4042,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=19`.
+server after connecting to `/ws?protocol_version=22`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":19}
+{"client_id":"server-generated-id","protocol_version":22}
 ```
 
 ### `connector.request`
@@ -3732,6 +4099,7 @@ Current reasons include:
 - `conversation_created`
 - `conversation_updated`
 - `node_moved`
+- `node_hidden_updated`
 - `node_deleted`
 - `node_restored`
 - `remote_alias_updated`
@@ -3952,6 +4320,45 @@ Data:
 
 `backend_tools` contains backend-advertised conversation-scoped tools available
 for that turn, such as `agent.address`.
+
+### `chat.private_message`
+
+Delivered only to the connected target user's active sessions when another
+member sends `!@<name> <message>` to a human member of the same conversation.
+The message is transient and is not part of `conversation.get_snapshot`.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "private": true,
+  "target_user_id": 12,
+  "sender_user_id": 7,
+  "message": Message
+}
+```
+
+### `chat.private_response`
+
+Delivered only to the requester when a role=`agent` answers a private
+`!@<name> <message>` command. The response is transient and is not part of
+`conversation.get_snapshot`.
+
+Data:
+
+```json
+{
+  "conversation_id": 100,
+  "node_id": 25,
+  "private": true,
+  "target_user_id": 7,
+  "agent_user_id": 12,
+  "response_request": AgentResponseRequest,
+  "message": Message
+}
+```
 
 ### `agent.response_requested`
 
@@ -4347,7 +4754,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":19}`
+1. `POST /session/open` with `{"protocol_version":22}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -4356,7 +4763,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=19`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=22`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

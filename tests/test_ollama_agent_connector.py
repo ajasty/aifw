@@ -1047,6 +1047,48 @@ agents:
         self.assertIn("please answer", response_messages[-1]["content"])
         self.assertIn("req-1", response_messages[-1]["content"])
 
+    def test_private_agent_command_prompt_omits_transcript_context(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="Be careful with identity changes.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content_markdown": "This public chat text must not leak.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    }
+                ]
+            },
+            event_payload={"backend_tools": []},
+            response_request={
+                "reason": "rotate the shopping credential",
+                "host_payload_json": {
+                    "kind": "private_agent_command",
+                    "text": "rotate the shopping credential",
+                    "requested_by": {"display_name": "Bill"},
+                },
+            },
+        )
+
+        combined = "\n".join(item["content"] for item in messages)
+        self.assertIn("private direct command", messages[0]["content"])
+        self.assertIn("No conversation transcript is provided", messages[0]["content"])
+        self.assertIn("rotate the shopping credential", messages[-1]["content"])
+        self.assertNotIn("This public chat text must not leak", combined)
+
     def test_response_prompt_emphasizes_agent_address_when_available(self) -> None:
         agent = ConnectorAgentRecord(
             id=1,
@@ -1356,6 +1398,54 @@ agents:
         self.assertEqual(method, "agent.address")
         self.assertEqual(params["conversation_id"], 73)
         self.assertEqual(params["target_agent"], "@all")
+        self.assertNotIn("tool_name", params)
+        self.assertNotIn("request_message_id", params)
+
+    def test_identity_backend_tool_uses_backend_rpc(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "identity.alter":
+                    return {"identity": {"stable_id": "ident_test", "exposures": []}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="consulting-agent",
+            display_name="Consulting Agent",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=OllamaChatClient(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0)),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        result = worker._execute_backend_tool_request(
+            connection,
+            conversation_id=73,
+            tool_name="identity.alter",
+            arguments={"description": "Updated agent identity"},
+            request_message_id=999,
+        )
+
+        self.assertIn("ident_test", result)
+        self.assertEqual(len(connection.calls), 1)
+        method, params, _timeout = connection.calls[0]
+        self.assertEqual(method, "identity.alter")
+        self.assertEqual(params["description"], "Updated agent identity")
         self.assertNotIn("tool_name", params)
         self.assertNotIn("request_message_id", params)
 

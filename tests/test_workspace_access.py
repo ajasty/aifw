@@ -156,6 +156,49 @@ class WorkspaceAccessTests(unittest.TestCase):
             self.assertTrue(alias_options.can_move)
             self.assertEqual(nested_alias.parent_id, alias_parent.id)
 
+    def test_move_into_alias_uses_target_as_backing_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            _, bob, root_node, category_node, _, _ = self._seed_shared_workspace(backend)
+            movable = backend.tree_repository.create(
+                project_id=root_node.project_id,
+                parent_id=root_node.id,
+                node_type="category",
+                title="Movable",
+                metadata_json={},
+            )
+
+            admin_tool._change_perm(backend.database, "bob", "Shared", "read,write", add=True)
+
+            token = set_current_user(bob)
+            try:
+                _, personal_root = backend.workspace_service.create_project(PERSONAL_PROJECT_NAME, "")
+                alias_parent = backend.workspace_service.create_local_alias(personal_root.id, category_node.id)
+                moved = backend.workspace_service.move_node(movable.id, alias_parent.id)
+            finally:
+                reset_current_user(token)
+
+            self.assertEqual(moved.parent_id, category_node.id)
+
+    def test_write_access_can_toggle_node_hidden_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            _, bob, _, category_node, _, _ = self._seed_shared_workspace(backend)
+
+            admin_tool._change_perm(backend.database, "bob", "Shared", "read,write", add=True)
+
+            token = set_current_user(bob)
+            try:
+                hidden = backend.workspace_service.set_node_hidden(category_node.id, True)
+                visible = backend.workspace_service.set_node_hidden(category_node.id, False)
+            finally:
+                reset_current_user(token)
+
+            self.assertTrue(hidden.hidden)
+            self.assertTrue(hidden.metadata_json["hidden"])
+            self.assertFalse(visible.hidden)
+            self.assertNotIn("hidden", visible.metadata_json)
+
     def _seed_shared_workspace(self, backend) -> tuple[User, User, TreeNode, TreeNode, TreeNode, Conversation]:
         alice = backend.user_repository.create(
             login_name="alice",

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import binascii
+import hashlib
 from contextlib import suppress
 from dataclasses import asdict, replace
 from dataclasses import field
@@ -90,6 +91,7 @@ from .serializers import (
     serialize_conversation,
     serialize_dataclass,
     serialize_effective_config,
+    serialize_message,
     serialize_move_targets,
     serialize_project_summary,
     serialize_tool_request,
@@ -1078,6 +1080,23 @@ class WorkspaceJSONServer:
             return True
         return False
 
+    def _response_request_visible_to_session(
+        self,
+        response_request: AgentResponseRequest,
+        session: ClientSession | None,
+    ) -> bool:
+        if not _response_request_is_private_agent_command(response_request):
+            return True
+        if session is None:
+            return False
+        user = self._refresh_session_user(session)
+        if user is None:
+            return False
+        return user.id in {
+            response_request.requested_by_user_id,
+            response_request.target_user_id,
+        }
+
     @staticmethod
     def _event_conversation_id(data: dict[str, object]) -> int | None:
         direct = _coerce_int(data.get("conversation_id"))
@@ -1314,6 +1333,18 @@ class WorkspaceJSONServer:
                 return self._auth_logout(client_id)
             if self._method_requires_identity(method) and current_user is None:
                 raise PermissionError("Authentication is required for this method.")
+            if method == "identity.query":
+                return self._identity_query(params)
+            if method == "identity.list":
+                return self._identity_list()
+            if method == "identity.create":
+                return self._identity_create(params)
+            if method == "identity.update":
+                return self._identity_update(params)
+            if method == "identity.alter":
+                return self._identity_alter(params)
+            if method == "identity.disable":
+                return self._identity_disable(params)
             if method == "settings.get":
                 return self._settings_snapshot()
             if method == "settings.update":
@@ -1601,6 +1632,8 @@ class WorkspaceJSONServer:
                 return {
                     "options": payload
                 }
+            if method == "workspace.set_node_hidden":
+                return self._workspace_set_node_hidden(params)
             if method == "workspace.create_project":
                 return self._workspace_create_project(params)
             if method == "workspace.update_project_settings":
@@ -1647,6 +1680,7 @@ class WorkspaceJSONServer:
                         statuses={"pending", "accepted"},
                         limit=100,
                     )
+                    if self._response_request_visible_to_session(response_request, session)
                 ]
                 snapshot["can_moderate"] = self._session_can_moderate_conversation(session, conversation_id)
                 snapshot["state_token"] = self._conversation_state_token(
@@ -1778,6 +1812,7 @@ class WorkspaceJSONServer:
             "auth.status",
             "auth.login",
             "auth.logout",
+            "identity.query",
             "executor.register",
             "executor.list_global",
             "executor.heartbeat",
@@ -1921,7 +1956,7 @@ class WorkspaceJSONServer:
             )
             if subscription is not None:
                 subscription_signature = (
-                    f"{subscription.user_id}:{subscription.last_event_id}:"
+                    f"{subscription.user_id}:{subscription.identity_id or ''}:{subscription.last_event_id}:"
                     f"{subscription.last_seen_event_id}:{subscription.updated_at}"
                 )
         return (
@@ -1931,6 +1966,154 @@ class WorkspaceJSONServer:
             f"|agent_memberships:{membership_count}:{membership_updated_at}"
             f"|subscription:{current_user_id or ''}:{subscription_signature}"
         )
+
+    def _identity_list(self) -> dict[str, object]:
+        user = self._require_current_user()
+        identities = self.backend.identity_repository.list_for_user(user.id, include_disabled=True)
+        return {"identities": [self._serialize_identity(identity, include_private=True) for identity in identities]}
+
+    def _identity_query(self, params: dict[str, object]) -> dict[str, object]:
+        stable_id = _optional_str(params.get("stable_id") or params.get("identity_stable_id"))
+        if not stable_id:
+            raise ValueError("identity.query requires stable_id.")
+        identity = self.backend.identity_repository.get_by_stable_id(stable_id)
+        if identity is None or identity.disabled:
+            raise LookupError(f"Identity {stable_id} was not found")
+        return {"identity": self._serialize_identity(identity, include_private=False)}
+
+    def _identity_create(self, params: dict[str, object]) -> dict[str, object]:
+        user = self._require_current_user()
+        if user.role not in {"admin", "user"}:
+            raise PermissionError("Only human users can create facets.")
+        display_name = _optional_str(params.get("display_name") or params.get("name"))
+        if display_name is None:
+            raise ValueError("identity.create requires name.")
+        identity = self.backend.identity_repository.create_facet(
+            owner_user_id=user.id,
+            display_name=display_name,
+            description=_optional_str(params.get("description")) or "",
+            link_policy=_optional_str(params.get("link_policy")) or "private",
+        )
+        add_exposures = _list_of_dict(params.get("exposures") or params.get("add_exposures"))
+        add_credentials = _list_of_dict(params.get("credentials") or params.get("add_credentials"))
+        if add_exposures or add_credentials:
+            identity = self.backend.identity_repository.alter(
+                identity.id,
+                actor_user_id=user.id,
+                actor_is_admin=user.role == "admin",
+                add_exposures=add_exposures,
+                add_credentials=add_credentials,
+            )
+        return {"identity": self._serialize_identity(identity, include_private=True)}
+
+    def _identity_update(self, params: dict[str, object]) -> dict[str, object]:
+        user = self._require_current_user()
+        identity_id = _require_int(params, "identity_id")
+        existing = self.backend.identity_repository.get_for_user(identity_id, user_id=user.id)
+        if existing is None:
+            raise LookupError(f"Identity {identity_id} was not found")
+        identity = self.backend.identity_repository.update_profile(
+            identity_id,
+            owner_user_id=user.id,
+            display_name=_optional_str(params.get("display_name")) or existing.display_name,
+            description=_optional_str(params.get("description")) if "description" in params else existing.description,
+            link_policy=_optional_str(params.get("link_policy")) or existing.link_policy,
+        )
+        return {"identity": self._serialize_identity(identity, include_private=True)}
+
+    def _identity_alter(self, params: dict[str, object]) -> dict[str, object]:
+        user = self._require_current_user()
+        if "display_name" in params or "name" in params:
+            raise ValueError("identity.alter does not change identity names.")
+        identity_id = _optional_int(params.get("identity_id"))
+        identity_stable_id = _optional_str(params.get("stable_id") or params.get("identity_stable_id"))
+        existing = (
+            self.backend.identity_repository.get(identity_id)
+            if identity_id is not None
+            else (
+                self.backend.identity_repository.get_by_stable_id(identity_stable_id)
+                if identity_stable_id
+                else self.backend.identity_repository.get_default_for_user(user.id, role=user.role)
+            )
+        )
+        if existing is None:
+            raise LookupError("Identity was not found")
+        if existing.owner_user_id != user.id and user.role != "admin":
+            raise PermissionError("You do not have rights to alter this identity.")
+        identity = self.backend.identity_repository.alter(
+            existing.id,
+            actor_user_id=user.id,
+            actor_is_admin=user.role == "admin",
+            description=str(params.get("description") or "").strip() if "description" in params else None,
+            link_policy=_optional_str(params.get("link_policy")) if "link_policy" in params else None,
+            disabled=_optional_bool(params.get("disabled")) if "disabled" in params else None,
+            exposures=_list_of_dict(params.get("exposures")) if "exposures" in params else None,
+            add_exposures=_list_of_dict(params.get("add_exposures")) if "add_exposures" in params else None,
+            remove_exposure_handles=_list_of_str(params.get("remove_exposure_handles"))
+            if "remove_exposure_handles" in params
+            else None,
+            credentials=_list_of_dict(params.get("credentials")) if "credentials" in params else None,
+            add_credentials=_list_of_dict(params.get("add_credentials")) if "add_credentials" in params else None,
+            remove_credential_names=_list_of_str(params.get("remove_credential_names"))
+            if "remove_credential_names" in params
+            else None,
+        )
+        return {"identity": self._serialize_identity(identity, include_private=True)}
+
+    def _identity_disable(self, params: dict[str, object]) -> dict[str, object]:
+        user = self._require_current_user()
+        identity = self.backend.identity_repository.disable(_require_int(params, "identity_id"), owner_user_id=user.id)
+        return {"identity": self._serialize_identity(identity, include_private=True)}
+
+    def _require_current_user(self) -> User:
+        user_id = self.backend.settings_service.get_current_user_id()
+        if user_id is None:
+            raise PermissionError("Authentication is required.")
+        user = self.backend.user_repository.get(user_id)
+        if user is None or user.disabled:
+            raise PermissionError("Authentication is required.")
+        return user
+
+    def _serialize_identity(self, identity: object, *, include_private: bool = False) -> dict[str, object]:
+        link_policy = str(getattr(identity, "link_policy", "private") or "private")
+        payload: dict[str, object] = {
+            "id": int(getattr(identity, "id")),
+            "stable_id": str(getattr(identity, "stable_id", "") or ""),
+            "kind": str(getattr(identity, "kind", "") or ""),
+            "display_name": str(getattr(identity, "display_name", "") or ""),
+            "description": str(getattr(identity, "description", "") or ""),
+            "link_policy": link_policy,
+            "disclosed_owner_user_id": (
+                int(getattr(identity, "owner_user_id")) if link_policy == "disclosed" else None
+            ),
+            "disabled": bool(getattr(identity, "disabled", False)),
+            "created_at": str(getattr(identity, "created_at", "") or ""),
+            "updated_at": str(getattr(identity, "updated_at", "") or ""),
+        }
+        if include_private:
+            payload["browser_storage_key"] = getattr(identity, "browser_storage_key", None)
+            payload["parent_identity_id"] = getattr(identity, "parent_identity_id", None)
+            payload["exposures"] = _identity_exposures(getattr(identity, "metadata_json", {}), include_private=True)
+            payload["credentials"] = _identity_credentials(getattr(identity, "metadata_json", {}), include_private=True)
+        else:
+            payload["exposures"] = _identity_exposures(getattr(identity, "metadata_json", {}), include_private=False)
+            payload["credentials"] = _identity_credentials(getattr(identity, "metadata_json", {}), include_private=False)
+        return payload
+
+    def _resolve_current_identity(self, params: dict[str, object]) -> object | None:
+        user = self._require_current_user()
+        identity_id = _optional_int(params.get("identity_id"))
+        identity_stable_id = _optional_str(params.get("identity_stable_id")) or ""
+        if identity_id is not None:
+            identity = self.backend.identity_repository.get_for_user(identity_id, user_id=user.id)
+        elif identity_stable_id:
+            identity = self.backend.identity_repository.get_by_stable_id_for_user(identity_stable_id, user_id=user.id)
+        else:
+            identity = self.backend.identity_repository.get_default_for_user(user.id, role=user.role)
+        if identity_id is not None or identity_stable_id:
+            if identity is None or identity.disabled:
+                raise LookupError("Identity was not found for the current user.")
+        return identity
 
     def _settings_update(self, params: dict[str, object]) -> dict[str, object]:
         if not self.backend.settings_service.current_user_is_admin():
@@ -2231,6 +2414,17 @@ class WorkspaceJSONServer:
         self.broadcast_event("workspace.changed", {"reason": "local_alias_created", "project_id": node.project_id, "node_id": node.id})
         return {"node": self._serialize_node(node)}
 
+    def _workspace_set_node_hidden(self, params: dict[str, object]) -> dict[str, object]:
+        node = self.backend.workspace_service.set_node_hidden(
+            self._node_param(params, "node_id"),
+            _require_bool(params, "hidden"),
+        )
+        self.broadcast_event(
+            "workspace.changed",
+            {"reason": "node_hidden_updated", "project_id": node.project_id, "node_id": node.id, "hidden": node.hidden},
+        )
+        return {"node": self._serialize_node(node)}
+
     def _workspace_create_conversation(self, params: dict[str, object]) -> dict[str, object]:
         tree_node, conversation = self.backend.workspace_service.create_conversation_with_project_defaults(
             self._node_param(params, "selected_node_id"),
@@ -2334,9 +2528,11 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
+        identity = self._resolve_current_identity(params) if subscribed else None
         subscription = self.backend.workspace_service.set_conversation_subscription(
             conversation_id,
             subscribed=subscribed,
+            identity_id=getattr(identity, "id", None) if identity is not None else None,
             current_event_id=self._change_event_repository.latest_id(),
         )
         user_id = self.backend.settings_service.get_current_user_id()
@@ -3452,6 +3648,12 @@ class WorkspaceJSONServer:
             statuses=set(_list_of_str(params.get("statuses"))) or None,
             limit=_optional_int(params.get("limit")) or 100,
         )
+        session = self._require_client_session(client_id)
+        requests = [
+            response_request
+            for response_request in requests
+            if self._response_request_visible_to_session(response_request, session)
+        ]
         return {"response_requests": [serialize_agent_response_request(item) for item in requests]}
 
     def _agent_raise_hand(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
@@ -3534,6 +3736,41 @@ class WorkspaceJSONServer:
         if conversation is None:
             raise LookupError(f"Conversation {response_request.conversation_id} was not found")
         text = _decode_basic_html_entities(_require_str(params, "text"))
+        if _response_request_is_private_agent_command(response_request):
+            completed = self.backend.agent_response_request_repository.complete_private(response_request.id)
+            private_message = _private_chat_message_payload(
+                conversation_id=response_request.conversation_id,
+                role="agent",
+                text=text,
+                participant_user=user,
+                target_user=None,
+                direction="response",
+                request_id=response_request.id,
+            )
+            event_payload = {
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "private": True,
+                "target_user_id": response_request.requested_by_user_id,
+                "agent_user_id": user.id,
+                "response_request": serialize_agent_response_request(completed),
+                "message": private_message,
+            }
+            delivered_to: set[str] = set()
+            if response_request.requested_by_client_id:
+                self.send_event(response_request.requested_by_client_id, "chat.private_response", event_payload)
+                delivered_to.add(response_request.requested_by_client_id)
+            if response_request.requested_by_user_id is not None:
+                for target_client_id in self._client_ids_for_user(response_request.requested_by_user_id):
+                    if target_client_id in delivered_to:
+                        continue
+                    self.send_event(target_client_id, "chat.private_response", event_payload)
+                    delivered_to.add(target_client_id)
+            return {
+                "private": True,
+                "response_request": serialize_agent_response_request(completed),
+                "message": private_message,
+            }
         structured = {
             "participant_kind": "agent",
             "participant_role": "agent",
@@ -3579,7 +3816,7 @@ class WorkspaceJSONServer:
                 "conversation_id": response_request.conversation_id,
                 "node_id": conversation.tree_node_id,
                 "response_request": serialize_agent_response_request(completed),
-                "message": serialize_dataclass(message),
+                "message": serialize_message(message),
             },
         )
         self._notify_agent_chat_message(
@@ -3590,7 +3827,7 @@ class WorkspaceJSONServer:
         )
         return {
             "response_request": serialize_agent_response_request(completed),
-            "message": serialize_dataclass(message),
+            "message": serialize_message(message),
         }
 
     def _agent_response_thinking(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
@@ -3651,7 +3888,7 @@ class WorkspaceJSONServer:
                 "message_id": message.id,
             },
         )
-        return {"message": serialize_dataclass(message)}
+        return {"message": serialize_message(message)}
 
     def _find_agent_response_thinking_message(self, response_request: AgentResponseRequest) -> Message | None:
         for message in reversed(self.backend.message_repository.list_by_conversation(response_request.conversation_id)):
@@ -3842,7 +4079,7 @@ class WorkspaceJSONServer:
                 {
                     "conversation_id": conversation_id,
                     "node_id": conversation.tree_node_id,
-                    "message": serialize_dataclass(latest_message),
+                    "message": serialize_message(latest_message),
                     "reason": "subscription_replay",
                     "subscription_update_available": True,
                     "subscription": subscription,
@@ -4024,6 +4261,110 @@ class WorkspaceJSONServer:
                 return registration, target_user
         registration = text_capable[0]
         raise PermissionError(f"Bot {registration.display_name or registration.login_name} cannot access this conversation.")
+
+    def _resolve_present_agent_for_private_message(
+        self,
+        target: str,
+        conversation_id: int,
+    ) -> tuple[AgentRegistration, User] | None:
+        normalized = _normalize_private_message_target(target)
+        if not normalized:
+            raise ValueError("Usage: !@<name> <message>")
+        registrations = [
+            registration
+            for registration in self._list_agent_registrations()
+            if registration.user_id is not None
+        ]
+        login_matches = [
+            registration
+            for registration in registrations
+            if normalize_login_name(registration.login_name) == normalized
+        ]
+        display_matches = [
+            registration
+            for registration in registrations
+            if normalize_login_name(registration.display_name) == normalized
+        ]
+        matches = login_matches or display_matches
+        if not matches:
+            return None
+        users_by_id: dict[int, User] = {}
+        for registration in matches:
+            if registration.user_id is None:
+                continue
+            user = self.backend.user_repository.get(registration.user_id)
+            if user is not None:
+                users_by_id[user.id] = user
+        if len(users_by_id) > 1:
+            raise ValueError(f"Name {target!r} is ambiguous; use login name.")
+        if not users_by_id:
+            return None
+        target_user = next(iter(users_by_id.values()))
+        if target_user.disabled or target_user.role != "agent":
+            return None
+        sorted_matches = sorted(
+            matches,
+            key=lambda item: (
+                item.display_name.casefold(),
+                item.login_name.casefold(),
+                item.client_id,
+            ),
+        )
+        text_capable = [
+            registration
+            for registration in sorted_matches
+            if "text" in {mode.casefold() for mode in registration.supported_response_modes}
+        ]
+        if not text_capable:
+            registration = sorted_matches[0]
+            raise PermissionError(f"{registration.display_name or registration.login_name} does not support text responses.")
+        for registration in text_capable:
+            if not self._agent_registration_can_access_conversation(registration, conversation_id):
+                continue
+            if self._agent_can_hear_conversation(registration, conversation_id):
+                return registration, target_user
+        raise LookupError(f"{target!r} is not in this chat.")
+
+    def _resolve_present_chat_member_for_private_message(self, target: str, conversation_id: int) -> User:
+        normalized = _normalize_private_message_target(target)
+        if not normalized:
+            raise ValueError("Usage: !@<name> <message>")
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        subscribed_user_ids = set(
+            self.backend.conversation_subscription_repository.list_by_node(int(conversation.tree_node_id)).keys()
+        )
+        if not subscribed_user_ids:
+            raise LookupError(f"{target!r} is not in this chat.")
+        users = [
+            user
+            for user_id in sorted(subscribed_user_ids)
+            for user in [self.backend.user_repository.get(user_id)]
+            if user is not None and not user.disabled
+        ]
+        login_matches = [user for user in users if normalize_login_name(user.login_name) == normalized]
+        display_matches = [user for user in users if normalize_login_name(user.display_name) == normalized]
+        matches = login_matches or display_matches
+        if not matches:
+            raise LookupError(f"{target!r} is not in this chat.")
+        user_ids = {user.id for user in matches}
+        if len(user_ids) > 1:
+            raise ValueError(f"Name {target!r} is ambiguous; use login name.")
+        target_user = matches[0]
+        if not self._client_ids_for_user(target_user.id):
+            raise LookupError(f"{target!r} is not connected.")
+        return target_user
+
+    def _client_ids_for_user(self, user_id: int) -> list[str]:
+        client_ids: list[str] = []
+        with self._client_sessions_lock:
+            sessions = list(self._client_sessions.values())
+        for session in sessions:
+            user = self._refresh_session_user(session)
+            if user is not None and user.id == int(user_id):
+                client_ids.append(session.client_id)
+        return client_ids
 
     def _resolve_agent_user(self, params: dict[str, object], *, required: bool) -> User | None:
         target_user: User | None = None
@@ -4219,7 +4560,7 @@ class WorkspaceJSONServer:
         payload: dict[str, object] = {
             "conversation_id": conversation_id,
             "node_id": conversation.tree_node_id if conversation is not None else None,
-            "message": serialize_dataclass(message),
+            "message": serialize_message(message),
             "reason": reason,
         }
         if cause_request_id:
@@ -4410,11 +4751,21 @@ class WorkspaceJSONServer:
     def _chat_append_message(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
+        private_target = _parse_private_message_command(text)
+        if private_target is not None:
+            target, private_text = private_target
+            return self._chat_private_message(client_id, conversation_id, target, private_text)
         invite_target = _parse_invite_command(text)
         if invite_target is not None:
             return self._chat_invite_agent(client_id, conversation_id, invite_target)
         titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
-        user_message = self.backend.chat_session_service.append_user_message(conversation_id, text)
+        identity = self._resolve_current_identity(params)
+        user_message = self.backend.chat_session_service.append_user_message(
+            conversation_id,
+            text,
+            human_name=getattr(identity, "display_name", None) if identity is not None else None,
+            identity_id=getattr(identity, "id", None) if identity is not None else None,
+        )
         self.broadcast_event(
             "conversation.changed",
             {
@@ -4432,7 +4783,7 @@ class WorkspaceJSONServer:
         return {
             "conversation_id": conversation_id,
             "user_message_id": user_message.id,
-            "user_message": serialize_dataclass(user_message),
+            "user_message": serialize_message(user_message),
         }
 
     def _chat_invite_agent(self, client_id: str, conversation_id: int, target: str) -> dict[str, object]:
@@ -4508,6 +4859,108 @@ class WorkspaceJSONServer:
             "message": f"Invited {registration.display_name or registration.login_name}.",
         }
 
+    def _chat_private_message(
+        self,
+        client_id: str,
+        conversation_id: int,
+        target: str,
+        text: str,
+    ) -> dict[str, object]:
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        requester = self._require_current_user()
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+
+        agent_target = self._resolve_present_agent_for_private_message(target, conversation_id)
+        if agent_target is not None:
+            registration, target_user = agent_target
+            request = self._create_agent_response_request(
+                conversation_id=conversation_id,
+                target_user=target_user,
+                request_kind="direct",
+                status="accepted",
+                cause_request_id=None,
+                cause_message_id=None,
+                requested_by_client_id=client_id,
+                reason=text,
+                host_payload_json={
+                    "kind": "private_agent_command",
+                    "target": target,
+                    "text": text,
+                    "no_conversation_context": True,
+                    "requested_by": {
+                        "user_id": requester.id,
+                        "client_id": client_id,
+                        "login_name": requester.login_name,
+                        "display_name": requester.display_name,
+                    },
+                },
+                request_id=None,
+            )
+            self._send_agent_response_request(request)
+            outgoing_message = _private_chat_message_payload(
+                conversation_id=conversation_id,
+                role="user",
+                text=text,
+                participant_user=requester,
+                target_user=target_user,
+                direction="outbound",
+                request_id=request.id,
+            )
+            return {
+                "command": "private_agent_message",
+                "conversation_id": conversation_id,
+                "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+                "target_user_id": target_user.id,
+                "target_login_name": target_user.login_name,
+                "target_display_name": target_user.display_name or registration.display_name or registration.login_name,
+                "response_request": serialize_agent_response_request(request),
+                "message": outgoing_message,
+                "status_message": f"Sent privately to {target_user.display_name or target_user.login_name}.",
+            }
+
+        target_user = self._resolve_present_chat_member_for_private_message(target, conversation_id)
+        message_id_seed = f"private-user:{uuid.uuid4().hex}"
+        outbound_message = _private_chat_message_payload(
+            conversation_id=conversation_id,
+            role="user",
+            text=text,
+            participant_user=requester,
+            target_user=target_user,
+            direction="outbound",
+            request_id=message_id_seed,
+        )
+        inbound_message = _private_chat_message_payload(
+            conversation_id=conversation_id,
+            role="user",
+            text=text,
+            participant_user=requester,
+            target_user=target_user,
+            direction="inbound",
+            request_id=message_id_seed,
+        )
+        event_payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation.tree_node_id,
+            "private": True,
+            "target_user_id": target_user.id,
+            "sender_user_id": requester.id,
+            "message": inbound_message,
+        }
+        for target_client_id in self._client_ids_for_user(target_user.id):
+            self.send_event(target_client_id, "chat.private_message", event_payload)
+        return {
+            "command": "private_message",
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "target_user_id": target_user.id,
+            "target_login_name": target_user.login_name,
+            "target_display_name": target_user.display_name,
+            "message": outbound_message,
+            "status_message": f"Sent privately to {target_user.display_name or target_user.login_name}.",
+        }
+
     def _chat_respond_as_agent(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         agent_id = _require_int(params, "agent_id")
@@ -4520,7 +4973,7 @@ class WorkspaceJSONServer:
             "stream_id": stream.stream_id,
             "conversation_id": conversation_id,
             "assistant_message_id": prepared.assistant_message.id,
-            "assistant_message": serialize_dataclass(prepared.assistant_message),
+            "assistant_message": serialize_message(prepared.assistant_message),
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
 
@@ -4537,7 +4990,7 @@ class WorkspaceJSONServer:
             "stream_id": stream.stream_id,
             "conversation_id": conversation_id,
             "assistant_message_id": prepared.assistant_message.id,
-            "assistant_message": serialize_dataclass(prepared.assistant_message),
+            "assistant_message": serialize_message(prepared.assistant_message),
             "effective_config": serialize_effective_config(prepared.effective_config),
         }
 
@@ -5216,6 +5669,7 @@ class WorkspaceJSONServer:
                     },
                 )
             )
+        tools.extend(self._identity_tool_definitions_for_current_user())
         if include_web_image_search:
             tools.append(WEB_IMAGE_SEARCH_TOOL)
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
@@ -5233,6 +5687,7 @@ class WorkspaceJSONServer:
         tools: list[ProviderFunctionTool] = []
         if include_agent_address and self._can_address_other_conversations(conversation_id):
             tools.append(self._role_agent_address_tool_definition())
+        tools.append(self._identity_alter_tool_definition())
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
         return [tool_to_canonical_payload(tool) for tool in tools]
 
@@ -5277,6 +5732,111 @@ class WorkspaceJSONServer:
                             "For target_agent='@all', how long to wait for first replies before returning "
                             "the responses received so far. Defaults to 60 seconds."
                         ),
+                    },
+                },
+            },
+        )
+
+    def _identity_tool_definitions_for_current_user(self) -> list[ProviderFunctionTool]:
+        role = self.backend.settings_service.get_current_user_role()
+        if role in {"admin", "user"}:
+            return [self._identity_create_tool_definition(), self._identity_alter_tool_definition()]
+        if role == "agent":
+            return [self._identity_alter_tool_definition()]
+        return []
+
+    @staticmethod
+    def _identity_create_tool_definition() -> ProviderFunctionTool:
+        return ProviderFunctionTool(
+            name="identity.create",
+            description=(
+                "Create a child/local identity facet for the current authenticated human user. "
+                "Use this only when the human explicitly asks to create a persona or identity."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Display name for the new child identity.",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional private profile note for the identity.",
+                    },
+                    "link_policy": {
+                        "type": "string",
+                        "description": "Whether this identity discloses linkage to the owning user.",
+                        "enum": ["private", "disclosed"],
+                    },
+                    "exposures": {
+                        "type": "array",
+                        "description": "Optional exposure handles to attach to the new identity.",
+                        "items": {"type": "object"},
+                    },
+                    "credentials": {
+                        "type": "array",
+                        "description": "Optional third-party credential JSON objects to attach to the new identity.",
+                        "items": {"type": "object"},
+                    },
+                },
+            },
+        )
+
+    @staticmethod
+    def _identity_alter_tool_definition() -> ProviderFunctionTool:
+        return ProviderFunctionTool(
+            name="identity.alter",
+            description=(
+                "Alter non-name aspects of an identity you have rights to manage, including description, "
+                "link policy, disabled state for facets, opaque exposure handles, and private credentials. "
+                "This tool does not rename identities."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": [],
+                "properties": {
+                    "identity_id": {
+                        "type": "integer",
+                        "description": "Local numeric identity id. Use stable_id instead if only the public id is known.",
+                    },
+                    "stable_id": {
+                        "type": "string",
+                        "description": "Opaque stable identity id such as ident_...",
+                    },
+                    "description": {"type": "string"},
+                    "link_policy": {"type": "string", "enum": ["private", "disclosed"]},
+                    "disabled": {"type": "boolean"},
+                    "exposures": {
+                        "type": "array",
+                        "description": "Replace the identity's exposure handle list.",
+                        "items": {"type": "object"},
+                    },
+                    "add_exposures": {
+                        "type": "array",
+                        "description": "Append exposure handles without replacing existing ones.",
+                        "items": {"type": "object"},
+                    },
+                    "remove_exposure_handles": {
+                        "type": "array",
+                        "description": "Exposure handles to remove from this identity.",
+                        "items": {"type": "string"},
+                    },
+                    "credentials": {
+                        "type": "array",
+                        "description": "Replace the identity's private third-party credential JSON list.",
+                        "items": {"type": "object"},
+                    },
+                    "add_credentials": {
+                        "type": "array",
+                        "description": "Add or replace credentials by name without replacing unrelated credentials.",
+                        "items": {"type": "object"},
+                    },
+                    "remove_credential_names": {
+                        "type": "array",
+                        "description": "Credential names to remove from this identity.",
+                        "items": {"type": "string"},
                     },
                 },
             },
@@ -5340,6 +5900,15 @@ class WorkspaceJSONServer:
                     "Use `agent.address` when the human asks you to tell another room or a named agent in a different conversation to do something.",
                     "Pass the destination chat as its workspace path or conversation id, and the target agent by exact name when unique.",
                     "Use target_agent='@all' to ask all eligible agents in the destination room to reply there once.",
+                ]
+            )
+        if any(tool.name in {"identity.create", "identity.alter"} for tool in backend_tools):
+            lines.extend(
+                [
+                    "Identity management tools are available.",
+                    "Use `identity.create` only when the human explicitly asks to create a new persona or child identity.",
+                    "Use `identity.alter` to change non-name aspects such as description, link policy, disabled state, exposure handles, or credentials.",
+                    "Do not use identity tools to rename an identity or to disclose parent/core linkage unless the human explicitly asks.",
                 ]
             )
         if any(tool.name == "web_image_search" for tool in backend_tools):
@@ -5544,6 +6113,22 @@ class WorkspaceJSONServer:
                 arguments=arguments,
                 stop_requested=stop_requested,
             )
+        if tool_name == "identity.create":
+            return self._execute_identity_create_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
+        if tool_name == "identity.alter":
+            return self._execute_identity_alter_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
         if tool_name == "web_image_search":
             return self._execute_web_image_search_tool(
                 requested_by_client_id=requested_by_client_id,
@@ -5575,6 +6160,87 @@ class WorkspaceJSONServer:
                 stop_requested=stop_requested,
             )
         return format_tool_error_result(tool_name, f"Unknown backend tool: {tool_name}", status="unknown_tool")
+
+    def _execute_identity_create_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        return self._execute_identity_management_tool(
+            tool_name="identity.create",
+            requested_by_client_id=requested_by_client_id,
+            conversation_id=conversation_id,
+            assistant_message_id=assistant_message_id,
+            arguments=arguments,
+            stop_requested=stop_requested,
+            handler=lambda: self._identity_create(arguments),
+        )
+
+    def _execute_identity_alter_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        return self._execute_identity_management_tool(
+            tool_name="identity.alter",
+            requested_by_client_id=requested_by_client_id,
+            conversation_id=conversation_id,
+            assistant_message_id=assistant_message_id,
+            arguments=arguments,
+            stop_requested=stop_requested,
+            handler=lambda: self._identity_alter(arguments),
+        )
+
+    def _execute_identity_management_tool(
+        self,
+        *,
+        tool_name: str,
+        requested_by_client_id: str,
+        conversation_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+        handler: Callable[[], dict[str, object]],
+    ) -> str:
+        if stop_requested and stop_requested():
+            return format_tool_error_result(
+                tool_name,
+                f"Tool {tool_name} cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
+        try:
+            result = handler()
+            result_text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name=tool_name,
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=result_text,
+                arguments=arguments,
+                structured_json={"kind": tool_name.replace(".", "_"), "result": result},
+            )
+            return result_text
+        except Exception as exc:
+            error_text = format_tool_error_result(tool_name, exc)
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name=tool_name,
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=error_text,
+                arguments=arguments,
+                structured_json={"kind": tool_name.replace(".", "_"), "error": str(exc)},
+            )
+            return error_text
 
     def _execute_web_image_search_tool(
         self,
@@ -6684,7 +7350,7 @@ class WorkspaceJSONServer:
                     "stream_id": stream.stream_id,
                     "conversation_id": stream.conversation_id,
                     "response_id": response_id,
-                    "message": serialize_dataclass(message),
+                    "message": serialize_message(message),
                 },
             )
             self.broadcast_event(
@@ -6716,7 +7382,7 @@ class WorkspaceJSONServer:
                     "stream_id": stream.stream_id,
                     "conversation_id": stream.conversation_id,
                     "response_id": response_id,
-                    "message": serialize_dataclass(message),
+                    "message": serialize_message(message),
                 },
             )
             self.broadcast_event(
@@ -6748,7 +7414,7 @@ class WorkspaceJSONServer:
                         "stream_id": stream.stream_id,
                         "conversation_id": stream.conversation_id,
                         "response_id": recovered_response_id,
-                        "message": serialize_dataclass(message),
+                        "message": serialize_message(message),
                     },
                 )
                 self.broadcast_event(
@@ -6779,7 +7445,7 @@ class WorkspaceJSONServer:
                     "conversation_id": stream.conversation_id,
                     "response_id": response_id,
                     "error": str(exc),
-                    "message": serialize_dataclass(message),
+                    "message": serialize_message(message),
                 },
             )
             self.broadcast_event(
@@ -6927,7 +7593,7 @@ class WorkspaceJSONServer:
                 "conversation_id": stream.conversation_id,
                 "assistant_message_id": stream.assistant_message_id,
                 "delta": delta,
-                "message": serialize_dataclass(message),
+                "message": serialize_message(message),
             },
         )
 
@@ -7490,11 +8156,91 @@ def _parse_invite_command(value: object) -> str | None:
     return target
 
 
+def _parse_private_message_command(value: object) -> tuple[str, str] | None:
+    text = str(value or "").strip()
+    if not text.startswith("!@"):
+        return None
+    match = re.fullmatch(r"!@([^\s]+)(?:\s+([\s\S]+))?", text)
+    if match is None:
+        raise ValueError("Usage: !@<name> <message>")
+    target = str(match.group(1) or "").strip()
+    message = str(match.group(2) or "").strip()
+    if not target or not message:
+        raise ValueError("Usage: !@<name> <message>")
+    return target, message
+
+
 def _normalize_agent_invite_target(value: object) -> str:
     text = str(value or "").strip().strip("\"'")
     if text.startswith("@"):
         text = text[1:].strip()
     return normalize_login_name(text)
+
+
+def _normalize_private_message_target(value: object) -> str:
+    text = str(value or "").strip().strip("\"'")
+    if text.startswith("@"):
+        text = text[1:].strip()
+    return normalize_login_name(text)
+
+
+def _response_request_is_private_agent_command(request: AgentResponseRequest) -> bool:
+    host_payload = request.host_payload_json if isinstance(request.host_payload_json, dict) else {}
+    return str(host_payload.get("kind") or "").strip() == "private_agent_command"
+
+
+def _private_chat_message_payload(
+    *,
+    conversation_id: int,
+    role: str,
+    text: str,
+    participant_user: User,
+    target_user: User | None,
+    direction: str,
+    request_id: str,
+) -> dict[str, object]:
+    timestamp = utc_now()
+    target_label = target_user.display_name if target_user is not None else ""
+    if not target_label and target_user is not None:
+        target_label = target_user.login_name
+    participant_label = participant_user.display_name or participant_user.login_name
+    kind = "private_agent_response" if direction == "response" else "private_chat_message"
+    structured: dict[str, object] = {
+        "kind": kind,
+        "private": True,
+        "private_direction": direction,
+        "participant_kind": "agent" if role == "agent" else "human",
+        "participant_role": role,
+        "participant_name": participant_label,
+        "response_request_id": request_id if direction == "response" else None,
+    }
+    if target_user is not None:
+        structured.update(
+            {
+                "target_user_id": target_user.id,
+                "target_login_name": target_user.login_name,
+                "target_display_name": target_label,
+            }
+        )
+    return {
+        "id": _synthetic_private_message_id(f"{direction}:{request_id}"),
+        "conversation_id": int(conversation_id),
+        "role": role,
+        "content_markdown": text,
+        "user_id": participant_user.id,
+        "agent_instance_id": None,
+        "agent_name_snapshot": participant_label if role == "agent" else None,
+        "content_structured_json": structured,
+        "status": "complete",
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "private": True,
+    }
+
+
+def _synthetic_private_message_id(seed: str) -> int:
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()
+    return -int(digest[:12], 16)
 
 
 def _resolve_upload_destination(*, path: str | None, filename: str | None) -> str:
@@ -7711,6 +8457,49 @@ def _list_of_mapping(value: object) -> list[dict[str, object]]:
     if not isinstance(value, list):
         return []
     return [dict(item) for item in value if isinstance(item, dict)]
+
+
+def _identity_exposures(metadata_json: object, *, include_private: bool) -> list[dict[str, object]]:
+    metadata = dict(metadata_json) if isinstance(metadata_json, dict) else {}
+    raw_exposures = metadata.get("exposures")
+    if not isinstance(raw_exposures, list):
+        return []
+    exposures: list[dict[str, object]] = []
+    for raw in raw_exposures:
+        if not isinstance(raw, dict):
+            continue
+        exposure = dict(raw)
+        if not include_private:
+            exposure = {
+                key: value
+                for key, value in exposure.items()
+                if key
+                in {
+                    "handle",
+                    "key",
+                    "disclosure_mode",
+                    "verification_state",
+                    "audience_kind",
+                    "audience_id",
+                    "expires_at",
+                }
+            }
+        exposures.append(exposure)
+    return exposures
+
+
+def _identity_credentials(metadata_json: object, *, include_private: bool) -> list[dict[str, object]]:
+    if not include_private:
+        return []
+    metadata = dict(metadata_json) if isinstance(metadata_json, dict) else {}
+    raw_credentials = metadata.get("credentials")
+    if not isinstance(raw_credentials, list):
+        return []
+    credentials: list[dict[str, object]] = []
+    for raw in raw_credentials:
+        if isinstance(raw, dict):
+            credentials.append(dict(raw))
+    return credentials
 
 
 def _address_all_timeout_seconds(value: object) -> float:

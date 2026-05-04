@@ -356,6 +356,13 @@ class RemoteWorkspaceService:
         )
         return tree_node_from_dict(dict(payload["node"]))
 
+    def set_node_hidden(self, node_id: object, hidden: bool) -> TreeNode:
+        payload = self._connection.request(
+            "workspace.set_node_hidden",
+            {"node_id": node_id, "hidden": bool(hidden)},
+        )
+        return tree_node_from_dict(dict(payload["node"]))
+
     def create_conversation_with_project_defaults(self, selected_node_id: object, *, title: str = "New Chat") -> tuple[TreeNode, Conversation]:
         payload = self._connection.request(
             "workspace.create_conversation",

@@ -120,6 +120,19 @@ class BackendToolInstructionTests(unittest.TestCase):
         self.assertIn("Always provide target_agent", tool.description)
         self.assertIn("thinking-room consultation use '@all'", schema_text)
 
+    def test_identity_tool_definitions_are_conservative(self) -> None:
+        create_tool = WorkspaceJSONServer._identity_create_tool_definition()
+        alter_tool = WorkspaceJSONServer._identity_alter_tool_definition()
+
+        self.assertEqual(create_tool.name, "identity.create")
+        self.assertIn("explicitly asks", create_tool.description)
+        self.assertIn("name", create_tool.parameters_json_schema["required"])
+        self.assertEqual(alter_tool.name, "identity.alter")
+        self.assertIn("does not rename", alter_tool.description)
+        self.assertIn("add_exposures", alter_tool.parameters_json_schema["properties"])
+        self.assertIn("add_credentials", alter_tool.parameters_json_schema["properties"])
+        self.assertNotIn("name", alter_tool.parameters_json_schema["properties"])
+
     def test_media_only_response_is_normalized_to_direct_image_url(self) -> None:
         request = ProviderStreamRequest(
             model="gpt-5.4",

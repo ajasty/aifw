@@ -1169,6 +1169,15 @@ class AgentWorker:
                 debug=self._config.debug,
             )
             return str(result.get("result") or "")
+        if tool_name in {"identity.create", "identity.alter"}:
+            result = _backend_request(
+                connection,
+                tool_name,
+                dict(arguments),
+                timeout=30.0,
+                debug=self._config.debug,
+            )
+            return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
         created = _backend_request(
             connection,
             "tool.create_request",
@@ -1402,6 +1411,30 @@ def build_response_messages(
     response_request: dict[str, object],
 ) -> list[dict[str, str]]:
     tool_context = _agent_tool_context_prompt(agent=agent, event_payload=event_payload)
+    if _is_private_agent_command_response_request(response_request):
+        host_payload = _as_mapping(response_request.get("host_payload_json"))
+        private_text = str(host_payload.get("text") or response_request.get("reason") or "").strip()
+        requester = _as_mapping(host_payload.get("requested_by"))
+        requester_label = str(requester.get("display_name") or requester.get("login_name") or "the user").strip()
+        task_parts = [
+            "You received a private direct command, not a public chat turn.",
+            "No conversation transcript is provided for this request.",
+            "Use only the tools listed for this turn, and do not claim to inspect files, search the web, run commands, or take external actions unless a tool result from this response path supports it.",
+            "Write a concise private reply to the requester after any required tool calls complete.",
+        ]
+        task_parts.append(tool_context or "No tools were advertised for this turn.")
+        system_prompt = _agent_system_prompt(
+            agent=agent,
+            event_payload=event_payload,
+            task=" ".join(task_parts),
+        )
+        return [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": f"Private command from {requester_label}:\n{private_text}",
+            },
+        ]
     is_address_reply = _is_agent_address_response_request(response_request)
     task_parts = [
         "You were explicitly invited to respond in this chat.",
@@ -1460,6 +1493,11 @@ def _is_agent_address_response_request(response_request: dict[str, object]) -> b
         return True
     reason = str(response_request.get("reason") or "").casefold()
     return "addressed @all request" in reason or "agent.address" in reason
+
+
+def _is_private_agent_command_response_request(response_request: dict[str, object]) -> bool:
+    host_payload = _as_mapping(response_request.get("host_payload_json"))
+    return str(host_payload.get("kind") or "").strip() == "private_agent_command"
 
 
 def _agent_tool_context_prompt(

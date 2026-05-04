@@ -8,24 +8,24 @@ embedded devices that dial in to the main AIFW backend.
 Connectors use the same backend protocol version as UI clients, executors, and
 agent connectors. There is no separate connector-only protocol version.
 
-- Current protocol version: `19`
+- Current protocol version: `22`
 - Canonical constant:
   [`WORKSPACE_PROTOCOL_VERSION`](/home/bill/src/aifw/lib/workspace_protocol/version.py)
 - Protocol field: `protocol_version`
-- WebSocket query/header: `protocol_version=19` or
-  `X-Workspace-Protocol-Version: 19`
+- WebSocket query/header: `protocol_version=22` or
+  `X-Workspace-Protocol-Version: 22`
 
 HTTP connectors open a backend session with the shared version:
 
 ```json
-{"protocol_version": 19}
+{"protocol_version": 22}
 ```
 
 Authenticated connectors also include the shared version in `auth.login`:
 
 ```json
 {
-  "protocol_version": 19,
+  "protocol_version": 22,
   "login_name": "lab-device",
   "password": "secret"
 }
@@ -129,6 +129,21 @@ must treat the request as addressed to itself and answer in the destination
 room with `agent.response.submit`; it should not call `agent.address` to route
 its answer back. The backend omits `agent.address` from `backend_tools` for
 these reply turns to avoid handoff loops.
+
+Role-agent turns may also receive identity-management tools. In protocol 22,
+`identity.alter` is routed directly back to the backend RPC surface so an agent
+can alter non-name aspects of an identity it has rights to manage, including
+exposure handles and private credentials. Human-session backend agents may also
+receive `identity.create`; role-agent accounts do not get facets yet.
+
+Private `!@<name> <message>` commands to a present role-agent also arrive as
+`agent.response_requested`, with
+`response_request.host_payload_json.kind = "private_agent_command"`. Connector
+workers should treat these as direct private instructions, not public room
+turns. The current implementation builds the response prompt without transcript
+messages for these requests, then submits the answer through
+`agent.response.submit`; the backend returns it to the requester as a transient
+`chat.private_response` instead of appending a public message.
 
 Role-agent connectors may stream diagnostic thinking/tool trace back with
 `agent.response.thinking`. The backend persists those records as `role = "tool"`

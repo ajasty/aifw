@@ -6,6 +6,7 @@ from .agent_speaking_permission_repository import AgentSpeakingPermissionReposit
 from .app_settings_repository import AppSettingsRepository
 from .conversation_repository import ConversationRepository
 from .conversation_subscription_repository import ConversationSubscriptionRepository
+from .identity_repository import IdentityRepository
 from .message_repository import MessageRepository
 from .project_repository import ProjectRepository
 from .tree_repository import TreeRepository
@@ -19,6 +20,7 @@ __all__ = [
     "AppSettingsRepository",
     "ConversationRepository",
     "ConversationSubscriptionRepository",
+    "IdentityRepository",
     "MessageRepository",
     "ProjectRepository",
     "TreeRepository",

@@ -6,7 +6,7 @@ import json
 from lib.stable_ids import generate_stable_id
 
 
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 9
 TOP_PROJECT_NAME = "top"
 CATEGORY_SETTINGS_KEY = "category_settings"
 
@@ -48,6 +48,14 @@ def run_schema_migrations(conn: object, *, backend: str) -> None:
         if version == 6:
             _upgrade_6_to_7(conn, backend=backend)
             version = 7
+            continue
+        if version == 7:
+            _upgrade_7_to_8(conn, backend=backend)
+            version = 8
+            continue
+        if version == 8:
+            _upgrade_8_to_9(conn, backend=backend)
+            version = 9
             continue
         raise RuntimeError(f"No migration path from schema version {version}.")
 
@@ -97,6 +105,19 @@ def _upgrade_6_to_7(conn: object, *, backend: str) -> None:
     _set_schema_version(conn, 7)
 
 
+def _upgrade_7_to_8(conn: object, *, backend: str) -> None:
+    _ensure_identities_table(conn, backend=backend)
+    _backfill_default_identities(conn)
+    _set_schema_version(conn, 8)
+
+
+def _upgrade_8_to_9(conn: object, *, backend: str) -> None:
+    _ensure_identity_reference_columns(conn, backend=backend)
+    _backfill_default_identities(conn)
+    _backfill_identity_references(conn)
+    _set_schema_version(conn, 9)
+
+
 def _ensure_conversation_subscriptions_table(conn: object, *, backend: str) -> None:
     if backend == "sqlite":
         conn.execute(
@@ -138,6 +159,302 @@ def _ensure_conversation_subscriptions_table(conn: object, *, backend: str) -> N
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         """
     )
+
+
+def _ensure_identities_table(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS identities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                stable_id TEXT NOT NULL UNIQUE,
+                owner_user_id INTEGER NOT NULL,
+                parent_identity_id INTEGER NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('core', 'facet', 'agent')),
+                display_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                link_policy TEXT NOT NULL DEFAULT 'private'
+                    CHECK(link_policy IN ('private', 'disclosed')),
+                browser_storage_key TEXT NULL UNIQUE,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY(parent_identity_id) REFERENCES identities(id) ON DELETE SET NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_identities_owner_kind ON identities(owner_user_id, kind, disabled)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_identities_parent ON identities(parent_identity_id)")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_identities_core_owner
+            ON identities(owner_user_id)
+            WHERE kind = 'core' AND disabled = 0
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_identities_agent_owner
+            ON identities(owner_user_id)
+            WHERE kind = 'agent' AND disabled = 0
+            """
+        )
+        return
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identities (
+            id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            stable_id VARCHAR(96) NOT NULL,
+            owner_user_id BIGINT NOT NULL,
+            parent_identity_id BIGINT NULL,
+            kind VARCHAR(32) NOT NULL,
+            display_name VARCHAR(255) NOT NULL,
+            description LONGTEXT NULL,
+            link_policy VARCHAR(32) NOT NULL DEFAULT 'private',
+            browser_storage_key VARCHAR(96) NULL,
+            metadata_json LONGTEXT NULL,
+            disabled TINYINT(1) NOT NULL DEFAULT 0,
+            created_at VARCHAR(64) NOT NULL,
+            updated_at VARCHAR(64) NOT NULL,
+            UNIQUE KEY uq_identities_stable_id (stable_id),
+            UNIQUE KEY uq_identities_browser_storage_key (browser_storage_key),
+            CONSTRAINT fk_identities_owner_user
+                FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+            CONSTRAINT fk_identities_parent_identity
+                FOREIGN KEY (parent_identity_id) REFERENCES identities(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        """
+    )
+
+
+def _backfill_default_identities(conn: object) -> None:
+    rows = conn.execute(
+        """
+        SELECT id, role, display_name
+        FROM users
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    for row in rows:
+        user_id = _optional_int(_row_value(row, "id"))
+        if user_id is None:
+            continue
+        kind = _default_identity_kind_for_role(_row_value(row, "role"))
+        if kind is None:
+            continue
+        existing = conn.execute(
+            """
+            SELECT id
+            FROM identities
+            WHERE owner_user_id = ? AND kind = ? AND disabled = 0
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (user_id, kind),
+        ).fetchone()
+        if existing is not None:
+            continue
+        timestamp = _timestamp()
+        display_name = str(_row_value(row, "display_name") or "").strip()
+        if not display_name:
+            display_name = "Agent" if kind == "agent" else "User"
+        conn.execute(
+            """
+            INSERT INTO identities (
+                stable_id, owner_user_id, parent_identity_id, kind, display_name, description,
+                link_policy, browser_storage_key, metadata_json, disabled, created_at, updated_at
+            )
+            VALUES (?, ?, NULL, ?, ?, '', 'disclosed', ?, '{}', 0, ?, ?)
+            """,
+            (
+                _unique_identity_stable_id(conn),
+                user_id,
+                kind,
+                display_name,
+                _unique_identity_storage_key(conn) if kind == "core" else None,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+
+def _ensure_identity_reference_columns(conn: object, *, backend: str) -> None:
+    if backend == "sqlite":
+        _ensure_sqlite_column(conn, "conversation_subscriptions", "identity_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "identity_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "identity_display_name_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_public_id_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_kind_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_link_disclosed", "INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_identity "
+            "ON conversation_subscriptions(identity_id, node_id)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_identity ON messages(identity_id, created_at, id)")
+        return
+
+    _ensure_mysql_column(conn, "conversation_subscriptions", "identity_id", "BIGINT NULL")
+    _ensure_mysql_column(conn, "messages", "identity_id", "BIGINT NULL")
+    _ensure_mysql_column(conn, "messages", "identity_display_name_snapshot", "VARCHAR(255) NOT NULL DEFAULT ''")
+    _ensure_mysql_column(conn, "messages", "identity_public_id_snapshot", "VARCHAR(96) NOT NULL DEFAULT ''")
+    _ensure_mysql_column(conn, "messages", "identity_kind_snapshot", "VARCHAR(32) NOT NULL DEFAULT ''")
+    _ensure_mysql_column(conn, "messages", "identity_link_disclosed", "TINYINT(1) NOT NULL DEFAULT 0")
+
+
+def _backfill_identity_references(conn: object) -> None:
+    conn.execute(
+        """
+        UPDATE conversation_subscriptions
+        SET identity_id = (
+            SELECT identities.id
+            FROM identities
+            WHERE identities.owner_user_id = conversation_subscriptions.user_id
+              AND identities.disabled = 0
+              AND identities.kind = (
+                  SELECT CASE
+                      WHEN users.role = 'agent' THEN 'agent'
+                      WHEN users.role IN ('admin', 'user') THEN 'core'
+                      ELSE ''
+                  END
+                  FROM users
+                  WHERE users.id = conversation_subscriptions.user_id
+              )
+            ORDER BY identities.id ASC
+            LIMIT 1
+        )
+        WHERE identity_id IS NULL
+        """
+    )
+    conn.execute(
+        """
+        UPDATE messages
+        SET
+            identity_id = (
+                SELECT identities.id
+                FROM identities
+                WHERE identities.owner_user_id = messages.user_id
+                  AND identities.disabled = 0
+                  AND identities.kind = (
+                      SELECT CASE
+                          WHEN users.role = 'agent' THEN 'agent'
+                          WHEN users.role IN ('admin', 'user') THEN 'core'
+                          ELSE ''
+                      END
+                      FROM users
+                      WHERE users.id = messages.user_id
+                  )
+                ORDER BY identities.id ASC
+                LIMIT 1
+            ),
+            identity_display_name_snapshot = COALESCE((
+                SELECT identities.display_name
+                FROM identities
+                WHERE identities.owner_user_id = messages.user_id
+                  AND identities.disabled = 0
+                  AND identities.kind = (
+                      SELECT CASE
+                          WHEN users.role = 'agent' THEN 'agent'
+                          WHEN users.role IN ('admin', 'user') THEN 'core'
+                          ELSE ''
+                      END
+                      FROM users
+                      WHERE users.id = messages.user_id
+                  )
+                ORDER BY identities.id ASC
+                LIMIT 1
+            ), identity_display_name_snapshot),
+            identity_public_id_snapshot = COALESCE((
+                SELECT identities.stable_id
+                FROM identities
+                WHERE identities.owner_user_id = messages.user_id
+                  AND identities.disabled = 0
+                  AND identities.kind = (
+                      SELECT CASE
+                          WHEN users.role = 'agent' THEN 'agent'
+                          WHEN users.role IN ('admin', 'user') THEN 'core'
+                          ELSE ''
+                      END
+                      FROM users
+                      WHERE users.id = messages.user_id
+                  )
+                ORDER BY identities.id ASC
+                LIMIT 1
+            ), identity_public_id_snapshot),
+            identity_kind_snapshot = COALESCE((
+                SELECT identities.kind
+                FROM identities
+                WHERE identities.owner_user_id = messages.user_id
+                  AND identities.disabled = 0
+                  AND identities.kind = (
+                      SELECT CASE
+                          WHEN users.role = 'agent' THEN 'agent'
+                          WHEN users.role IN ('admin', 'user') THEN 'core'
+                          ELSE ''
+                      END
+                      FROM users
+                      WHERE users.id = messages.user_id
+                  )
+                ORDER BY identities.id ASC
+                LIMIT 1
+            ), identity_kind_snapshot),
+            identity_link_disclosed = CASE
+                WHEN (
+                    SELECT identities.link_policy
+                    FROM identities
+                    WHERE identities.owner_user_id = messages.user_id
+                      AND identities.disabled = 0
+                      AND identities.kind = (
+                          SELECT CASE
+                              WHEN users.role = 'agent' THEN 'agent'
+                              WHEN users.role IN ('admin', 'user') THEN 'core'
+                              ELSE ''
+                          END
+                          FROM users
+                          WHERE users.id = messages.user_id
+                      )
+                    ORDER BY identities.id ASC
+                    LIMIT 1
+                ) = 'disclosed'
+                THEN 1
+                ELSE identity_link_disclosed
+            END
+        WHERE user_id IS NOT NULL
+          AND identity_id IS NULL
+        """
+    )
+
+
+def _default_identity_kind_for_role(role: object) -> str | None:
+    normalized = str(role or "").strip().lower()
+    if normalized in {"admin", "user"}:
+        return "core"
+    if normalized == "agent":
+        return "agent"
+    return None
+
+
+def _unique_identity_stable_id(conn: object) -> str:
+    while True:
+        stable_id = generate_stable_id("ident")
+        row = conn.execute("SELECT id FROM identities WHERE stable_id = ? LIMIT 1", (stable_id,)).fetchone()
+        if row is None:
+            return stable_id
+
+
+def _unique_identity_storage_key(conn: object) -> str:
+    while True:
+        storage_key = generate_stable_id("idstore")
+        row = conn.execute(
+            "SELECT id FROM identities WHERE browser_storage_key = ? LIMIT 1",
+            (storage_key,),
+        ).fetchone()
+        if row is None:
+            return storage_key
 
 
 def _relax_sqlite_tree_node_type_check(conn: object) -> None:
@@ -597,6 +914,41 @@ def _row_value(row: object, key: str) -> object:
         return row[key]
     except (TypeError, KeyError, IndexError):
         return None
+
+
+def _ensure_sqlite_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
+    if column_name in _table_columns(conn, table_name, backend="sqlite"):
+        return
+    conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+
+
+def _ensure_mysql_column(conn: object, table_name: str, column_name: str, definition: str) -> None:
+    if column_name in _table_columns(conn, table_name, backend="mysql"):
+        return
+    conn.execute(
+        f"ALTER TABLE {_quote_mysql_identifier(table_name)} "
+        f"ADD COLUMN {_quote_mysql_identifier(column_name)} {definition}"
+    )
+
+
+def _table_columns(conn: object, table_name: str, *, backend: str) -> set[str]:
+    if backend == "sqlite":
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT COLUMN_NAME AS name
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = ?
+            """,
+            (table_name,),
+        ).fetchall()
+    return {str(_row_value(row, "name")) for row in rows}
+
+
+def _quote_mysql_identifier(value: str) -> str:
+    escaped = value.replace("`", "``")
+    return f"`{escaped}`"
 
 
 def _optional_int(value: object) -> int | None:

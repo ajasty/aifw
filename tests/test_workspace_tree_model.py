@@ -57,6 +57,77 @@ class WorkspaceTreeModelTests(unittest.TestCase):
             self.assertTrue(copied_alias_c_index.isValid())
             self.assertEqual(_child_titles(model, copied_alias_c_index), ["C Child"])
 
+    def test_real_children_under_alias_project_under_target_and_sibling_aliases(self) -> None:
+        model = WorkspaceTreeModel()
+        model.load(
+            projects=[_project()],
+            tree_nodes=[
+                _node(1, "project", "Project", None),
+                _node(2, "category", "Target", 1),
+                _node(3, "category", "Alias Target 1", 1, target_node_id=2),
+                _node(4, "category", "Alias Target 2", 1, target_node_id=2),
+                _node(5, "category", "Dragged Child", 3),
+                _node(6, "category", "Dragged Grandchild", 5),
+            ],
+            conversations_by_tree_node={},
+        )
+
+        for node_id in (2, 3, 4):
+            index = model.index_for_node_id(node_id)
+            self.assertEqual(_child_titles(model, index), ["Dragged Child"])
+            child_index = _child_index_by_title(model, index, "Dragged Child")
+            self.assertTrue(child_index.isValid())
+            self.assertEqual(_child_titles(model, child_index), ["Dragged Grandchild"])
+
+    def test_alias_projection_item_keys_are_per_visual_path(self) -> None:
+        model = WorkspaceTreeModel()
+        model.load(
+            projects=[_project()],
+            tree_nodes=[
+                _node(1, "project", "Project", None),
+                _node(2, "category", "Target", 1),
+                _node(3, "category", "Alias Target", 1, target_node_id=2),
+                _node(4, "category", "Child", 2),
+            ],
+            conversations_by_tree_node={},
+        )
+
+        target_index = model.index_for_node_id(2)
+        alias_index = model.index_for_node_id(3)
+        target_child_index = _child_index_by_title(model, target_index, "Child")
+        alias_child_index = _child_index_by_title(model, alias_index, "Child")
+
+        target_child_key = model.item_key_from_index(target_child_index)
+        alias_child_key = model.item_key_from_index(alias_child_index)
+
+        self.assertIsNotNone(target_child_key)
+        self.assertIsNotNone(alias_child_key)
+        self.assertNotEqual(target_child_key, alias_child_key)
+
+        restored_alias_child = model.index_for_item_key(alias_child_key)
+        self.assertEqual(model.data(restored_alias_child), "Child")
+        self.assertEqual(model.data(model.parent(restored_alias_child)), "Alias Target")
+
+    def test_hidden_nodes_and_descendants_are_filtered_until_shown(self) -> None:
+        model = WorkspaceTreeModel()
+        tree_nodes = [
+            _node(1, "project", "Project", None),
+            _node(2, "category", "Visible", 1),
+            _node(3, "category", "Hidden", 1, metadata={"hidden": True}),
+            _node(4, "category", "Hidden Child", 3),
+        ]
+
+        model.load(projects=[_project()], tree_nodes=tree_nodes, conversations_by_tree_node={})
+        project_index = model.index_for_node_id(1)
+        self.assertEqual(_child_titles(model, project_index), ["Visible"])
+        self.assertFalse(model.index_for_node_id(3).isValid())
+
+        model.load(projects=[_project()], tree_nodes=tree_nodes, conversations_by_tree_node={}, show_hidden=True)
+        project_index = model.index_for_node_id(1)
+        self.assertEqual(_child_titles(model, project_index), ["Visible", "Hidden"])
+        hidden_index = _child_index_by_title(model, project_index, "Hidden")
+        self.assertEqual(_child_titles(model, hidden_index), ["Hidden Child"])
+
     def test_remote_directory_can_lazy_replace_children(self) -> None:
         model = WorkspaceTreeModel()
         model.load(
@@ -95,6 +166,36 @@ class WorkspaceTreeModelTests(unittest.TestCase):
         self.assertEqual(_child_titles(model, src_index), ["app.py"])
         self.assertFalse(model.should_fetch_children(src_index))
 
+    def test_sort_mode_name_orders_children_by_title(self) -> None:
+        model = WorkspaceTreeModel()
+        model.load(
+            projects=[_project()],
+            tree_nodes=[
+                _node(1, "project", "Project", None),
+                _node(2, "category", "Zebra", 1, sort_order=1),
+                _node(3, "category", "Alpha", 1, sort_order=2),
+            ],
+            conversations_by_tree_node={},
+            sort_mode="name",
+        )
+
+        self.assertEqual(_child_titles(model, model.index_for_node_id(1)), ["Alpha", "Zebra"])
+
+    def test_sort_mode_updated_orders_children_newest_first(self) -> None:
+        model = WorkspaceTreeModel()
+        model.load(
+            projects=[_project()],
+            tree_nodes=[
+                _node(1, "project", "Project", None),
+                _node(2, "category", "Older", 1, updated_at="2026-01-01T00:00:00Z"),
+                _node(3, "category", "Newer", 1, updated_at="2026-02-01T00:00:00Z"),
+            ],
+            conversations_by_tree_node={},
+            sort_mode="updated",
+        )
+
+        self.assertEqual(_child_titles(model, model.index_for_node_id(1)), ["Newer", "Older"])
+
 
 def _project() -> Project:
     return Project(
@@ -121,6 +222,9 @@ def _node(
     *,
     target_node_id: int | None = None,
     metadata: dict[str, object] | None = None,
+    sort_order: int | None = None,
+    created_at: str = "",
+    updated_at: str = "",
 ) -> TreeNode:
     return TreeNode(
         id=node_id,
@@ -129,11 +233,18 @@ def _node(
         parent_id=parent_id,
         node_type=node_type,
         title=title,
-        sort_order=int(node_id) if isinstance(node_id, int) else 0,
+        sort_order=(
+            sort_order
+            if sort_order is not None
+            else int(node_id)
+            if isinstance(node_id, int)
+            else 0
+        ),
         local_alias=LocalAlias(target_node_id=target_node_id) if target_node_id is not None else None,
+        hidden=bool((metadata or {}).get("hidden", False)),
         metadata_json=metadata or {},
-        created_at="",
-        updated_at="",
+        created_at=created_at,
+        updated_at=updated_at,
     )
 
 

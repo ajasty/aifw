@@ -4,8 +4,8 @@ import html
 import json
 from typing import TYPE_CHECKING, Callable
 
-from PyQt6.QtCore import QItemSelectionModel, QPoint, QRegularExpression, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QSyntaxHighlighter, QTextCharFormat
+from PyQt6.QtCore import QModelIndex, QItemSelectionModel, QPoint, QRegularExpression, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QActionGroup, QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -72,6 +72,10 @@ class MainWindow(QMainWindow):
         self._shutdown_finalized = False
         self._preserved_open_chat_window_ids: list[int] = []
         self._tree_model = WorkspaceTreeModel()
+        self._show_hidden_nodes = self._services.window_state_service.get_show_hidden_nodes()
+        self._tree_sort_mode = WorkspaceTreeModel.normalize_sort_mode(
+            self._services.window_state_service.get_tree_sort_mode()
+        )
         self._api_metrics_snapshot = self._services.api_metrics_service.current_snapshot()
         self._interface_mutation_counter = 0
 
@@ -212,24 +216,43 @@ class MainWindow(QMainWindow):
             app.quit()
 
     def refresh_workspace(self, selected_node_id: object | None = None) -> None:
-        expanded_ids = self._capture_expanded_ids() or self._services.window_state_service.get_tree_expanded_ids()
+        had_existing_tree = self._tree_model.rowCount() > 0
+        expanded_item_keys = self._capture_expanded_item_keys()
+        if not expanded_item_keys and not had_existing_tree:
+            expanded_item_keys = self._services.window_state_service.get_tree_expanded_ids()
+        saved_selected_node_id = self._services.window_state_service.get_selected_tree_node_id()
+        selected_item_key: str | None = None
         if selected_node_id is None:
-            selected_node_id = self._services.window_state_service.get_selected_tree_node_id()
+            selected_node_id = saved_selected_node_id
+            selected_item_key = self._services.window_state_service.get_selected_tree_item_key()
+        elif saved_selected_node_id is not None and str(selected_node_id) == str(saved_selected_node_id):
+            selected_item_key = self._services.window_state_service.get_selected_tree_item_key()
 
         snapshot = self._services.workspace_service.load_workspace()
         self._tree_model.load(
             projects=snapshot.projects,
             tree_nodes=snapshot.tree_nodes,
             conversations_by_tree_node=snapshot.conversations_by_tree_node,
+            show_hidden=self._show_hidden_nodes,
+            sort_mode=self._tree_sort_mode,
         )
-        self._tree_view.expandToDepth(0)
-        for node_id in expanded_ids:
-            index = self._tree_model.index_for_node_id(node_id)
-            if index.isValid():
-                self._tree_view.expand(index)
+        if expanded_item_keys:
+            for item_key in expanded_item_keys:
+                index = self._tree_model.index_for_item_key(item_key)
+                if index.isValid():
+                    self._tree_view.expand(index)
+        elif not had_existing_tree:
+            self._tree_view.expandToDepth(0)
 
         if selected_node_id is not None:
-            index = self._tree_model.index_for_node_id(selected_node_id)
+            index = QModelIndex()
+            if selected_item_key is not None:
+                candidate = self._tree_model.index_for_item_key(selected_item_key)
+                candidate_node = self._tree_model.node_from_index(candidate)
+                if candidate_node is not None and str(candidate_node.id) == str(selected_node_id):
+                    index = candidate
+            if not index.isValid():
+                index = self._tree_model.index_for_node_id(selected_node_id)
             if index.isValid():
                 self._tree_view.selectionModel().select(
                     index,
@@ -255,6 +278,30 @@ class MainWindow(QMainWindow):
 
         self._refresh_folder_action = QAction("Refresh Folder", self)
         self._refresh_folder_action.triggered.connect(self._refresh_selected_remote_folder)
+
+        self._show_hidden_action = QAction("Show Hidden", self)
+        self._show_hidden_action.setCheckable(True)
+        self._show_hidden_action.setChecked(self._show_hidden_nodes)
+        self._show_hidden_action.toggled.connect(self._set_show_hidden_nodes)
+
+        self._sort_by_action = QAction("Sort By", self)
+        self._sort_by_menu = QMenu("Sort By", self)
+        self._sort_by_action.setMenu(self._sort_by_menu)
+        self._sort_mode_group = QActionGroup(self)
+        self._sort_mode_group.setExclusive(True)
+        self._sort_mode_actions: dict[str, QAction] = {}
+        for mode, label in WorkspaceTreeModel.SORT_MODE_LABELS.items():
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setData(mode)
+            action.setChecked(mode == self._tree_sort_mode)
+            self._sort_mode_group.addAction(action)
+            self._sort_by_menu.addAction(action)
+            self._sort_mode_actions[mode] = action
+        self._sort_mode_group.triggered.connect(self._set_tree_sort_mode_from_action)
+
+        self._toggle_hidden_action = QAction("Hide", self)
+        self._toggle_hidden_action.triggered.connect(self._toggle_selected_hidden)
 
         self._new_conversation_action = QAction("New Conversation", self)
         self._new_conversation_action.triggered.connect(self._create_conversation)
@@ -299,12 +346,15 @@ class MainWindow(QMainWindow):
         self._workspace_toolbar.addAction(self._new_remote_alias_action)
         self._workspace_toolbar.addAction(self._new_conversation_action)
         self._workspace_toolbar.addAction(self._refresh_folder_action)
+        self._workspace_toolbar.addAction(self._show_hidden_action)
+        self._workspace_toolbar.addAction(self._sort_by_action)
         self._workspace_toolbar.addSeparator()
         self._workspace_toolbar.addAction(self._project_settings_action)
         self._workspace_toolbar.addAction(self._category_settings_action)
         self._workspace_toolbar.addAction(self._conversation_settings_action)
         self._workspace_toolbar.addSeparator()
         self._workspace_toolbar.addAction(self._rename_action)
+        self._workspace_toolbar.addAction(self._toggle_hidden_action)
         self._workspace_toolbar.addAction(self._move_action)
         self._workspace_toolbar.addAction(self._delete_action)
         self._workspace_toolbar.addSeparator()
@@ -821,9 +871,43 @@ class MainWindow(QMainWindow):
         self._services.api_metrics_service.refresh_now(force=True)
         self.refresh_workspace(selected_node_id=self._services.window_state_service.get_selected_tree_node_id())
 
-    def _on_selection_changed(self) -> None:
+    def _set_show_hidden_nodes(self, enabled: bool) -> None:
+        self._show_hidden_nodes = bool(enabled)
+        self._services.window_state_service.set_show_hidden_nodes(self._show_hidden_nodes)
+        self.refresh_workspace(selected_node_id=self._services.window_state_service.get_selected_tree_node_id())
+
+    def _set_tree_sort_mode_from_action(self, action: QAction) -> None:
+        self._set_tree_sort_mode(action.data())
+
+    def _set_tree_sort_mode(self, sort_mode: object) -> None:
+        normalized = WorkspaceTreeModel.normalize_sort_mode(sort_mode)
+        if normalized == self._tree_sort_mode:
+            self._sync_action_state()
+            return
+        self._tree_sort_mode = normalized
+        self._services.window_state_service.set_tree_sort_mode(normalized)
+        self.refresh_workspace(selected_node_id=self._services.window_state_service.get_selected_tree_node_id())
+
+    def _toggle_selected_hidden(self) -> None:
         node = self._current_node()
+        if node is None:
+            return
+        hidden = not self._node_hidden(node)
+        try:
+            updated = self._services.workspace_service.set_node_hidden(node.id, hidden)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Update Hidden State", str(exc))
+            return
+        selected_node_id = updated.id if self._show_hidden_nodes or not hidden else None
+        self.refresh_workspace(selected_node_id=selected_node_id)
+
+    def _on_selection_changed(self) -> None:
+        current_index = self._tree_view.currentIndex()
+        node = self._tree_model.node_from_index(current_index)
         self._services.window_state_service.set_selected_tree_node_id(node.id if node else None)
+        self._services.window_state_service.set_selected_tree_item_key(
+            self._tree_model.item_key_from_index(current_index) if node else None
+        )
         if node is not None:
             self._show_preview(node.id, fallback_node=node)
         else:
@@ -929,16 +1013,24 @@ class MainWindow(QMainWindow):
             node and node.can_have_children and not is_read_only
         )
         can_move = bool(node and node.node_type != "project" and not self._is_remote_tree_node(node))
+        can_toggle_hidden = bool(node and node.node_type != "project" and not self._is_remote_tree_node(node))
 
         self._new_project_action.setEnabled(True)
         self._new_category_action.setEnabled(can_contain_children)
         self._new_remote_alias_action.setEnabled(can_create_remote_alias)
         self._refresh_folder_action.setEnabled(can_refresh_folder)
+        self._show_hidden_action.setChecked(self._show_hidden_nodes)
+        sort_label = WorkspaceTreeModel.SORT_MODE_LABELS.get(self._tree_sort_mode, "Manual")
+        self._sort_by_action.setText(f"Sort: {sort_label}")
+        for mode, action in self._sort_mode_actions.items():
+            action.setChecked(mode == self._tree_sort_mode)
         self._new_conversation_action.setEnabled(can_spawn_conversation)
         self._project_settings_action.setEnabled(is_project)
         self._category_settings_action.setEnabled(is_category and not is_alias)
         self._conversation_settings_action.setEnabled(is_conversation)
         self._rename_action.setEnabled(has_node and not is_alias and not is_file and not is_interface and not is_read_only)
+        self._toggle_hidden_action.setEnabled(can_toggle_hidden)
+        self._toggle_hidden_action.setText("Unhide" if node is not None and self._node_hidden(node) else "Hide")
         self._move_action.setEnabled(can_move)
         self._delete_action.setEnabled(has_node and not is_project)
         if is_file:
@@ -976,6 +1068,8 @@ class MainWindow(QMainWindow):
             menu.addAction(self._new_project_action)
             menu.addAction(self._new_remote_alias_action)
             menu.addSeparator()
+            menu.addAction(self._show_hidden_action)
+            self._add_tree_sort_menu(menu)
             menu.addAction(self._show_workspace_toolbar_action)
             menu.addAction(self._settings_action)
             menu.exec(self._tree_view.viewport().mapToGlobal(position))
@@ -1007,9 +1101,12 @@ class MainWindow(QMainWindow):
             menu.addAction(self._move_action)
         menu.addSeparator()
         menu.addAction(self._rename_action)
+        menu.addAction(self._toggle_hidden_action)
         if node.node_type != "project":
             menu.addAction(self._delete_action)
         menu.addSeparator()
+        menu.addAction(self._show_hidden_action)
+        self._add_tree_sort_menu(menu)
         menu.addAction(self._show_workspace_toolbar_action)
         menu.exec(self._tree_view.viewport().mapToGlobal(position))
 
@@ -1020,20 +1117,35 @@ class MainWindow(QMainWindow):
         if self._refresh_folder_action.isEnabled():
             menu.addAction(self._refresh_folder_action)
         menu.addSeparator()
+        menu.addAction(self._show_hidden_action)
+        self._add_tree_sort_menu(menu)
         menu.addAction(self._show_workspace_toolbar_action)
         menu.addAction(self._settings_action)
         menu.exec(self._preview.mapToGlobal(position))
 
-    def _capture_expanded_ids(self) -> list[object]:
-        node_ids: list[object] = []
-        for node_id in self._tree_model.all_node_ids():
-            index = self._tree_model.index_for_node_id(node_id)
-            if index.isValid() and self._tree_view.isExpanded(index):
-                node_ids.append(node_id)
-        return node_ids
+    def _add_tree_sort_menu(self, menu: QMenu) -> None:
+        sort_menu = menu.addMenu("Sort By")
+        for action in self._sort_mode_actions.values():
+            sort_menu.addAction(action)
+
+    def _capture_expanded_item_keys(self) -> list[str]:
+        item_keys: list[str] = []
+
+        def visit(parent: QModelIndex) -> None:
+            for row in range(self._tree_model.rowCount(parent)):
+                index = self._tree_model.index(row, 0, parent)
+                if not self._tree_view.isExpanded(index):
+                    continue
+                item_key = self._tree_model.item_key_from_index(index)
+                if item_key is not None:
+                    item_keys.append(item_key)
+                visit(index)
+
+        visit(QModelIndex())
+        return item_keys
 
     def _save_tree_state(self) -> None:
-        self._services.window_state_service.set_tree_expanded_ids(self._capture_expanded_ids())
+        self._services.window_state_service.set_tree_expanded_ids(self._capture_expanded_item_keys())
 
     def _refresh_open_chat_windows(self) -> None:
         for window in self._chat_windows.values():
@@ -1827,6 +1939,17 @@ class MainWindow(QMainWindow):
             f"<p><strong>Copied from:</strong> {html.escape(copied_from)}</p>"
             f"<p><strong>Alias location:</strong> {html.escape(alias_path)}</p>"
         )
+
+    @staticmethod
+    def _node_hidden(node: "TreeNode") -> bool:
+        if bool(getattr(node, "hidden", False)):
+            return True
+        value = node.metadata_json.get("hidden")
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
     @staticmethod
     def _is_remote_tree_node(node: "TreeNode") -> bool:

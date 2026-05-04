@@ -13,6 +13,7 @@ At a high level, the platform combines:
 - connector processes that bring in external systems;
 - executor processes that perform approved work on behalf of AI workflows;
 - agent identities that let specialized assistants participate in a controlled way.
+- user-controlled identities that separate login authority from contextual presentation.
 
 The result is closer to an AI operating layer than a single chatbot. It gives teams one place to organize work, connect context, delegate tasks, and keep a reliable record of what happened.
 
@@ -180,6 +181,106 @@ The emerging direction is to make agents more like managed participants:
 
 This lets the product support specialized assistants without hard-coding them into the backend.
 
+## Identity Framework
+
+The identity framework adds a second important distinction:
+
+> Authentication is who is allowed into the system. Identity is how a person or agent presents inside a context.
+
+A human user has a core identity and may create local child identities, or facets, for different parts of life and work. One person might use different identities for banking, shopping, work, social media, experimentation, or quasi-anonymous participation.
+
+Those identities are not separate login accounts. They are controlled presentations owned by the same authenticated user. This lets the system preserve accountability locally while avoiding unnecessary linkage in normal participant-facing surfaces.
+
+Each identity can carry its own browser/session boundary. That means cookies, local storage, and similar web state can be separated by persona. A banking identity does not need to share browser state with a social identity. A work identity does not need to leak into a shopping identity.
+
+Agents fit the same model at a shallow level. A role-agent account has an agent identity that can appear in rooms, subscribe to conversations, and author messages. Agents do not get child facets yet, but using the same identity surface for humans and agents keeps the model simple.
+
+The practical value is that a user can choose the right presentation for the situation:
+
+- work without social context bleeding in;
+- shop without using a work or social persona;
+- interact with sensitive services under stricter identity policy;
+- participate in public or semi-public rooms without revealing the core account;
+- allow an agent to act as a named participant without pretending it is a human user.
+
+## Identity Servers
+
+An identity server is not a separate product. It is a normal AIFW backend server with an identity query interface.
+
+This is important. It means every backend can be both:
+
+- a workspace/chat server;
+- an identity server for the identities it minted;
+- a verifier for the exposure handles it is willing to attest.
+
+An identity can be referenced by an opaque stable ID, and later by a server-qualified ID:
+
+```text
+server_id_or_addr:ident_7Jm...
+```
+
+Another server can query that identity server for safe public information: display name, public identity ID, kind, profile metadata, link policy, and exposure handles. It should not automatically receive the parent user, core identity, browser storage key, private exposure values, or local account graph.
+
+That gives AIFW a clean federated identity shape. Identity knowledge stays with the server that owns it. Other servers can ask questions without needing a copy of the private account database.
+
+## Exposures
+
+Exposures are scoped claims that a child identity may carry from its parent user or core identity.
+
+Examples include:
+
+- `is_human`;
+- `real_name`;
+- `geo_location`;
+- `citizen_of_us`;
+- `core_id`;
+- `email_address`.
+
+The point is not to reveal everything. The point is to reveal only the fact that matters for the current interaction.
+
+For example, a social identity may need to prove "this is a human" without revealing the human's legal name. A work identity may need to prove US citizenship for a job-related workflow without linking to shopping or social identities. A banking identity may need a stronger chain of trust, but it still does not need to expose unrelated personas.
+
+The early implementation can use opaque server-side handles. Over time, those handles can become signed attestations, zero-knowledge proofs, or fully homomorphic encryption-backed verification. The design is intentionally compatible with stronger privacy technology later, but it does not depend on that complexity to start.
+
+## Credentials
+
+Credentials are third-party grants attached to an identity. A grantor such as Google, an employer, or a payment provider can issue JSON-shaped rights or authentication material to the core identity or to selected facets.
+
+The important property is scope. A shopping facet can hold a shopping credential without giving that credential to social media. A work facet can hold an employer credential without linking it to banking. A core identity can keep a broader grant when that is intentional.
+
+For now, credentials are private server-side JSON objects named from the grantor, such as `google`. Public identity queries do not expose them. Later, credentials can become exposure-backed claims or proof-bearing attestations.
+
+## Private Commands
+
+The chat command `!@<name> <message>` sends a private inline message to a named participant without adding it to the public transcript.
+
+For a present role-agent, the backend creates a private response request. The agent receives only the private command, effectively without the current transcript, and its answer comes back to the requester as a private inline response. For a connected human member, the backend sends a transient private message event only to that member.
+
+This gives the user a quick way to ask a security or management agent to grant, revoke, or inspect identity-related state without polluting the current room or leaking the instruction to everyone present.
+
+## Security Value
+
+The identity framework improves security because it reduces unnecessary knowledge sharing.
+
+Traditional account systems tend to collapse everything into one visible user identity. That is convenient, but it creates accidental linkage. A name, email address, cookie jar, location, writing context, shopping account, and work account all become easy to correlate.
+
+AIFW's identity model gives the user and the backend more control:
+
+- presentation identity is separated from login authority;
+- child identities are private by default;
+- browser storage can be isolated per identity;
+- messages can show persona authorship without revealing the owner user;
+- exposures make individual facts shareable without exposing the whole parent identity;
+- credentials can be scoped to the identity that actually needs the grant;
+- private commands let identity-management work happen without turning it into
+  room-visible chat context;
+- agents and tools can receive the active persona instead of the core account unless owner-level authority is required;
+- a security assistant can review whether a bundle of exposed facts becomes identifying.
+
+This is useful for individuals and for organizations. Individuals get practical privacy boundaries. Organizations get a clearer audit model: the backend can still know the accountable local user, while normal participant surfaces only see what the identity chose to reveal.
+
+The security story is not magic anonymity. Behavioral correlation, reused names, reused emails, and external websites can still link identities. The value is that the platform stops leaking linkage by default and gives policy layers a place to intervene.
+
 ## Workspace Tree
 
 The workspace is organized as a tree. Users can structure work into categories, conversations, aliases, mounted external sources, and related context.
@@ -239,7 +340,21 @@ New action capability? Build an executor.
 
 New specialized assistant? Configure an agent.
 
-That modularity is what makes the architecture commercially interesting. It can grow into different markets and deployment models without losing the central workspace concept.
+New identity domain? Run or connect another identity-capable backend.
+
+This is where identity servers become strategically powerful. Users and identities can be aliased across servers without forcing every backend to share one database. A workspace server can say, "this participant is `server_a:ident_123`," and query `server_a` when it needs safe public identity information or exposure verification.
+
+That makes sharding straightforward:
+
+- users can live on different backend servers;
+- identity records can stay with the server that minted them;
+- workspaces can reference remote identities by stable aliases;
+- high-traffic communities can split identity, chat, connector, and tool load across backends;
+- organizations can keep their own identity server while participating in shared or federated workspaces.
+
+In practice, this makes the scaling ceiling extremely high. AIFW does not need one global user table or one monolithic workspace server. It can grow as a graph of backend servers, each authoritative for its own users, identities, workspaces, and connectors, while still allowing those objects to be referenced and queried across boundaries.
+
+That modularity is what makes the architecture commercially interesting. It can grow into different markets, privacy models, federation models, and deployment scales without losing the central workspace concept.
 
 ## Example Customer Stories
 
@@ -261,6 +376,7 @@ The architecture has several differentiators:
 - extensible connectors for external context;
 - controlled executors for real work;
 - persistent workspace organization;
+- identity facets, exposure handles, and identity-server federation;
 - path toward governed multi-agent collaboration.
 
 Together, these make the platform more durable than a single chat UI and more adaptable than a single-provider AI assistant.
@@ -274,7 +390,8 @@ The near-term story is:
 3. Let it connect to real files, documents, and external systems.
 4. Let AI request controlled actions through executors.
 5. Let specialized agents participate where useful.
-6. Keep the records, permissions, and state in one backend.
+6. Let users choose contextual identities without multiplying login accounts.
+7. Keep the records, permissions, and state in one backend.
 
 That is a strong foundation for both individual productivity and business workflows.
 
@@ -290,10 +407,11 @@ The user should not have to choose between a smart chat experience and an operat
 - provider choice;
 - private deployment;
 - extensible integrations;
+- user-controlled identities and exposure-scoped trust;
 - auditable state.
 
 In short: AI Workspace is a platform for doing real work with AI, not just talking to it.
 
 ## One-Sentence Version
 
-AI Workspace is a local-first, extensible platform that connects conversations, models, tools, agents, and business context through one shared workspace backend.
+AI Workspace is a local-first, extensible platform that connects conversations, models, tools, agents, identities, and business context through one shared workspace backend.

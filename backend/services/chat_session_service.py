@@ -182,6 +182,7 @@ class ChatSessionService:
         user_text: str,
         *,
         human_name: str | None = None,
+        identity_id: int | None = None,
     ) -> Message:
         prompt = user_text.strip()
         if not prompt:
@@ -196,6 +197,7 @@ class ChatSessionService:
             content_markdown=prompt,
             status="complete",
             user_id=self._settings_service.get_current_user_id(),
+            identity_id=identity_id,
             content_structured_json=self._participant_metadata(kind="human", name=resolved_human_name),
         )
         self._conversation_repository.touch(conversation_id)

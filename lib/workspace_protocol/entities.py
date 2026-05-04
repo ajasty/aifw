@@ -13,6 +13,8 @@ NodeType = Literal["project", "category", "conversation", "remote_alias", "file"
 NodeId = int | str
 UserRole = Literal["admin", "agent", "agent_connector", "connector", "executor", "guest", "user"]
 ConversationSummaryStatus = Literal["complete", "error"]
+IdentityKind = Literal["core", "facet", "agent"]
+IdentityLinkPolicy = Literal["private", "disclosed"]
 
 
 @dataclass(slots=True)
@@ -38,6 +40,8 @@ class LocalAlias:
 class ConversationSubscription:
     node_id: NodeId
     user_id: int
+    identity_id: int | None = None
+    identity: dict[str, Any] | None = None
     subscribed: bool = True
     last_event_id: int = 0
     last_seen_event_id: int = 0
@@ -56,6 +60,23 @@ class User:
     created_at: str
     updated_at: str
     is_agent: bool = False
+
+
+@dataclass(slots=True)
+class Identity:
+    id: int
+    stable_id: str
+    kind: IdentityKind
+    display_name: str
+    description: str = ""
+    link_policy: IdentityLinkPolicy = "private"
+    disclosed_owner_user_id: int | None = None
+    disabled: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+    browser_storage_key: str | None = None
+    exposures: list[dict[str, Any]] = field(default_factory=list)
+    credentials: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -222,6 +243,12 @@ class Message:
     content_markdown: str
     node_id: NodeId | None = None
     user_id: int | None = None
+    identity_id: int | None = None
+    identity: dict[str, Any] | None = None
+    identity_display_name_snapshot: str = ""
+    identity_public_id_snapshot: str = ""
+    identity_kind_snapshot: str = ""
+    identity_link_disclosed: bool = False
     agent_instance_id: int | None = None
     agent_name_snapshot: str | None = None
     content_structured_json: dict[str, Any] | None = field(default=None)
@@ -262,6 +289,7 @@ class TreeNode:
     remote_alias: RemoteAlias | None = None
     local_alias: LocalAlias | None = None
     subscription: ConversationSubscription | None = None
+    hidden: bool = False
     can_have_children: bool = True
     can_have_messages: bool = False
     is_conversation: bool = False
@@ -412,6 +440,9 @@ __all__ = [
     "ConversationSummary",
     "ConversationSummaryStatus",
     "ExecutorRegistration",
+    "Identity",
+    "IdentityKind",
+    "IdentityLinkPolicy",
     "Message",
     "MessageRole",
     "MessageStatus",

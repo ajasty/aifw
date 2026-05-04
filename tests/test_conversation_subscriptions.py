@@ -121,6 +121,125 @@ class ConversationSubscriptionTests(unittest.TestCase):
 
             self.assertIsNone(node["subscription"])
 
+    def test_identity_can_be_selected_for_subscription_and_chat_message(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            user = backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash="",
+                role="user",
+            )
+            _project, root_node = backend.workspace_service.create_project("Shared", "")
+            _tree_node, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="Planning",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            client_id = server.open_client_session()
+            assert server._get_client_session(client_id) is not None
+            server._get_client_session(client_id).user = user
+            self._drain(server, client_id)
+
+            identity_list = server.dispatch(client_id, {"method": "identity.list", "params": {}})
+            self.assertEqual(identity_list["identities"][0]["kind"], "core")
+
+            created_identity = server.dispatch(
+                client_id,
+                {
+                    "method": "identity.create",
+                    "params": {"name": "Social Alice", "description": "Test facet"},
+                },
+            )["identity"]
+            self.assertTrue(str(created_identity["browser_storage_key"]).startswith("idstore_"))
+
+            altered_identity = server.dispatch(
+                client_id,
+                {
+                    "method": "identity.alter",
+                    "params": {
+                        "identity_id": created_identity["id"],
+                        "description": "Updated facet note",
+                        "add_exposures": [
+                            {
+                                "key": "is_human",
+                                "value": True,
+                                "disclosure_mode": "verify_only",
+                            }
+                        ],
+                        "add_credentials": [
+                            {
+                                "grantor": "Google",
+                                "rights": ["oauth"],
+                                "payload": {"scope": ["email"]},
+                            }
+                        ],
+                    },
+                },
+            )["identity"]
+            self.assertEqual(altered_identity["description"], "Updated facet note")
+            self.assertEqual(altered_identity["exposures"][0]["key"], "is_human")
+            self.assertTrue(str(altered_identity["exposures"][0]["handle"]).startswith("exp_"))
+            self.assertIs(altered_identity["exposures"][0]["value"], True)
+            self.assertEqual(altered_identity["credentials"][0]["name"], "google")
+            self.assertEqual(altered_identity["credentials"][0]["grantor"], "Google")
+            self.assertEqual(altered_identity["credentials"][0]["payload"], {"scope": ["email"]})
+
+            unauthenticated_client = server.open_client_session()
+            public_identity = server.dispatch(
+                unauthenticated_client,
+                {
+                    "method": "identity.query",
+                    "params": {"stable_id": created_identity["stable_id"]},
+                },
+            )["identity"]
+            self.assertEqual(public_identity["stable_id"], created_identity["stable_id"])
+            self.assertNotIn("browser_storage_key", public_identity)
+            self.assertNotIn("parent_identity_id", public_identity)
+            self.assertEqual(public_identity["exposures"][0]["key"], "is_human")
+            self.assertNotIn("value", public_identity["exposures"][0])
+            self.assertEqual(public_identity["credentials"], [])
+
+            subscribed = server.dispatch(
+                client_id,
+                {
+                    "method": "conversation.subscription.set",
+                    "params": {
+                        "conversation_id": conversation.id,
+                        "subscribed": True,
+                        "identity_id": created_identity["id"],
+                    },
+                },
+            )
+            self.assertEqual(subscribed["subscription"]["identity_id"], created_identity["id"])
+            self.assertEqual(subscribed["subscription"]["identity"]["display_name"], "Social Alice")
+
+            sent = server.dispatch(
+                client_id,
+                {
+                    "method": "chat.append_message",
+                    "params": {
+                        "conversation_id": conversation.id,
+                        "text": "from the facet",
+                        "identity_id": created_identity["id"],
+                    },
+                },
+            )
+            message = sent["user_message"]
+            self.assertEqual(message["identity_id"], created_identity["id"])
+            self.assertEqual(message["identity"]["display_name"], "Social Alice")
+            self.assertEqual(message["identity"]["link_policy"], "private")
+            self.assertIsNone(message["identity"]["disclosed_owner_user_id"])
+            self.assertIsNone(message["user_id"])
+
+            snapshot = server.dispatch(
+                client_id,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation.id}},
+            )
+            snapshot_message = snapshot["messages"][-1]
+            self.assertEqual(snapshot_message["identity"]["display_name"], "Social Alice")
+            self.assertIsNone(snapshot_message["user_id"])
+
     @staticmethod
     def _drain(server: WorkspaceJSONServer, client_id: str) -> list[dict[str, object]]:
         events: list[dict[str, object]] = []

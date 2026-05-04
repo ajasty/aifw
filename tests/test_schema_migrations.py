@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 
 from backend.data.db import Database
+from backend.data.repositories.identity_repository import IdentityRepository
+from backend.data.repositories.user_repository import UserRepository
 from backend.data.schema_migrations import CURRENT_SCHEMA_VERSION, TOP_PROJECT_NAME
 from lib.workspace_protocol.entities import CATEGORY_SETTINGS_KEY
 
@@ -70,6 +72,174 @@ class SchemaMigrationTests(unittest.TestCase):
 
             with self.assertRaises(RuntimeError):
                 Database(db_path).initialize()
+
+    def test_v8_migration_backfills_default_identities(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "workspace.sqlite3"
+            Database(db_path).initialize()
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM identities")
+                conn.executemany(
+                    """
+                    INSERT INTO users (
+                        login_name, display_name, password_hash, role, access_group_ids_json,
+                        disabled, created_at, updated_at
+                    )
+                    VALUES (?, ?, '', ?, '[]', 0, 'then', 'then')
+                    """,
+                    [
+                        ("admin-user", "Admin User", "admin"),
+                        ("plain-user", "Plain User", "user"),
+                        ("agent-user", "Agent User", "agent"),
+                        ("executor-user", "Executor User", "executor"),
+                        ("guest-user", "Guest User", "guest"),
+                    ],
+                )
+                conn.execute("UPDATE schema_version SET version = 7 WHERE id = 1")
+
+            Database(db_path).initialize()
+
+            with sqlite3.connect(db_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT u.login_name, i.kind, i.display_name, i.stable_id, i.browser_storage_key
+                    FROM users u
+                    LEFT JOIN identities i ON i.owner_user_id = u.id
+                    WHERE u.login_name LIKE '%-user'
+                    ORDER BY u.login_name ASC, i.id ASC
+                    """
+                ).fetchall()
+
+            by_login = {str(row[0]): row for row in rows}
+            self.assertEqual(by_login["admin-user"][1], "core")
+            self.assertEqual(by_login["plain-user"][1], "core")
+            self.assertEqual(by_login["agent-user"][1], "agent")
+            self.assertIsNone(by_login["executor-user"][1])
+            self.assertIsNone(by_login["guest-user"][1])
+            self.assertTrue(str(by_login["plain-user"][3]).startswith("ident_"))
+            self.assertTrue(str(by_login["plain-user"][4]).startswith("idstore_"))
+            self.assertIsNone(by_login["agent-user"][4])
+
+    def test_user_repository_creates_default_identity_for_new_users(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "workspace.sqlite3"
+            database = Database(db_path)
+            database.initialize()
+
+            users = UserRepository(database)
+            admin = users.create(
+                login_name="admin-user",
+                display_name="Admin User",
+                password_hash="",
+                role="admin",
+            )
+            agent = users.create(
+                login_name="agent-user",
+                display_name="Agent User",
+                password_hash="",
+                role="agent",
+            )
+            connector = users.create(
+                login_name="connector-user",
+                display_name="Connector User",
+                password_hash="",
+                role="connector",
+            )
+
+            identities = IdentityRepository(database)
+            admin_identity = identities.get_default_for_user(admin.id, role=admin.role)
+            agent_identity = identities.get_default_for_user(agent.id, role=agent.role)
+
+            self.assertIsNotNone(admin_identity)
+            self.assertEqual(admin_identity.kind, "core")
+            self.assertTrue(str(admin_identity.browser_storage_key or "").startswith("idstore_"))
+            self.assertIsNotNone(agent_identity)
+            self.assertEqual(agent_identity.kind, "agent")
+            self.assertIsNone(agent_identity.browser_storage_key)
+            self.assertEqual(identities.list_for_user(connector.id), [])
+
+    def test_v9_migration_backfills_message_and_subscription_identity_references(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "workspace.sqlite3"
+            database = Database(db_path)
+            database.initialize()
+            user = UserRepository(database).create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash="",
+                role="user",
+            )
+
+            with sqlite3.connect(db_path) as conn:
+                project_id = conn.execute(
+                    """
+                    INSERT INTO projects (name, created_at, updated_at)
+                    VALUES ('Test', 'then', 'then')
+                    """
+                ).lastrowid
+                node_id = conn.execute(
+                    """
+                    INSERT INTO tree_nodes (
+                        stable_id, project_id, parent_id, node_type, title,
+                        created_at, updated_at
+                    )
+                    VALUES ('node_test_identity', ?, NULL, 'conversation', 'Chat', 'then', 'then')
+                    """,
+                    (project_id,),
+                ).lastrowid
+                conversation_id = conn.execute(
+                    """
+                    INSERT INTO conversations (project_id, tree_node_id, title, created_at, updated_at)
+                    VALUES (?, ?, 'Chat', 'then', 'then')
+                    """,
+                    (project_id, node_id),
+                ).lastrowid
+                conn.execute(
+                    """
+                    INSERT INTO conversation_subscriptions (
+                        node_id, user_id, identity_id, last_event_id, last_seen_event_id, created_at, updated_at
+                    )
+                    VALUES (?, ?, NULL, 4, 3, 'then', 'then')
+                    """,
+                    (node_id, user.id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        conversation_id, node_id, role, content_markdown, user_id, identity_id,
+                        identity_display_name_snapshot, identity_public_id_snapshot, identity_kind_snapshot,
+                        identity_link_disclosed, status, created_at, updated_at
+                    )
+                    VALUES (?, ?, 'user', 'hello', ?, NULL, '', '', '', 0, 'complete', 'then', 'then')
+                    """,
+                    (conversation_id, node_id, user.id),
+                )
+                conn.execute("UPDATE schema_version SET version = 8 WHERE id = 1")
+
+            Database(db_path).initialize()
+
+            with sqlite3.connect(db_path) as conn:
+                subscription = conn.execute(
+                    "SELECT identity_id FROM conversation_subscriptions WHERE node_id = ? AND user_id = ?",
+                    (node_id, user.id),
+                ).fetchone()
+                message = conn.execute(
+                    """
+                    SELECT identity_id, identity_display_name_snapshot, identity_public_id_snapshot,
+                           identity_kind_snapshot, identity_link_disclosed
+                    FROM messages
+                    WHERE conversation_id = ?
+                    """,
+                    (conversation_id,),
+                ).fetchone()
+
+            self.assertIsNotNone(subscription[0])
+            self.assertEqual(message[0], subscription[0])
+            self.assertEqual(message[1], "Alice")
+            self.assertTrue(str(message[2]).startswith("ident_"))
+            self.assertEqual(message[3], "core")
+            self.assertEqual(int(message[4]), 1)
 
     def test_v2_migration_folds_legacy_project_roots_under_top(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

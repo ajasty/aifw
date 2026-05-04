@@ -204,6 +204,15 @@ class AgentResponseRequestRepository:
             },
         )
 
+    def complete_private(self, request_id: str) -> AgentResponseRequest:
+        return self._update_fields(
+            request_id,
+            {
+                "status": "completed",
+                "response_message_id": None,
+            },
+        )
+
     def _update_fields(self, request_id: str, fields: dict[str, object]) -> AgentResponseRequest:
         normalized_id = _clean_required_text(request_id, "request_id")
         if "status" in fields:

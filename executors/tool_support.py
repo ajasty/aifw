@@ -18,6 +18,8 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "agent.consult": "Ask another participant privately; target_agent must match enum.",
     "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
     "agent.address": "Send task to an agent or @all in another conversation.",
+    "identity.create": "Create a child identity/persona for the current human user.",
+    "identity.alter": "Alter non-name identity aspects and exposure handles.",
     "file.read": "Full file read only. No line args; use read_span for line ranges.",
     "file.write": "Write full file content.",
     "file.mkdir": "Create directory.",

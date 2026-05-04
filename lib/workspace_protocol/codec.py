@@ -29,6 +29,7 @@ from .entities import (
     ConversationSubscription,
     ConversationSummary,
     ExecutorRegistration,
+    Identity,
     LocalAlias,
     Message,
     Project,
@@ -46,6 +47,7 @@ def serialize_dataclass(value: object) -> Any:
 
 def serialize_tree_node(node: TreeNode, *, node_authority: str | None = None) -> dict[str, object]:
     payload = serialize_dataclass(node)
+    payload["hidden"] = _metadata_bool(payload.get("metadata_json"), "hidden") or bool(payload.get("hidden"))
     if node_authority is None:
         return payload
     payload["id"] = qualify_node_id(payload.get("id"), authority=node_authority)
@@ -121,7 +123,7 @@ def serialize_conversation_snapshot(
         "project": serialize_dataclass(snapshot.project),
         "tree_node": serialize_tree_node(snapshot.tree_node, node_authority=node_authority),
         "path": [serialize_tree_node(node, node_authority=node_authority) for node in snapshot.path],
-        "messages": [serialize_dataclass(message) for message in snapshot.messages],
+        "messages": [serialize_message(message) for message in snapshot.messages],
         "summary": serialize_dataclass(snapshot.summary) if snapshot.summary is not None else None,
         "agents": [serialize_agent(agent) for agent in snapshot.agents],
         "agent_instances": [serialize_agent_instance(agent_instance) for agent_instance in snapshot.agent_instances],
@@ -215,6 +217,21 @@ def serialize_tool_request(tool_request: ToolRequest) -> dict[str, object]:
     return serialize_dataclass(tool_request)
 
 
+def serialize_identity(identity: Identity) -> dict[str, object]:
+    return serialize_dataclass(identity)
+
+
+def serialize_message(message: Message) -> dict[str, object]:
+    payload = serialize_dataclass(message)
+    identity_payload = payload.get("identity")
+    link_disclosed = bool(payload.get("identity_link_disclosed"))
+    if payload.get("identity_id") is not None and not link_disclosed:
+        payload["user_id"] = None
+        if isinstance(identity_payload, dict):
+            identity_payload["disclosed_owner_user_id"] = None
+    return payload
+
+
 def serialize_executor_registration(
     registration: ExecutorRegistration,
     *,
@@ -306,6 +323,7 @@ def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
     payload.setdefault("stable_id", "")
     payload.setdefault("access_group_id", None)
     node_type = str(payload.get("node_type") or "")
+    payload.setdefault("hidden", _metadata_bool(payload.get("metadata_json"), "hidden"))
     payload.setdefault("can_have_children", node_type in {"project", "category", "conversation", "remote_alias"})
     payload.setdefault("can_have_messages", node_type == "conversation")
     payload.setdefault("is_conversation", node_type == "conversation")
@@ -315,11 +333,25 @@ def tree_node_from_dict(data: dict[str, object]) -> TreeNode:
     return TreeNode(**payload)
 
 
+def _metadata_bool(metadata: object, key: str) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    value = metadata.get(key)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    normalized = str(value).strip().lower()
+    return normalized in {"1", "true", "yes", "on"}
+
+
 def conversation_subscription_from_dict(data: object) -> ConversationSubscription | None:
     if not isinstance(data, dict):
         return None
     payload = dict(data)
     payload.setdefault("subscribed", True)
+    payload.setdefault("identity_id", None)
+    payload.setdefault("identity", None)
     payload.setdefault("last_event_id", 0)
     payload.setdefault("last_seen_event_id", 0)
     payload.setdefault(
@@ -353,7 +385,27 @@ def message_from_dict(data: dict[str, object]) -> Message:
     payload = dict(data)
     payload.setdefault("user_id", None)
     payload.setdefault("node_id", None)
+    payload.setdefault("identity_id", None)
+    payload.setdefault("identity", None)
+    payload.setdefault("identity_display_name_snapshot", "")
+    payload.setdefault("identity_public_id_snapshot", "")
+    payload.setdefault("identity_kind_snapshot", "")
+    payload.setdefault("identity_link_disclosed", False)
     return Message(**payload)
+
+
+def identity_from_dict(data: dict[str, object]) -> Identity:
+    payload = dict(data)
+    payload.setdefault("description", "")
+    payload.setdefault("link_policy", "private")
+    payload.setdefault("disclosed_owner_user_id", None)
+    payload.setdefault("disabled", False)
+    payload.setdefault("created_at", "")
+    payload.setdefault("updated_at", "")
+    payload.setdefault("browser_storage_key", None)
+    payload.setdefault("exposures", [])
+    payload.setdefault("credentials", [])
+    return Identity(**payload)
 
 
 def executor_registration_from_dict(data: dict[str, object]) -> ExecutorRegistration:
@@ -533,6 +585,8 @@ __all__ = [
     "serialize_dataclass",
     "serialize_effective_config",
     "serialize_executor_registration",
+    "serialize_identity",
+    "serialize_message",
     "serialize_move_targets",
     "serialize_project_summary",
     "serialize_token_usage",
@@ -540,6 +594,7 @@ __all__ = [
     "serialize_tree_node",
     "serialize_workspace_snapshot",
     "tree_node_from_dict",
+    "identity_from_dict",
     "workspace_snapshot_from_dict",
     "workspace_browse_entry_from_dict",
     "workspace_browse_result_from_dict",

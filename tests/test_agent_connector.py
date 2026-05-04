@@ -88,7 +88,7 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(chat_events[0]["data"]["message"]["content_markdown"], "welcome in")
             self.assertEqual(
                 {tool["name"] for tool in chat_events[0]["data"]["backend_tools"]},
-                {"read_file"},
+                {"identity.alter", "read_file"},
             )
 
             raised = server.dispatch(
@@ -103,7 +103,7 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(len(response_events), 1)
             self.assertEqual(
                 {tool["name"] for tool in response_events[0]["data"]["backend_tools"]},
-                {"read_file"},
+                {"identity.alter", "read_file"},
             )
 
     def test_registered_role_agent_receives_address_tool_when_other_room_exists(self) -> None:
@@ -204,6 +204,99 @@ class AgentConnectorTests(unittest.TestCase):
                         "params": {"conversation_id": conversation_id, "text": "!invite missing"},
                     },
                 )
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
+    def test_private_agent_command_sends_transient_private_response(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, agent_client)
+
+            with self.assertRaisesRegex(LookupError, "not in this chat"):
+                server.dispatch(
+                    admin_client,
+                    {
+                        "method": "chat.append_message",
+                        "params": {"conversation_id": conversation_id, "text": "!@helper rotate credential"},
+                    },
+                )
+
+            conversation = backend.conversation_service.get_conversation(conversation_id)
+            assert conversation is not None
+            backend.agent_conversation_membership_repository.set_membership(
+                node_id=conversation.tree_node_id,
+                user_id=agent.id,
+                invited_by_user_id=None,
+                can_hear=True,
+                can_speak=False,
+                source="test",
+            )
+            backend.conversation_subscription_repository.set_subscribed(
+                node_id=conversation.tree_node_id,
+                user_id=agent.id,
+                subscribed=True,
+                current_event_id=0,
+            )
+
+            sent = server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!@helper rotate credential"},
+                },
+            )
+            self.assertEqual(sent["command"], "private_agent_message")
+            self.assertEqual(sent["target_user_id"], agent.id)
+            self.assertEqual(sent["message"]["content_structured_json"]["kind"], "private_chat_message")
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
+            response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+            response_request = response_events[0]["data"]["response_request"]
+            self.assertEqual(response_request["reason"], "rotate credential")
+            self.assertEqual(response_request["host_payload_json"]["kind"], "private_agent_command")
+            self.assertTrue(response_request["host_payload_json"]["no_conversation_context"])
+
+            completed = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.submit",
+                    "params": {"response_request_id": response_request["id"], "text": "Done privately."},
+                },
+            )
+            self.assertTrue(completed["private"])
+            self.assertIsNone(completed["response_request"]["response_message_id"])
+            private_events = _events_named(_drain(server, admin_client), "chat.private_response")
+            self.assertEqual(len(private_events), 1)
+            self.assertEqual(private_events[0]["data"]["message"]["content_markdown"], "Done privately.")
+            self.assertEqual(
+                private_events[0]["data"]["message"]["content_structured_json"]["kind"],
+                "private_agent_response",
+            )
             self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
 
     def test_agent_register_restores_invited_subscriptions_after_reconnect(self) -> None:

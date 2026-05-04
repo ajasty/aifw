@@ -1,5 +1,63 @@
 Change log for backend and client communication protocols to help migrate external clients.
 
+## 23
+
+- `TreeNode` payloads now include `hidden`, a boolean view of
+  `metadata_json["hidden"]`.
+- Added `workspace.set_node_hidden` for toggling the metadata-backed hidden
+  flag on writable local nodes.
+
+## 22
+
+- `Identity` payloads now include a private `credentials` list on
+  current-user management responses. Credentials are JSON objects named by
+  grantor-derived local names; public `identity.query` responses return an
+  empty credential list.
+- `identity.create` can attach initial credentials, and `identity.alter` can
+  replace, add/replace, or remove credentials by name.
+- Added the private chat command `!@<name> <message>`. The backend resolves the
+  target to a present role-agent or connected subscribed member, does not
+  persist the command as a public chat message, and returns a transient private
+  message payload to the requester.
+- Role-agent private commands create accepted response requests with
+  `host_payload_json.kind = "private_agent_command"`. The target receives
+  `agent.response_requested` without transcript context, and
+  `agent.response.submit` returns the reply to the requester through
+  `chat.private_response` without appending a public message.
+- Added transient `chat.private_message` and `chat.private_response` events.
+
+## 21
+
+- Added `identity.query`, a public identity-server lookup for local
+  `ident_...` stable IDs that returns participant-safe identity information.
+- Added `identity.alter` for changing non-name identity aspects, including
+  metadata-backed exposure handles.
+- `identity.create` now accepts `name` as the tool-friendly alias for
+  `display_name` and can attach initial exposure handles.
+- Backend-advertised tools now include `identity.create` for authenticated human
+  sessions and `identity.alter` for human or role-agent sessions. Role-agent
+  connectors route these tools back through the backend RPC interface.
+- `Identity` payloads may include `exposures`. Current-user management payloads
+  can include private values; public identity queries include only exposure
+  handle/type/mode metadata.
+
+## 20
+
+- Added client-visible identities for human core identities, human facets, and
+  role-agent identities.
+- Added `identity.list`, `identity.create`, `identity.update`, and
+  `identity.disable` for managing the current authenticated user's identities.
+- `ConversationSubscription` now includes `identity_id` and an `identity`
+  participant summary.
+- `Message` now includes `identity_id`, an `identity` participant summary, and
+  identity snapshot fields for the visible name, public ID, kind, and link
+  disclosure state at send time.
+- Message payloads for private identities redact `user_id` to `null`; disclosed
+  identities keep owner linkage visible.
+- `conversation.subscription.set`, `chat.send`, and `chat.append_message` now
+  accept optional `identity_id` or `identity_stable_id`. If omitted, the backend
+  uses the current account's default core or agent identity.
+
 ## 19
 
 - Added the role-agent `agent.address` backend RPC/tool for visible

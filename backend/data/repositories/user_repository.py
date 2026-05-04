@@ -4,6 +4,7 @@ import sqlite3
 
 from backend.auth import normalize_login_name
 from backend.data.db import Database, utc_now
+from backend.data.repositories.identity_repository import ensure_default_identity_for_user
 from backend.models.user import User
 
 
@@ -47,6 +48,13 @@ class UserRepository:
                 ),
             )
             row = conn.execute("SELECT * FROM users WHERE id = ?", (int(cursor.lastrowid),)).fetchone()
+            if row is not None:
+                ensure_default_identity_for_user(
+                    conn,
+                    user_id=int(row["id"]),
+                    role=str(row["role"] or ""),
+                    display_name=str(row["display_name"] or ""),
+                )
         if row is None:
             raise LookupError("User could not be reloaded after create")
         return self._row_to_user(row)
@@ -98,7 +106,7 @@ class UserRepository:
         role: str,
         disabled: bool,
     ) -> User:
-        return self._update_fields(
+        updated = self._update_fields(
             user_id,
             {
                 "display_name": display_name.strip() or self._fallback_display_name(user_id),
@@ -106,6 +114,17 @@ class UserRepository:
                 "disabled": 1 if disabled else 0,
             },
         )
+        self.ensure_default_identity(updated)
+        return updated
+
+    def ensure_default_identity(self, user: User) -> None:
+        with self._database.connection() as conn:
+            ensure_default_identity_for_user(
+                conn,
+                user_id=user.id,
+                role=user.role,
+                display_name=user.display_name,
+            )
 
     def touch_login(self, user_id: int) -> User:
         return self._update_fields(user_id, {})

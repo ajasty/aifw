@@ -214,6 +214,7 @@ class TreeRepository:
                 mount_node_id=node_id,
                 mount_stable_id=stable_id,
             ),
+            hidden=_metadata_bool(metadata, "hidden"),
             metadata_json=metadata,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
@@ -231,6 +232,18 @@ def _row_bool(row: sqlite3.Row, key: str, *, default: bool) -> bool:
     if not _row_has_key(row, key) or row[key] is None:
         return default
     return bool(row[key])
+
+
+def _metadata_bool(metadata: object, key: str) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    value = metadata.get(key)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    normalized = str(value).strip().lower()
+    return normalized in {"1", "true", "yes", "on"}
 
 
 def _default_can_have_children(node_type: str) -> bool:

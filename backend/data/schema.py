@@ -28,6 +28,24 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS identities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stable_id TEXT NOT NULL UNIQUE,
+    owner_user_id INTEGER NOT NULL,
+    parent_identity_id INTEGER NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('core', 'facet', 'agent')),
+    display_name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    link_policy TEXT NOT NULL DEFAULT 'private' CHECK(link_policy IN ('private', 'disclosed')),
+    browser_storage_key TEXT NULL UNIQUE,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(parent_identity_id) REFERENCES identities(id) ON DELETE SET NULL
+);
+
 CREATE TABLE IF NOT EXISTS access_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -182,6 +200,11 @@ CREATE TABLE IF NOT EXISTS messages (
     role TEXT NOT NULL CHECK(role IN ('system', 'user', 'agent', 'assistant', 'tool')),
     content_markdown TEXT NOT NULL DEFAULT '',
     user_id INTEGER NULL,
+    identity_id INTEGER NULL,
+    identity_display_name_snapshot TEXT NOT NULL DEFAULT '',
+    identity_public_id_snapshot TEXT NOT NULL DEFAULT '',
+    identity_kind_snapshot TEXT NOT NULL DEFAULT '',
+    identity_link_disclosed INTEGER NOT NULL DEFAULT 0,
     agent_instance_id INTEGER NULL,
     agent_name_snapshot TEXT NULL,
     content_structured_json TEXT NULL,
@@ -190,7 +213,8 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at TEXT NOT NULL,
     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
     FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
-    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY(identity_id) REFERENCES identities(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS conversation_summaries (
@@ -265,13 +289,15 @@ CREATE TABLE IF NOT EXISTS agent_conversation_memberships (
 CREATE TABLE IF NOT EXISTS conversation_subscriptions (
     node_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
+    identity_id INTEGER NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     last_seen_event_id INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY(node_id, user_id),
     FOREIGN KEY(node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
-    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY(identity_id) REFERENCES identities(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -314,6 +340,20 @@ CREATE TABLE IF NOT EXISTS tool_requests (
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name
 ON users(login_name);
+
+CREATE INDEX IF NOT EXISTS idx_identities_owner_kind
+ON identities(owner_user_id, kind, disabled);
+
+CREATE INDEX IF NOT EXISTS idx_identities_parent
+ON identities(parent_identity_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_identities_core_owner
+ON identities(owner_user_id)
+WHERE kind = 'core' AND disabled = 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_identities_agent_owner
+ON identities(owner_user_id)
+WHERE kind = 'agent' AND disabled = 0;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_access_groups_name
 ON access_groups(name);
@@ -375,6 +415,9 @@ ON messages(node_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_user
 ON messages(user_id, created_at, id);
 
+CREATE INDEX IF NOT EXISTS idx_messages_identity
+ON messages(identity_id, created_at, id);
+
 CREATE INDEX IF NOT EXISTS idx_conversation_summaries_conversation
 ON conversation_summaries(conversation_id, updated_at, id);
 
@@ -395,6 +438,9 @@ ON agent_conversation_memberships(node_id, can_hear, user_id);
 
 CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_user
 ON conversation_subscriptions(user_id, node_id);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_identity
+ON conversation_subscriptions(identity_id, node_id);
 
 CREATE INDEX IF NOT EXISTS idx_conversation_subscriptions_node
 ON conversation_subscriptions(node_id, user_id);
@@ -436,6 +482,29 @@ MYSQL_SCHEMA_STATEMENTS = [
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
         UNIQUE KEY uq_users_login_name (login_name)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS identities (
+        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        stable_id VARCHAR(96) NOT NULL,
+        owner_user_id BIGINT NOT NULL,
+        parent_identity_id BIGINT NULL,
+        kind VARCHAR(32) NOT NULL,
+        display_name VARCHAR(255) NOT NULL,
+        description LONGTEXT NULL,
+        link_policy VARCHAR(32) NOT NULL DEFAULT 'private',
+        browser_storage_key VARCHAR(96) NULL,
+        metadata_json LONGTEXT NULL,
+        disabled TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(64) NOT NULL,
+        updated_at VARCHAR(64) NOT NULL,
+        UNIQUE KEY uq_identities_stable_id (stable_id),
+        UNIQUE KEY uq_identities_browser_storage_key (browser_storage_key),
+        CONSTRAINT fk_identities_owner_user
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+        CONSTRAINT fk_identities_parent_identity
+            FOREIGN KEY (parent_identity_id) REFERENCES identities(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -617,6 +686,11 @@ MYSQL_SCHEMA_STATEMENTS = [
         role VARCHAR(32) NOT NULL,
         content_markdown LONGTEXT NULL,
         user_id BIGINT NULL,
+        identity_id BIGINT NULL,
+        identity_display_name_snapshot VARCHAR(255) NOT NULL DEFAULT '',
+        identity_public_id_snapshot VARCHAR(96) NOT NULL DEFAULT '',
+        identity_kind_snapshot VARCHAR(32) NOT NULL DEFAULT '',
+        identity_link_disclosed TINYINT(1) NOT NULL DEFAULT 0,
         agent_instance_id BIGINT NULL,
         agent_name_snapshot VARCHAR(255) NULL,
         content_structured_json LONGTEXT NULL,
@@ -628,7 +702,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         CONSTRAINT fk_messages_node
             FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
         CONSTRAINT fk_messages_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+        CONSTRAINT fk_messages_identity
+            FOREIGN KEY (identity_id) REFERENCES identities(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -720,6 +796,7 @@ MYSQL_SCHEMA_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS conversation_subscriptions (
         node_id BIGINT NOT NULL,
         user_id BIGINT NOT NULL,
+        identity_id BIGINT NULL,
         last_event_id BIGINT NOT NULL DEFAULT 0,
         last_seen_event_id BIGINT NOT NULL DEFAULT 0,
         created_at VARCHAR(64) NOT NULL,
@@ -728,7 +805,9 @@ MYSQL_SCHEMA_STATEMENTS = [
         CONSTRAINT fk_conversation_subscriptions_node
             FOREIGN KEY (node_id) REFERENCES tree_nodes(id) ON DELETE CASCADE,
         CONSTRAINT fk_conversation_subscriptions_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversation_subscriptions_identity
+            FOREIGN KEY (identity_id) REFERENCES identities(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -779,6 +858,8 @@ MYSQL_SCHEMA_STATEMENTS = [
 ]
 
 MYSQL_INDEX_STATEMENTS = {
+    "idx_identities_owner_kind": "CREATE INDEX idx_identities_owner_kind ON identities(owner_user_id, kind, disabled)",
+    "idx_identities_parent": "CREATE INDEX idx_identities_parent ON identities(parent_identity_id)",
     "idx_access_groups_created_by_user": "CREATE INDEX idx_access_groups_created_by_user ON access_groups(created_by_user_id)",
     "idx_access_groups_archived": "CREATE INDEX idx_access_groups_archived ON access_groups(archived, updated_at, id)",
     "idx_access_group_users_user": "CREATE INDEX idx_access_group_users_user ON access_group_users(user_id, group_id)",
@@ -800,6 +881,7 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_messages_conversation_created": "CREATE INDEX idx_messages_conversation_created ON messages(conversation_id, created_at, id)",
     "idx_messages_node_created": "CREATE INDEX idx_messages_node_created ON messages(node_id, created_at, id)",
     "idx_messages_user": "CREATE INDEX idx_messages_user ON messages(user_id, created_at, id)",
+    "idx_messages_identity": "CREATE INDEX idx_messages_identity ON messages(identity_id, created_at, id)",
     "idx_conversation_summaries_conversation": "CREATE INDEX idx_conversation_summaries_conversation ON conversation_summaries(conversation_id, updated_at, id)",
     "idx_agent_response_requests_conversation": "CREATE INDEX idx_agent_response_requests_conversation ON agent_response_requests(conversation_id, updated_at, id)",
     "idx_agent_response_requests_target_status": "CREATE INDEX idx_agent_response_requests_target_status ON agent_response_requests(target_user_id, status, updated_at)",
@@ -807,6 +889,7 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_agent_conversation_memberships_user": "CREATE INDEX idx_agent_conversation_memberships_user ON agent_conversation_memberships(user_id, node_id)",
     "idx_agent_conversation_memberships_hear": "CREATE INDEX idx_agent_conversation_memberships_hear ON agent_conversation_memberships(node_id, can_hear, user_id)",
     "idx_conversation_subscriptions_user": "CREATE INDEX idx_conversation_subscriptions_user ON conversation_subscriptions(user_id, node_id)",
+    "idx_conversation_subscriptions_identity": "CREATE INDEX idx_conversation_subscriptions_identity ON conversation_subscriptions(identity_id, node_id)",
     "idx_conversation_subscriptions_node": "CREATE INDEX idx_conversation_subscriptions_node ON conversation_subscriptions(node_id, user_id)",
     "idx_app_settings_updated": "CREATE INDEX idx_app_settings_updated ON app_settings(updated_at)",
     "idx_change_events_created": "CREATE INDEX idx_change_events_created ON change_events(created_at, id)",
@@ -896,6 +979,11 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "agent_instances", "updated_at", "TEXT NOT NULL DEFAULT ''")
 
         _ensure_sqlite_column(conn, "messages", "user_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "identity_id", "INTEGER NULL")
+        _ensure_sqlite_column(conn, "messages", "identity_display_name_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_public_id_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_kind_snapshot", "TEXT NOT NULL DEFAULT ''")
+        _ensure_sqlite_column(conn, "messages", "identity_link_disclosed", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "messages", "node_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
@@ -923,6 +1011,10 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "tool_requests", "updated_at", "TEXT NOT NULL DEFAULT ''")
     else:
         _ensure_mysql_column(conn, "users", "access_group_ids_json", "LONGTEXT NULL")
+
+        _ensure_mysql_column(conn, "identities", "parent_identity_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "identities", "description", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "identities", "metadata_json", "LONGTEXT NULL")
 
         _ensure_mysql_column(conn, "change_events", "origin_server_id", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "change_events", "event_name", "VARCHAR(128) NOT NULL")
@@ -990,6 +1082,11 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "agent_instances", "updated_at", "VARCHAR(64) NOT NULL")
 
         _ensure_mysql_column(conn, "messages", "user_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "messages", "identity_id", "BIGINT NULL")
+        _ensure_mysql_column(conn, "messages", "identity_display_name_snapshot", "VARCHAR(255) NOT NULL DEFAULT ''")
+        _ensure_mysql_column(conn, "messages", "identity_public_id_snapshot", "VARCHAR(96) NOT NULL DEFAULT ''")
+        _ensure_mysql_column(conn, "messages", "identity_kind_snapshot", "VARCHAR(32) NOT NULL DEFAULT ''")
+        _ensure_mysql_column(conn, "messages", "identity_link_disclosed", "TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_mysql_column(conn, "messages", "node_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
@@ -998,6 +1095,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
 
         _ensure_mysql_column(conn, "agent_response_requests", "host_payload_json", "LONGTEXT NULL")
         _ensure_mysql_column(conn, "agent_speaking_permissions", "squelch", "DOUBLE NOT NULL DEFAULT 0.5")
+
+        _ensure_mysql_column(conn, "conversation_subscriptions", "identity_id", "BIGINT NULL")
 
         _ensure_mysql_column(conn, "tool_requests", "conversation_id", "BIGINT NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "tool_name", "VARCHAR(191) NOT NULL")
@@ -1016,6 +1115,8 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "tool_requests", "created_at", "VARCHAR(64) NOT NULL")
         _ensure_mysql_column(conn, "tool_requests", "updated_at", "VARCHAR(64) NOT NULL")
         for index_name in (
+            "idx_identities_owner_kind",
+            "idx_identities_parent",
             "idx_access_groups_created_by_user",
             "idx_access_groups_archived",
             "idx_access_group_users_user",
@@ -1034,10 +1135,12 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             "idx_messages_conversation_created",
             "idx_messages_node_created",
             "idx_messages_user",
+            "idx_messages_identity",
             "idx_agent_speaking_permissions_user",
             "idx_agent_conversation_memberships_user",
             "idx_agent_conversation_memberships_hear",
             "idx_conversation_subscriptions_user",
+            "idx_conversation_subscriptions_identity",
             "idx_conversation_subscriptions_node",
             "idx_tool_requests_requested_by_user",
         ):

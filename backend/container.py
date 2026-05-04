@@ -15,6 +15,7 @@ from backend.data.repositories.change_event_repository import ChangeEventReposit
 from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from backend.data.repositories.conversation_repository import ConversationRepository
 from backend.data.repositories.conversation_subscription_repository import ConversationSubscriptionRepository
+from backend.data.repositories.identity_repository import IdentityRepository
 from backend.data.repositories.message_repository import MessageRepository
 from backend.data.repositories.project_repository import ProjectRepository
 from backend.data.repositories.tool_request_repository import ToolRequestRepository
@@ -55,6 +56,7 @@ class BackendServices:
     tree_repository: TreeRepository
     conversation_repository: ConversationRepository
     conversation_subscription_repository: ConversationSubscriptionRepository
+    identity_repository: IdentityRepository
     conversation_summary_repository: ConversationSummaryRepository
     message_repository: MessageRepository
     tool_request_repository: ToolRequestRepository
@@ -99,6 +101,7 @@ def build_backend_services(
     tree_repository = TreeRepository(database)
     conversation_repository = ConversationRepository(database)
     conversation_subscription_repository = ConversationSubscriptionRepository(database)
+    identity_repository = IdentityRepository(database)
     conversation_summary_repository = ConversationSummaryRepository(database)
     message_repository = MessageRepository(database)
     tool_request_repository = ToolRequestRepository(database)
@@ -175,6 +178,7 @@ def build_backend_services(
         tree_repository=tree_repository,
         conversation_repository=conversation_repository,
         conversation_subscription_repository=conversation_subscription_repository,
+        identity_repository=identity_repository,
         conversation_summary_repository=conversation_summary_repository,
         message_repository=message_repository,
         tool_request_repository=tool_request_repository,
