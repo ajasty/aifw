@@ -207,6 +207,66 @@ class ToolRequestServiceTests(unittest.TestCase):
             )
         )
 
+    def test_python_load_module_uses_module_path_for_safe_root_validation(self) -> None:
+        registration = ExecutorRegistration(
+            client_id="python-1",
+            name="Python",
+            allowed_roots=["/workspace/project"],
+            target_node_id=31,
+            unsafe_full_access=False,
+            supported_tools=[
+                "python_load_module",
+                "python_list_packages",
+                "python_package_add",
+                "python_call",
+                "python_restart_worker",
+                "python_retire_worker",
+            ],
+        )
+
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "python_load_module",
+                {"module_path": "/workspace/project/tools.py", "alias": "tools"},
+            )
+        )
+        mismatch = self.service.executor_request_mismatch_reason(
+            registration,
+            "python_load_module",
+            {"module_path": "/tmp/tools.py", "alias": "tools"},
+        )
+        self.assertIsNotNone(mismatch)
+        self.assertIn("outside the allowed roots", mismatch or "")
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "python_call",
+                {"alias": "tools", "function": "add", "args": [1, 2]},
+            )
+        )
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "python_list_packages",
+                {},
+            )
+        )
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "python_package_add",
+                {"packages": ["requests==2.32.3"]},
+            )
+        )
+        self.assertIsNone(
+            self.service.executor_request_mismatch_reason(
+                registration,
+                "python_restart_worker",
+                {},
+            )
+        )
+
     def test_global_executor_matches_conversation_when_not_disabled(self) -> None:
         registration = ExecutorRegistration(
             client_id="memory-client",

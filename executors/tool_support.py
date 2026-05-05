@@ -46,6 +46,18 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "run_git": "Run git argv, no shell.",
     "build.exec": "Run whitelisted build argv.",
     "run_build": "Run whitelisted build argv.",
+    "python.load_module": "Load a workspace Python module under an alias.",
+    "python.list_packages": "List Python modules loaded in this worker.",
+    "python.package_add": "Install Python packages into the executor venv.",
+    "python.call": "Call a public function from a loaded Python module.",
+    "python.restart_worker": "Restart the Python worker process.",
+    "python.retire_worker": "Retire the Python worker to unload modules.",
+    "python_load_module": "Load a workspace Python module under an alias.",
+    "python_list_packages": "List Python modules loaded in this worker.",
+    "python_package_add": "Install Python packages into the executor venv.",
+    "python_call": "Call a public function from a loaded Python module.",
+    "python_restart_worker": "Restart the Python worker process.",
+    "python_retire_worker": "Retire the Python worker to unload modules.",
     "email.check_connection": "Check mail connection.",
     "email.list_mailboxes": "List mailboxes.",
     "email.list_messages": "List mailbox messages.",
@@ -140,6 +152,12 @@ GPT_EXECUTOR_TOOL_ALIASES = {
     "document.read": "read_document",
     "git.exec": "run_git",
     "build.exec": "run_build",
+    "python.load_module": "python_load_module",
+    "python.list_packages": "python_list_packages",
+    "python.package_add": "python_package_add",
+    "python.call": "python_call",
+    "python.restart_worker": "python_restart_worker",
+    "python.retire_worker": "python_retire_worker",
     "email.check_connection": "check_email_connection",
     "email.list_mailboxes": "list_mailboxes",
     "email.list_messages": "list_email_messages",
@@ -200,6 +218,26 @@ _GPT_EXECUTOR_TOOL_DESCRIPTION_OVERRIDES = {
     "run_git": "Run a git command using argv, without a shell.",
     "run_build": "Run a whitelisted build or test command using argv, without a shell.",
     "exec_command": "Run a shell command with bash -lc on an unsafe executor.",
+    "python_load_module": (
+        "Load a Python .py file or package __init__.py from the executor workspace under a stable alias. "
+        "This is not a security sandbox."
+    ),
+    "python_call": (
+        "Call a public function from a module previously loaded by python_load_module. "
+        "Set pass_context=true only when the function needs scoped file helpers."
+    ),
+    "python_list_packages": (
+        "List modules loaded in this Python executor worker, including alias/import-as name and __version__."
+    ),
+    "python_package_add": (
+        "Install Python packages into the virtualenv running this executor using sys.executable -m pip install."
+    ),
+    "python_restart_worker": (
+        "Request a clean Python executor process restart. The supervisor should respawn after the worker exits."
+    ),
+    "python_retire_worker": (
+        "Mark the Python executor worker for retirement. Restarting the worker is the unload mechanism."
+    ),
 }
 _GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
     "read_text_file": {
@@ -883,6 +921,136 @@ BUILD_TOOL_DEFINITIONS = (
     ),
 )
 
+PYTHON_TOOL_DEFINITIONS = (
+    ProviderFunctionTool(
+        name="python.load_module",
+        description=(
+            "Load a Python module from a connected Python executor's allowed workspace roots under a stable alias. "
+            "This uses the executor's interpreter and is not a security sandbox."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["module_path", "alias"],
+            "additionalProperties": False,
+            "properties": {
+                "module_path": {
+                    "type": "string",
+                    "description": (
+                        "Relative or absolute path to a .py file, package directory, or package __init__.py."
+                    ),
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "Stable alias used later by python.call.",
+                },
+                "is_package": {
+                    "type": "boolean",
+                    "description": "Set true when loading a package directory or __init__.py.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="python.call",
+        description=(
+            "Call a public function from a Python module previously loaded under an alias. "
+            "Private function names beginning with '_' are rejected."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["alias", "function"],
+            "additionalProperties": False,
+            "properties": {
+                "alias": {
+                    "type": "string",
+                    "description": "Alias returned by python.load_module.",
+                },
+                "function": {
+                    "type": "string",
+                    "description": "Public callable name to invoke.",
+                },
+                "args": {
+                    "type": "array",
+                    "description": "Positional JSON arguments. Defaults to an empty list.",
+                    "items": {},
+                },
+                "kwargs": {
+                    "type": "object",
+                    "description": "Keyword JSON arguments. Defaults to an empty object.",
+                },
+                "pass_context": {
+                    "type": "boolean",
+                    "description": "When true, pass a narrow file helper context as the first argument.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="python.list_packages",
+        description=(
+            "List Python modules loaded in this executor worker, including registered alias "
+            "and __version__ when present."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
+    ),
+    ProviderFunctionTool(
+        name="python.package_add",
+        description=(
+            "Install one or more Python package specs into the virtualenv running this executor. "
+            "Uses the current interpreter's pip and recommends a worker restart after success."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "required": ["packages"],
+            "additionalProperties": False,
+            "properties": {
+                "packages": {
+                    "type": "array",
+                    "description": "Package specs such as ['requests==2.32.3'].",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "upgrade": {
+                    "type": "boolean",
+                    "description": "Pass --upgrade to pip install.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Install timeout in seconds. Defaults to 600.",
+                },
+            },
+        },
+    ),
+    ProviderFunctionTool(
+        name="python.restart_worker",
+        description=(
+            "Request a clean Python executor worker restart. The worker exits after submitting this result, "
+            "and an external supervisor should respawn it."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
+    ),
+    ProviderFunctionTool(
+        name="python.retire_worker",
+        description=(
+            "Mark the Python executor worker for retirement. Worker restart is the supported way to unload modules."
+        ),
+        parameters_json_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {},
+        },
+    ),
+)
+PYTHON_TOOL_NAMES = tuple(tool.name for tool in PYTHON_TOOL_DEFINITIONS)
+
 EMAIL_TOOL_DEFINITIONS = (
     ProviderFunctionTool(
         name="email.check_connection",
@@ -1390,6 +1558,7 @@ _CANONICAL_EXECUTOR_TOOL_DEFINITIONS = (
     *DOCUMENT_TOOL_DEFINITIONS,
     *GIT_TOOL_DEFINITIONS,
     *BUILD_TOOL_DEFINITIONS,
+    *PYTHON_TOOL_DEFINITIONS,
     *EMAIL_TOOL_DEFINITIONS,
     *MEMORY_TOOL_DEFINITIONS,
     *ADMIN_TOOL_DEFINITIONS,
@@ -1654,6 +1823,8 @@ __all__ = [
     "MEMORY_TOOL_DEFINITIONS",
     "OPENAI_HARMONY_TOOL_FORMAT",
     "ProviderFunctionTool",
+    "PYTHON_TOOL_DEFINITIONS",
+    "PYTHON_TOOL_NAMES",
     "REMOTE_FILE_TOOL_DEFINITIONS",
     "REMOTE_FILE_TOOL_NAMES",
     "SHELL_TOOL_DEFINITIONS",

@@ -44,6 +44,15 @@ DOCUMENT_SAFE_TOOL_NAMES = {
     "document.read",
 }
 
+PYTHON_SAFE_TOOL_NAMES = {
+    "python.load_module",
+    "python.list_packages",
+    "python.package_add",
+    "python.call",
+    "python.restart_worker",
+    "python.retire_worker",
+}
+
 REPO_MEMORY_SAFE_TOOL_NAMES = set(REPO_MEMORY_TOOL_NAMES)
 GLOBAL_MEMORY_TOOL_NAMES = set(MEMORY_TOOL_NAMES)
 
@@ -51,12 +60,18 @@ ROOTLESS_SAFE_TOOL_NAMES = {
     "browser.get_url",
     "browser.set_url",
     "cache_image",
+    "python.call",
+    "python.list_packages",
+    "python.package_add",
+    "python.restart_worker",
+    "python.retire_worker",
 } | set(EMAIL_TOOL_NAMES) | GLOBAL_MEMORY_TOOL_NAMES
 
 SAFE_TOOL_NAMES = (
     FILE_TOOL_NAMES
     | COMMAND_SAFE_TOOL_NAMES
     | DOCUMENT_SAFE_TOOL_NAMES
+    | PYTHON_SAFE_TOOL_NAMES
     | REPO_MEMORY_SAFE_TOOL_NAMES
     | GLOBAL_MEMORY_TOOL_NAMES
     | ROOTLESS_SAFE_TOOL_NAMES
@@ -87,6 +102,7 @@ PATH_ARGUMENT_KEYS = {
     "from_path",
     "to_path",
     "base_path",
+    "module_path",
 }
 
 

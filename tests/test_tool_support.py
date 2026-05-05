@@ -145,15 +145,37 @@ class ToolSupportTests(unittest.TestCase):
         self.assertIn("write_file", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
         self.assertIn("run_git", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
         self.assertIn("exec_command", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_load_module", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_list_packages", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_package_add", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_call", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_restart_worker", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
+        self.assertIn("python_retire_worker", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)
         self.assertEqual(canonical_executor_tool_name("write_file"), "file.write")
         self.assertEqual(canonical_executor_tool_name("run_git"), "git.exec")
         self.assertEqual(canonical_executor_tool_name("exec_command"), "shell.exec")
+        self.assertEqual(canonical_executor_tool_name("python_load_module"), "python.load_module")
+        self.assertEqual(canonical_executor_tool_name("python_list_packages"), "python.list_packages")
+        self.assertEqual(canonical_executor_tool_name("python_package_add"), "python.package_add")
+        self.assertEqual(canonical_executor_tool_name("python_call"), "python.call")
+        self.assertEqual(canonical_executor_tool_name("python_restart_worker"), "python.restart_worker")
 
         patch_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["apply_patch"].parameters_json_schema
         command_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["exec_command"].parameters_json_schema
+        python_load_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["python_load_module"].parameters_json_schema
+        python_list_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["python_list_packages"].parameters_json_schema
+        python_package_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["python_package_add"].parameters_json_schema
+        python_restart_schema = (
+            BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["python_restart_worker"].parameters_json_schema
+        )
         self.assertEqual(patch_schema["required"], ["patch"])
         self.assertEqual(command_schema["required"], ["cmd"])
         self.assertIn("workdir", command_schema["properties"])
+        self.assertEqual(python_load_schema["required"], ["module_path", "alias"])
+        self.assertEqual(python_list_schema["properties"], {})
+        self.assertEqual(python_package_schema["required"], ["packages"])
+        self.assertIn("upgrade", python_package_schema["properties"])
+        self.assertEqual(python_restart_schema["properties"], {})
 
     def test_admin_executor_aliases_are_available(self) -> None:
         self.assertIn("admin_set_remote_alias", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME)

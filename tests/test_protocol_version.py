@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +12,8 @@ from lib.workspace_transport.http_common import (
     fetch_backend_health,
     redact_transport_debug_payload,
 )
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 
 
 class ProtocolVersionTests(unittest.TestCase):
@@ -93,6 +98,26 @@ class ProtocolVersionTests(unittest.TestCase):
         self.assertEqual(redacted["payload"]["password"], "[redacted]")
         self.assertEqual(redacted["payload"]["api_key"], "[redacted]")
         self.assertEqual(redacted["payload"]["login_name"], "alice")
+
+    def test_headless_transport_import_does_not_import_pyqt(self) -> None:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    "import lib.workspace_transport.headless; "
+                    "print(any(name.startswith('PyQt6') for name in sys.modules))"
+                ),
+            ],
+            cwd=str(PACKAGE_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "False")
 
 
 if __name__ == "__main__":

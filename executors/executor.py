@@ -80,6 +80,9 @@ class BaseExecutorToolRunner:
     def close(self) -> None:
         return None
 
+    def should_stop(self) -> bool:
+        return False
+
     def allowed_roots(self) -> list[Path]:
         return list(self._roots)
 
@@ -960,6 +963,8 @@ def _handle_tool_request(
         _print_tool_request_state(connection, tool_request_id, label="Result submit state")
         return
     _print_tool_result(tool_request_id, tool_name, result)
+    if runner.should_stop():
+        stop_event.set()
 
 
 def _print_tool_request(tool_request_id: int, tool_name: str, arguments: dict[str, Any]) -> None:

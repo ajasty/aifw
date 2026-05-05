@@ -360,6 +360,13 @@ python3 executors/email_executor.py \
   --conversation-id 123
 ```
 
+For workspace Python module loading and function dispatch on top of the file
+executor:
+
+```bash
+python3 executors/python_executor.py --root /workspace/project --conversation-id 123
+```
+
 Notes:
 
 - executor tools are exposed automatically when an eligible executor is
@@ -379,6 +386,11 @@ Notes:
   GIF, BMP, WebP, and TIFF
 - `email_executor.py` exposes mailbox listing, message reads, attachment reads,
   message sends, and basic mailbox create/rename/delete operations
+- `python_executor.py` exposes `python_load_module`, `python_list_packages`,
+  `python_package_add`, `python_call`, `python_restart_worker`, and
+  `python_retire_worker`; package installs use the virtualenv interpreter
+  running the executor, and module unload is handled by retiring/restarting the
+  worker process
 - `--enable git` advertises `git.exec` for direct argv-based git commands
 - `--enable build` advertises `build.exec` for whitelisted build tools such as
   `make`, `cmake`, `mvn`, `gradle`, `bazel`, and `pants`

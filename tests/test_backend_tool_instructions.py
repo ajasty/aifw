@@ -181,6 +181,42 @@ class BackendToolInstructionTests(unittest.TestCase):
             self.assertNotIn("read_text_file", tool_names)
             self.assertNotIn("file.write", tool_names)
 
+    def test_python_executor_tools_are_exposed_as_gpt_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Code")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+                server._executors["python-client"] = ExecutorRegistration(
+                    client_id="python-client",
+                    name="Python",
+                    allowed_roots=[temp_dir],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    supported_tools=[
+                        "python_load_module",
+                        "python_list_packages",
+                        "python_package_add",
+                        "python_call",
+                        "python_restart_worker",
+                        "python_retire_worker",
+                    ],
+                )
+
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                )
+            tool_names = {tool.name for tool in tools}
+
+            self.assertIn("python_load_module", tool_names)
+            self.assertIn("python_list_packages", tool_names)
+            self.assertIn("python_package_add", tool_names)
+            self.assertIn("python_call", tool_names)
+            self.assertIn("python_restart_worker", tool_names)
+            self.assertIn("python_retire_worker", tool_names)
+            self.assertNotIn("python.load_module", tool_names)
+
     def test_email_tools_are_exposed_when_email_executor_is_attached(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Inbox")
