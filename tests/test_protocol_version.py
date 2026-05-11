@@ -119,6 +119,35 @@ class ProtocolVersionTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), "False")
 
+    def test_headless_executor_imports_do_not_require_pyqt(self) -> None:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import importlib.abc\n"
+                    "import sys\n"
+                    "class BlockPyQt(importlib.abc.MetaPathFinder):\n"
+                    "    def find_spec(self, fullname, path=None, target=None):\n"
+                    "        if fullname.startswith('PyQt6'):\n"
+                    "            raise ModuleNotFoundError('blocked PyQt6')\n"
+                    "        return None\n"
+                    "sys.meta_path.insert(0, BlockPyQt())\n"
+                    "from lib.workspace_client import ExecutorJSONConnection\n"
+                    "from lib.workspace_transport import *\n"
+                    "import executors.file_executor\n"
+                    "print(any(name.startswith('PyQt6') for name in sys.modules))"
+                ),
+            ],
+            cwd=str(PACKAGE_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "False")
+
 
 if __name__ == "__main__":
     unittest.main()

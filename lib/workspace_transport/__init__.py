@@ -10,4 +10,5 @@ def __getattr__(name: str) -> object:
         return JSONServerConnection
     raise AttributeError(name)
 
-__all__ = ["ExecutorEvent", "ExecutorJSONConnection", "JSONServerConnection"]
+# Keep Qt-only exports out of __all__ so wildcard imports remain headless.
+__all__ = ["ExecutorEvent", "ExecutorJSONConnection"]

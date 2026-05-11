@@ -71,6 +71,17 @@ class PreparedConversationSummarySession:
     through_message_id: int
 
 
+@dataclass(slots=True)
+class PreparedRoleAgentConversationSummarySession:
+    conversation: Conversation
+    summarizer_login_name: str
+    summarizer_display_name: str
+    request_messages: list[dict[str, str]]
+    latest_user_text: str
+    instructions: str
+    through_message_id: int
+
+
 class ChatSessionService:
     def __init__(
         self,
@@ -406,6 +417,51 @@ class ChatSessionService:
             reasoning_effort=effective_config.reasoning_effort,
             effective_config=effective_config,
             provider_name=resolved_provider.provider_name,
+            through_message_id=through_message_id,
+        )
+
+    def prepare_role_agent_conversation_summary(
+        self,
+        conversation_id: int,
+        *,
+        summarizer_login_name: str,
+        summarizer_display_name: str,
+        base_instructions: str = "",
+    ) -> PreparedRoleAgentConversationSummarySession:
+        snapshot = self._conversation_service.get_snapshot(conversation_id)
+        conversation = snapshot.conversation
+        display_name = summarizer_display_name.strip() or summarizer_login_name.strip() or "summarizer"
+        request_messages, through_message_id = self._build_conversation_summary_input(
+            snapshot.messages,
+            existing_summary=snapshot.summary,
+        )
+        if through_message_id <= 0:
+            raise ValueError(
+                "At least five model-visible messages are required before a conversation can be summarized "
+                "while preserving the latest four messages."
+            )
+        has_existing_summary_context = any(
+            item.get("role") == "system"
+            and str(item.get("content") or "").startswith("[Conversation summary through message ")
+            for item in request_messages
+        )
+        summary_prompt = self._conversation_summary_prompt(
+            agent_name=display_name,
+            has_existing_summary=has_existing_summary_context,
+        )
+        request_messages.append({"role": "user", "content": summary_prompt})
+        human_name = self._settings_service.get_user_display_name()
+        return PreparedRoleAgentConversationSummarySession(
+            conversation=conversation,
+            summarizer_login_name=summarizer_login_name.strip(),
+            summarizer_display_name=display_name,
+            request_messages=request_messages,
+            latest_user_text=summary_prompt,
+            instructions=self._compose_conversation_summary_instructions(
+                base_instructions=base_instructions,
+                human_name=human_name,
+                active_agent_name=display_name,
+            ),
             through_message_id=through_message_id,
         )
 
