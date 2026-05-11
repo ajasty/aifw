@@ -120,6 +120,8 @@ IMAGE_CACHE_KEY_RE = re.compile(r"^[a-f0-9]{64}\.(?:gif|jpe?g|png|webp|avif)$", 
 IMAGE_CACHE_MAX_STORE_BYTES = 16 * 1024 * 1024
 DEFAULT_AGENT_SQUELCH = 0.5
 ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS = 60.0
+CONVERSATION_SUMMARY_AGENT_LOGIN_NAME = "summarizer"
+CONVERSATION_SUMMARY_RESPONSE_TIMEOUT_SECONDS = 900.0
 AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS = frozenset(
     {
         "agent.hand_raised",
@@ -1085,6 +1087,8 @@ class WorkspaceJSONServer:
         response_request: AgentResponseRequest,
         session: ClientSession | None,
     ) -> bool:
+        if _response_request_is_conversation_summary(response_request):
+            return False
         if not _response_request_is_private_agent_command(response_request):
             return True
         if session is None:
@@ -3770,11 +3774,20 @@ class WorkspaceJSONServer:
             raise PermissionError("This response request belongs to a different agent.")
         if response_request.status != "accepted":
             raise PermissionError(f"Response request {request_id} is not accepted.")
-        self._require_session_can_access_conversation(client_id, response_request.conversation_id)
+        is_summary_request = _response_request_is_conversation_summary(response_request)
+        if not is_summary_request:
+            self._require_session_can_access_conversation(client_id, response_request.conversation_id)
         conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {response_request.conversation_id} was not found")
         text = _decode_basic_html_entities(_require_str(params, "text"))
+        if is_summary_request:
+            return self._complete_conversation_summary_agent_response(
+                response_request=response_request,
+                conversation=conversation,
+                text=text,
+                error=_optional_bool(params.get("error")) is True,
+            )
         if _response_request_is_private_agent_command(response_request):
             completed = self.backend.agent_response_request_repository.complete_private(response_request.id)
             private_message = _private_chat_message_payload(
@@ -4632,6 +4645,7 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.get_conversation(request.conversation_id)
         if conversation is None:
             return []
+        is_summary_request = _response_request_is_conversation_summary(request)
         payload = {
             "conversation_id": request.conversation_id,
             "node_id": conversation.tree_node_id,
@@ -4647,14 +4661,24 @@ class WorkspaceJSONServer:
                 and registration.login_name != request.target_login_name
             ):
                 continue
-            if not self._agent_registration_can_access_conversation(registration, request.conversation_id):
+            if not is_summary_request and not self._agent_registration_can_access_conversation(registration, request.conversation_id):
                 continue
-            speaking_context = self._agent_speaking_context_payload(registration, request.conversation_id)
+            speaking_context = (
+                {
+                    "can_speak": True,
+                    "squelch": 0.0,
+                    "instruction": "Hidden conversation-summary request; return only the summary text.",
+                }
+                if is_summary_request
+                else self._agent_speaking_context_payload(registration, request.conversation_id)
+            )
             agent_payload = {
                 **payload,
                 "agent_speaking": speaking_context,
                 "agent_instruction": speaking_context["instruction"],
-                "backend_tools": self._backend_tools_payload_for_role_agent(
+                "backend_tools": []
+                if is_summary_request
+                else self._backend_tools_payload_for_role_agent(
                     registration,
                     request.conversation_id,
                     latest_user_text=str(request.reason or ""),
@@ -5163,18 +5187,36 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
-        summary_agent_id = _optional_int(params.get("agent_id")) or conversation.summary_agent_id
-        if summary_agent_id is not None:
-            summarizer = self.backend.agent_service.get_agent(summary_agent_id)
-            if summarizer is None:
-                raise LookupError(f"Summary agent {summary_agent_id} was not found.")
-        else:
-            summarizer = self.backend.agent_service.get_agent_by_name("summarizer")
-        if summarizer is None:
-            raise LookupError("Choose a summary agent or create an agent named 'summarizer' before generating chat summaries.")
-        prepared = self.backend.chat_session_service.prepare_conversation_summary(
+        configured_summary_agent_id = _optional_int(params.get("agent_id")) or conversation.summary_agent_id
+        configured_summary_agent = (
+            self.backend.agent_service.get_agent(configured_summary_agent_id)
+            if configured_summary_agent_id is not None
+            else self.backend.agent_service.get_agent_by_name(CONVERSATION_SUMMARY_AGENT_LOGIN_NAME)
+        )
+        if configured_summary_agent_id is not None and configured_summary_agent is None:
+            raise LookupError(f"Summary agent {configured_summary_agent_id} was not found.")
+        target_login_name = (
+            configured_summary_agent.name
+            if configured_summary_agent is not None and configured_summary_agent.name.strip()
+            else CONVERSATION_SUMMARY_AGENT_LOGIN_NAME
+        )
+        summarizer_user = self.backend.user_repository.get_by_login_name(target_login_name)
+        if summarizer_user is None and normalize_login_name(target_login_name) != CONVERSATION_SUMMARY_AGENT_LOGIN_NAME:
+            summarizer_user = self.backend.user_repository.get_by_login_name(CONVERSATION_SUMMARY_AGENT_LOGIN_NAME)
+        if summarizer_user is None or summarizer_user.disabled or summarizer_user.role != "agent":
+            raise LookupError(
+                f"Summary generation requires a connected role=agent login named "
+                f"{target_login_name!r} or {CONVERSATION_SUMMARY_AGENT_LOGIN_NAME!r}."
+            )
+        using_configured_summary_agent = (
+            configured_summary_agent is not None
+            and normalize_login_name(summarizer_user.login_name) == normalize_login_name(target_login_name)
+        )
+        prepared = self.backend.chat_session_service.prepare_role_agent_conversation_summary(
             conversation_id,
-            summarizer_agent=summarizer,
+            summarizer_login_name=summarizer_user.login_name,
+            summarizer_display_name=summarizer_user.display_name or summarizer_user.login_name,
+            base_instructions=configured_summary_agent.instruction_text if using_configured_summary_agent else "",
         )
         job_id = uuid.uuid4().hex
         with self._summary_jobs_lock:
@@ -5187,6 +5229,41 @@ class WorkspaceJSONServer:
                 }
             self._summary_jobs_by_conversation[conversation_id] = job_id
 
+        request = self._create_agent_response_request(
+            conversation_id=conversation_id,
+            target_user=summarizer_user,
+            request_kind="system",
+            status="accepted",
+            cause_request_id=None,
+            cause_message_id=None,
+            requested_by_client_id=client_id,
+            reason=prepared.latest_user_text,
+            host_payload_json={
+                "kind": "conversation_summary",
+                "summary_job_id": job_id,
+                "through_message_id": prepared.through_message_id,
+                "created_by_agent_id": configured_summary_agent.id if using_configured_summary_agent else None,
+                "created_by_agent_name": (
+                    configured_summary_agent.name if using_configured_summary_agent else prepared.summarizer_display_name
+                ),
+                "summarizer_login_name": prepared.summarizer_login_name,
+                "summarizer_display_name": prepared.summarizer_display_name,
+                "instructions": prepared.instructions,
+                "latest_user_text": prepared.latest_user_text,
+                "messages": prepared.request_messages,
+            },
+            request_id=f"summary_{job_id}",
+        )
+        sent_client_ids = self._send_agent_response_request(request)
+        if not sent_client_ids:
+            with self._summary_jobs_lock:
+                if self._summary_jobs_by_conversation.get(conversation_id) == job_id:
+                    self._summary_jobs_by_conversation.pop(conversation_id, None)
+            self.backend.agent_response_request_repository.cancel(request.id)
+            raise RuntimeError(
+                f"Summary role-agent {summarizer_user.login_name!r} is not connected or cannot receive requests."
+            )
+
         self.broadcast_event(
             "conversation.changed",
             {
@@ -5194,11 +5271,12 @@ class WorkspaceJSONServer:
                 "conversation_id": conversation_id,
                 "node_id": prepared.conversation.tree_node_id,
                 "summary_job_id": job_id,
+                "response_request_id": request.id,
             },
         )
         worker = threading.Thread(
-            target=self._run_conversation_summary_job,
-            args=(job_id, prepared),
+            target=self._watch_conversation_summary_agent_request,
+            args=(job_id, request.id, prepared),
             daemon=True,
             name=f"workspace-summary-{job_id[:8]}",
         )
@@ -5206,9 +5284,10 @@ class WorkspaceJSONServer:
         return {
             "status": "started",
             "summary_job_id": job_id,
+            "response_request_id": request.id,
             "conversation_id": conversation_id,
             "through_message_id": prepared.through_message_id,
-            "effective_config": serialize_effective_config(prepared.effective_config),
+            "target_agent_login_name": summarizer_user.login_name,
         }
 
     def _chat_update_summary_append(self, params: dict[str, object]) -> dict[str, object]:
@@ -7287,6 +7366,128 @@ class WorkspaceJSONServer:
             payload.update(extra)
         self.broadcast_event(event_name, payload)
 
+    def _watch_conversation_summary_agent_request(self, job_id: str, request_id: str, prepared) -> None:
+        conversation_id = prepared.conversation.id
+        deadline = time.monotonic() + CONVERSATION_SUMMARY_RESPONSE_TIMEOUT_SECONDS
+        error_text = ""
+        while time.monotonic() < deadline:
+            with self._summary_jobs_lock:
+                if self._summary_jobs_by_conversation.get(conversation_id) != job_id:
+                    return
+            request = self.backend.agent_response_request_repository.get(request_id)
+            if request is None:
+                error_text = f"Summary request {request_id} disappeared before completion."
+                break
+            if request.status == "completed":
+                with self._summary_jobs_lock:
+                    if self._summary_jobs_by_conversation.get(conversation_id) == job_id:
+                        self._summary_jobs_by_conversation.pop(conversation_id, None)
+                return
+            if request.status in {"cancelled", "declined", "expired"}:
+                error_text = f"Summary request {request_id} ended with status {request.status}."
+                break
+            time.sleep(0.5)
+        if not error_text:
+            error_text = (
+                f"Summary role-agent {prepared.summarizer_login_name!r} did not submit a summary within "
+                f"{int(CONVERSATION_SUMMARY_RESPONSE_TIMEOUT_SECONDS)} seconds."
+            )
+            with suppress(Exception):
+                self.backend.agent_response_request_repository.cancel(request_id)
+        self._fail_conversation_summary_agent_request(job_id, prepared, error_text)
+
+    def _fail_conversation_summary_agent_request(self, job_id: str, prepared, error_text: str) -> None:
+        conversation_id = prepared.conversation.id
+        with self._summary_jobs_lock:
+            if self._summary_jobs_by_conversation.get(conversation_id) != job_id:
+                return
+            self._summary_jobs_by_conversation.pop(conversation_id, None)
+        with suppress(Exception):
+            self.backend.conversation_summary_repository.create(
+                conversation_id=conversation_id,
+                summary_markdown="",
+                through_message_id=prepared.through_message_id,
+                created_by_agent_id=None,
+                created_by_agent_name=prepared.summarizer_display_name,
+                status="error",
+                error_text=error_text,
+            )
+            self.backend.conversation_repository.touch(conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "summary_failed",
+                "conversation_id": conversation_id,
+                "node_id": prepared.conversation.tree_node_id,
+                "summary_job_id": job_id,
+                "error": error_text,
+            },
+        )
+
+    def _complete_conversation_summary_agent_response(
+        self,
+        *,
+        response_request: AgentResponseRequest,
+        conversation,
+        text: str,
+        error: bool,
+    ) -> dict[str, object]:
+        host_payload = _conversation_summary_host_payload(response_request)
+        job_id = str(host_payload.get("summary_job_id") or "").strip()
+        current_job_id = ""
+        with self._summary_jobs_lock:
+            current_job_id = str(self._summary_jobs_by_conversation.get(response_request.conversation_id) or "")
+        if job_id and current_job_id and current_job_id != job_id:
+            raise PermissionError("This conversation summary request is no longer active.")
+        final_summary = text.strip()
+        error_text = ""
+        if error:
+            error_text = final_summary or "The summarizer failed before producing a summary."
+            final_summary = ""
+        elif not final_summary:
+            error = True
+            error_text = "The summarizer returned an empty summary."
+        through_message_id = _optional_int(host_payload.get("through_message_id")) or 0
+        created_by_agent_id = _optional_int(host_payload.get("created_by_agent_id"))
+        created_by_agent_name = (
+            _optional_str(host_payload.get("created_by_agent_name"))
+            or response_request.target_display_name
+            or response_request.target_login_name
+            or CONVERSATION_SUMMARY_AGENT_LOGIN_NAME
+        )
+        summary = self.backend.conversation_summary_repository.create(
+            conversation_id=response_request.conversation_id,
+            summary_markdown=final_summary,
+            through_message_id=through_message_id,
+            created_by_agent_id=created_by_agent_id,
+            created_by_agent_name=created_by_agent_name,
+            status="error" if error else "complete",
+            error_text=error_text if error else None,
+        )
+        completed = self.backend.agent_response_request_repository.complete_private(response_request.id)
+        self.backend.conversation_repository.touch(response_request.conversation_id)
+        with self._summary_jobs_lock:
+            if job_id and self._summary_jobs_by_conversation.get(response_request.conversation_id) == job_id:
+                self._summary_jobs_by_conversation.pop(response_request.conversation_id, None)
+        event_payload = {
+            "reason": "summary_failed" if error else "summary_updated",
+            "conversation_id": response_request.conversation_id,
+            "node_id": conversation.tree_node_id,
+            "summary_job_id": job_id,
+            "summary_id": summary.id,
+            "through_message_id": summary.through_message_id,
+            "source": "agent_connector",
+            "summary": serialize_dataclass(summary),
+        }
+        if error:
+            event_payload["error"] = error_text
+        self.broadcast_event("conversation.changed", event_payload)
+        return {
+            "private": True,
+            "response_request": serialize_agent_response_request(completed),
+            "summary": serialize_dataclass(summary),
+        }
+
     def _run_conversation_summary_job(self, job_id: str, prepared) -> None:
         conversation_id = prepared.conversation.id
         summary_text = ""
@@ -8415,6 +8616,17 @@ def _normalize_private_message_target(value: object) -> str:
 def _response_request_is_private_agent_command(request: AgentResponseRequest) -> bool:
     host_payload = request.host_payload_json if isinstance(request.host_payload_json, dict) else {}
     return str(host_payload.get("kind") or "").strip() == "private_agent_command"
+
+
+def _response_request_is_conversation_summary(request: AgentResponseRequest) -> bool:
+    return bool(_conversation_summary_host_payload(request))
+
+
+def _conversation_summary_host_payload(request: AgentResponseRequest) -> dict[str, object]:
+    host_payload = request.host_payload_json if isinstance(request.host_payload_json, dict) else {}
+    if str(host_payload.get("kind") or "").strip() != "conversation_summary":
+        return {}
+    return dict(host_payload)
 
 
 def _private_chat_message_payload(

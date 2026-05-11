@@ -809,6 +809,7 @@ class LLMRunChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
+            reasoning_visibility="summary" if trace_callback is not None else None,
             gpu_affinity=gpu_affinity,
             allow_web_tools=False,
             backend_tools=tools,
@@ -955,6 +956,9 @@ class ProviderChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
+            reasoning_visibility=(
+                "summary" if trace_callback is not None and resolved_provider.provider_name == "llm_run" else None
+            ),
             gpu_affinity=gpu_affinity,
             api_key=self._openai_api_key,
             allow_web_tools=False,
@@ -1393,12 +1397,16 @@ class AgentWorker:
                 event_payload=payload,
                 latest_message=message,
             )
-            raw_decision = self._ollama.chat(
-                model=self.agent.model,
-                messages=decision_messages,
-                temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
-                gpu_affinity=self.agent.gpu_affinity,
-            )
+            try:
+                raw_decision = self._ollama.chat(
+                    model=self.agent.model,
+                    messages=decision_messages,
+                    temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                    gpu_affinity=self.agent.gpu_affinity,
+                )
+            except Exception as exc:
+                self._log(f"raise-hand decision skipped: {exc}")
+                return
             decision = parse_raise_hand_decision(raw_decision, threshold=squelch)
         if not decision.speak:
             if self._config.verbose:
@@ -1451,6 +1459,14 @@ class AgentWorker:
         backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(payload)]
         tool_suffix = f"; backend_tools={', '.join(backend_tool_names)}" if backend_tool_names else ""
         self._log(f"response requested: {request_id} in conversation {conversation_id}{tool_suffix}")
+        summary_payload = _conversation_summary_host_payload(response_request)
+        if summary_payload:
+            self._handle_conversation_summary_requested(
+                connection,
+                response_request_id=request_id,
+                summary_payload=summary_payload,
+            )
+            return
         snapshot = _backend_request(
             connection,
             "conversation.get_snapshot",
@@ -1458,11 +1474,26 @@ class AgentWorker:
             timeout=30.0,
             debug=self._config.debug,
         )
-        management_result = self._maybe_handle_management_request(
-            snapshot=snapshot,
-            event_payload=payload,
-            response_request=response_request,
+        trace_callback = lambda event: self._submit_agent_response_trace(
+            connection,
+            response_request_id=request_id,
+            event=event,
         )
+        try:
+            management_result = self._maybe_handle_management_request(
+                snapshot=snapshot,
+                event_payload=payload,
+                response_request=response_request,
+                trace_callback=trace_callback,
+            )
+        except Exception as exc:
+            self._submit_agent_response_failure(
+                connection,
+                response_request_id=request_id,
+                exc=exc,
+            )
+            self._log(f"submitted management failure: {request_id}: {exc}")
+            return
         if management_result is not None:
             _backend_request(
                 connection,
@@ -1497,11 +1528,7 @@ class AgentWorker:
                     request_message_id=_optional_int(response_request.get("cause_message_id")),
                 ),
                 allow_local_web_tools=True,
-                trace_callback=lambda event: self._submit_agent_response_trace(
-                    connection,
-                    response_request_id=request_id,
-                    event=event,
-                ),
+                trace_callback=trace_callback,
             ).strip()
         except Exception as exc:
             self._submit_agent_response_failure(
@@ -1529,6 +1556,57 @@ class AgentWorker:
         )
         self._log(f"submitted response: {request_id}")
 
+    def _handle_conversation_summary_requested(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        summary_payload: dict[str, object],
+    ) -> None:
+        trace_callback = lambda event: self._submit_agent_response_trace(
+            connection,
+            response_request_id=response_request_id,
+            event=event,
+        )
+        try:
+            response_text = self._ollama.chat(
+                model=self.agent.model,
+                messages=_conversation_summary_messages_from_payload(summary_payload),
+                temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                gpu_affinity=self.agent.gpu_affinity,
+                backend_tools=[],
+                backend_tool_callback=None,
+                allow_local_web_tools=False,
+                trace_callback=trace_callback,
+            ).strip()
+        except Exception as exc:
+            self._submit_agent_response_failure(
+                connection,
+                response_request_id=response_request_id,
+                exc=exc,
+            )
+            self._log(f"submitted summary failure: {response_request_id}: {exc}")
+            return
+        if not response_text:
+            self._submit_agent_response_failure(
+                connection,
+                response_request_id=response_request_id,
+                exc=RuntimeError("The summarizer returned an empty summary."),
+            )
+            self._log(f"submitted empty summary failure: {response_request_id}")
+            return
+        _backend_request(
+            connection,
+            "agent.response.submit",
+            {
+                "response_request_id": response_request_id,
+                "text": response_text,
+            },
+            timeout=30.0,
+            debug=self._config.debug,
+        )
+        self._log(f"submitted conversation summary: {response_request_id}")
+
     def _submit_agent_response_failure(
         self,
         connection: ExecutorJSONConnection,
@@ -1543,6 +1621,7 @@ class AgentWorker:
                 {
                     "response_request_id": response_request_id,
                     "text": _agent_response_failure_text(exc),
+                    "error": True,
                 },
                 timeout=30.0,
                 debug=self._config.debug,
@@ -1677,6 +1756,7 @@ class AgentWorker:
         snapshot: dict[str, object],
         event_payload: dict[str, object],
         response_request: dict[str, object],
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> str | None:
         if self._manager is None:
             return None
@@ -1697,11 +1777,13 @@ class AgentWorker:
             return None
         host_command = _parse_host_management_command_payload(_as_mapping(response_request.get("host_payload_json")))
         if host_command.action != "none":
+            self._emit_management_tool_call(trace_callback, host_command)
             result = self._manager.execute_management_command(
                 acting_agent=self.agent,
                 response_request=management_response_request,
                 command=host_command,
             )
+            self._emit_management_tool_result(trace_callback, host_command, result.message)
             if result.updated_agent is not None and result.updated_agent.login_name == self.agent.login_name:
                 self.agent = result.updated_agent
             return result.message
@@ -1716,9 +1798,20 @@ class AgentWorker:
                 "Connector management requires a structured admin-tool request to the connector "
                 "admin agent by a backend user with connector admin rights."
             )
-        raw_command = self._ollama.chat(
+        tool_results: list[ManagementExecutionResult] = []
+
+        def _management_tool_callback(tool_name: str, arguments: dict[str, Any]) -> str:
+            result = self._execute_management_tool_request(
+                response_request=management_response_request,
+                tool_name=tool_name,
+                arguments=arguments,
+            )
+            tool_results.append(result)
+            return result.message
+
+        response_text = self._ollama.chat(
             model=self.agent.model,
-            messages=build_management_command_messages(
+            messages=build_management_tool_messages(
                 agent=self.agent,
                 snapshot=snapshot,
                 event_payload=event_payload,
@@ -1726,18 +1819,79 @@ class AgentWorker:
             ),
             temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
             gpu_affinity=self.agent.gpu_affinity,
-        )
-        command = parse_management_command(raw_command)
+            backend_tools=_connector_management_tools(),
+            backend_tool_callback=_management_tool_callback,
+            allow_local_web_tools=False,
+            trace_callback=trace_callback,
+        ).strip()
+        if response_text:
+            return response_text
+        if tool_results:
+            return tool_results[-1].message
+        return CONNECTOR_MANAGEMENT_NOOP_TEXT
+
+    def _execute_management_tool_request(
+        self,
+        *,
+        response_request: dict[str, object],
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ManagementExecutionResult:
+        if self._manager is None:
+            return ManagementExecutionResult(
+                handled=True,
+                success=False,
+                message="Connector management is not available in this agent connector process.",
+            )
+        command = parse_management_command_payload({"action": tool_name, "arguments": arguments})
         if command.action == "none":
-            return CONNECTOR_MANAGEMENT_NOOP_TEXT
+            return ManagementExecutionResult(
+                handled=True,
+                success=False,
+                message=f"Connector management tool {tool_name!r} is not supported.",
+            )
         result = self._manager.execute_management_command(
             acting_agent=self.agent,
-            response_request=management_response_request,
+            response_request=response_request,
             command=command,
         )
         if result.updated_agent is not None and result.updated_agent.login_name == self.agent.login_name:
             self.agent = result.updated_agent
-        return result.message
+        return result
+
+    @staticmethod
+    def _emit_management_tool_call(
+        trace_callback: Callable[[dict[str, Any]], None] | None,
+        command: ManagementCommand,
+    ) -> None:
+        if trace_callback is None or command.action == "none":
+            return
+        trace_callback(
+            {
+                "type": "tool_call",
+                "tool_name": f"agent_connector.{command.action}",
+                "arguments": _management_command_trace_arguments(command),
+                "round": 0,
+            }
+        )
+
+    @staticmethod
+    def _emit_management_tool_result(
+        trace_callback: Callable[[dict[str, Any]], None] | None,
+        command: ManagementCommand,
+        result: str,
+    ) -> None:
+        if trace_callback is None or command.action == "none":
+            return
+        trace_callback(
+            {
+                "type": "tool_result",
+                "tool_name": f"agent_connector.{command.action}",
+                "arguments": _management_command_trace_arguments(command),
+                "result": result,
+                "round": 0,
+            }
+        )
 
     def _log(self, message: str) -> None:
         print(f"[agent:{self.agent.login_name}] {message}", flush=True)
@@ -2157,6 +2311,34 @@ def _backend_tools_from_event_payload(event_payload: dict[str, object]) -> list[
     return tools
 
 
+def _conversation_summary_host_payload(response_request: dict[str, object]) -> dict[str, object]:
+    host_payload = _as_mapping(response_request.get("host_payload_json"))
+    if str(host_payload.get("kind") or "").strip() != "conversation_summary":
+        return {}
+    return host_payload
+
+
+def _conversation_summary_messages_from_payload(summary_payload: dict[str, object]) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    instructions = str(summary_payload.get("instructions") or "").strip()
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+    raw_messages = summary_payload.get("messages")
+    if isinstance(raw_messages, list):
+        for raw_message in raw_messages:
+            message = _as_mapping(raw_message)
+            role = str(message.get("role") or "").strip().lower()
+            content = str(message.get("content") or "").strip()
+            if role not in {"system", "user", "assistant"} or not content:
+                continue
+            messages.append({"role": role, "content": content})
+    if not messages:
+        latest_user_text = str(summary_payload.get("latest_user_text") or "").strip()
+        if latest_user_text:
+            messages.append({"role": "user", "content": latest_user_text})
+    return messages or [{"role": "user", "content": "Produce the hidden conversation summary."}]
+
+
 def _provider_tool_from_payload(raw_tool: object) -> ProviderFunctionTool | None:
     payload = _as_mapping(raw_tool)
     name = str(payload.get("name") or "").strip()
@@ -2250,10 +2432,30 @@ def _agent_response_failure_text(exc: BaseException) -> str:
 
 def _trace_json(value: object) -> str:
     try:
-        text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+        text = json.dumps(_redact_trace_value(value), ensure_ascii=False, indent=2, sort_keys=True)
     except Exception:
         text = str(value or "")
     return _trace_text(text)
+
+
+def _redact_trace_value(value: object) -> object:
+    if isinstance(value, dict):
+        redacted: dict[str, object] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if _trace_key_is_secret(key_text):
+                redacted[key_text] = "***"
+            else:
+                redacted[key_text] = _redact_trace_value(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_trace_value(item) for item in value]
+    return value
+
+
+def _trace_key_is_secret(key: str) -> bool:
+    normalized = str(key or "").strip().lower()
+    return any(part in normalized for part in ("password", "token", "secret", "api_key", "apikey"))
 
 
 def _trace_text(value: object) -> str:
@@ -2406,6 +2608,122 @@ def _parse_tool_arguments(value: object) -> dict[str, Any]:
             return {}
         return dict(parsed) if isinstance(parsed, dict) else {}
     return {}
+
+
+def _connector_management_tools() -> list[ProviderFunctionTool]:
+    return [
+        ProviderFunctionTool(
+            name="create_agent",
+            description=(
+                "Create or update a connector-hosted role=agent. Use only for explicit connector-agent creation "
+                "requests after requester authorization is available in the prompt."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["login_name", "model"],
+                "properties": {
+                    "login_name": {"type": "string", "description": "Normalized connector agent login, e.g. linux-dev."},
+                    "display_name": {"type": "string", "description": "Human-readable display name."},
+                    "model": {"type": "string", "description": "Model id to use for the connector agent."},
+                    "instructions": {"type": "string", "description": "Initial full instructions for the connector agent."},
+                    "password_env": {"type": "string", "description": "Environment variable containing the agent password."},
+                    "password": {"type": "string", "description": "Raw password only when password_env is unavailable."},
+                    "enabled": {"type": "boolean", "description": "Whether the agent starts enabled."},
+                    "temperature": {"type": "number", "description": "Optional model temperature."},
+                    "max_context_messages": {"type": "integer", "description": "Maximum transcript messages to include."},
+                    "respond_to_agent_messages": {
+                        "type": "boolean",
+                        "description": "Whether this agent may respond to other agents' messages.",
+                    },
+                    "gpu_affinity": {"type": "string", "description": "Optional llm-run GPU/device affinity."},
+                    "owner_user_ids": {"type": "array", "items": {"type": "integer"}},
+                    "modifier_user_ids": {"type": "array", "items": {"type": "integer"}},
+                },
+            },
+        ),
+        ProviderFunctionTool(
+            name="update_instructions",
+            description="Replace an existing connector agent's full instructions.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["login_name", "instructions"],
+                "properties": {
+                    "login_name": {"type": "string"},
+                    "instructions": {"type": "string", "description": "The complete replacement instructions."},
+                },
+            },
+        ),
+        ProviderFunctionTool(
+            name="update_agent_settings",
+            description="Update supported connector agent flags such as respond_to_agent_messages or gpu_affinity.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["login_name"],
+                "properties": {
+                    "login_name": {"type": "string"},
+                    "respond_to_agent_messages": {"type": "boolean"},
+                    "gpu_affinity": {"type": "string"},
+                },
+            },
+        ),
+        ProviderFunctionTool(
+            name="list_agents",
+            description="List connector-local agents visible to the requesting user.",
+            parameters_json_schema={"type": "object", "properties": {}},
+        ),
+        ProviderFunctionTool(
+            name="verify_agent",
+            description="Read and verify one connector-local agent's settings and visibility.",
+            parameters_json_schema={
+                "type": "object",
+                "required": ["login_name"],
+                "properties": {
+                    "login_name": {"type": "string"},
+                    "display_name": {"type": "string"},
+                },
+            },
+        ),
+    ]
+
+
+def build_management_tool_messages(
+    *,
+    agent: ConnectorAgentRecord | ConnectorAgentSeed,
+    snapshot: dict[str, object],
+    event_payload: dict[str, object],
+    response_request: dict[str, object],
+) -> list[dict[str, str]]:
+    requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
+    authority = (
+        f"Acting hosted agent connector_admin={bool(agent.connector_admin)}. "
+        f"Requesting backend user id={requester_user_id if requester_user_id is not None else 'unknown'}."
+    )
+    system_prompt = _agent_system_prompt(
+        agent=agent,
+        event_payload=event_payload,
+        task=(
+            "You are handling a connector administration request. Use the provided connector management tools "
+            "for create, list, verify, or update operations. Do not emit raw command JSON. Do not claim that an "
+            "agent was created, updated, listed, or verified unless a management tool result says that happened. "
+            "If the request is not connector administration or lacks required details, answer briefly without "
+            f"calling a tool. {authority}"
+        ),
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(_snapshot_transcript_messages(snapshot, max_messages=agent.max_context_messages))
+    reason = str(response_request.get("reason") or "").strip()
+    details = reason or "No explicit request reason was provided."
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                "Handle this accepted connector-admin request by calling the appropriate management tool when "
+                "an action is requested. After the tool returns, report the actual tool result.\n"
+                f"Request details:\n{details}"
+            ),
+        }
+    )
+    return messages
 
 
 def build_management_command_messages(
@@ -2733,6 +3051,17 @@ def _management_command_host_payload(command: ManagementCommand) -> dict[str, ob
         "tool": command.action,
         "arguments": arguments,
     }
+
+
+def _management_command_trace_arguments(command: ManagementCommand) -> dict[str, object]:
+    payload = _management_command_host_payload(command)
+    arguments = payload.get("arguments")
+    if not isinstance(arguments, dict):
+        return {}
+    sanitized = dict(arguments)
+    if "password" in sanitized:
+        sanitized["password"] = "***"
+    return sanitized
 
 
 def _parse_host_management_command_payload(payload: dict[str, object]) -> ManagementCommand:

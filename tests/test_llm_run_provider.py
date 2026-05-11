@@ -44,6 +44,7 @@ class LLMRunProviderTests(unittest.TestCase):
             model="example",
             messages=[{"role": "user", "content": "Say hi"}],
             latest_user_text="Say hi",
+            reasoning_visibility="summary",
             gpu_affinity="cuda:1",
         )
         captured_urls: list[str] = []
@@ -71,7 +72,11 @@ class LLMRunProviderTests(unittest.TestCase):
                 lines=[
                     '{"type":"response.started","response_id":"resp_1"}\n',
                     '{"type":"response.delta","response_id":"resp_1","delta":"Hello"}\n',
-                    '{"type":"response.completed","response_id":"resp_1","text":"Hello","usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}\n',
+                    (
+                        '{"type":"response.completed","response_id":"resp_1","text":"Hello",'
+                        '"reasoning":"I should answer briefly.",'
+                        '"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}\n'
+                    ),
                 ]
             )
 
@@ -81,9 +86,12 @@ class LLMRunProviderTests(unittest.TestCase):
         self.assertEqual(captured_urls, ["http://llm-run.test/v1/capabilities", "http://llm-run.test/v1/responses/stream"])
         self.assertEqual(events[0].type, "response.created")
         self.assertEqual(events[1].type, "response.output_text.delta")
+        thinking_events = [event for event in events if event.type == "response.thinking.done"]
+        self.assertEqual(thinking_events[0].text, "I should answer briefly.")
         self.assertEqual(events[-1].type, "response.completed")
         self.assertEqual(events[-1].usage, {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3})
         self.assertEqual(request_bodies[0]["latest_user_text"], "Say hi")
+        self.assertEqual(request_bodies[0]["reasoning_visibility"], "summary")
         self.assertEqual(request_bodies[0]["gpu_affinity"], "cuda:1")
         self.assertNotIn("tool_format", request_bodies[0])
 
@@ -116,7 +124,11 @@ class LLMRunProviderTests(unittest.TestCase):
             _FakeHTTPResponse(
                 lines=[
                     '{"type":"response.started","response_id":"resp_1"}\n',
-                    '{"type":"response.requires_tool_outputs","response_id":"resp_1","tool_calls":[{"id":"call_1","name":"file.read","arguments":{"path":"README.md"}}]}\n',
+                    (
+                        '{"type":"response.requires_tool_outputs","response_id":"resp_1",'
+                        '"reasoning":"Need the file first.",'
+                        '"tool_calls":[{"id":"call_1","name":"file.read","arguments":{"path":"README.md"}}]}\n'
+                    ),
                 ]
             ),
             _FakeHTTPResponse(
@@ -136,6 +148,8 @@ class LLMRunProviderTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             events = list(provider.stream_response(request))
 
+        thinking_events = [event for event in events if event.type == "response.thinking.done"]
+        self.assertEqual(thinking_events[0].text, "Need the file first.")
         self.assertEqual(events[-1].type, "response.completed")
         self.assertEqual(events[-1].text, "Read it.")
         self.assertEqual(request_bodies[0]["tools"][0]["name"], "file.read")
@@ -303,6 +317,62 @@ class LLMRunProviderTests(unittest.TestCase):
         self.assertIn("http://gpu1.test/v1/models/loaded", captured_urls)
         self.assertNotIn("http://gpu0.test/v1/responses/stream", captured_urls)
         self.assertNotIn("http://gpu0.test/v1/models/available", captured_urls)
+
+    def test_pool_ignores_allocator_devices_for_gpu_affinity(self) -> None:
+        provider = LLMRunPoolProvider(
+            (
+                LLMRunProviderConfig(base_url="http://gpu1.test", name="gpu1"),
+                LLMRunProviderConfig(base_url="http://gpu0.test", name="gpu0"),
+            )
+        )
+        request = ProviderStreamRequest(
+            model="example",
+            messages=[{"role": "user", "content": "Say hi"}],
+            latest_user_text="Say hi",
+            gpu_affinity="cuda:0",
+        )
+        captured_urls: list[str] = []
+        loaded_on_gpu1 = {
+            "id": "example",
+            "device": "cuda:1",
+            "memory": {
+                "by_device": {"cuda:1": {"bytes": 123}},
+                "cuda": {
+                    "devices": {
+                        "cuda:0": {"allocated_bytes": 0},
+                        "cuda:1": {"allocated_bytes": 123},
+                    }
+                },
+            },
+        }
+
+        def fake_urlopen(request_object, timeout=None):
+            del timeout
+            url = str(request_object.full_url)
+            captured_urls.append(url)
+            if url == "http://gpu1.test/v1/models/loaded":
+                return _FakeHTTPResponse(body=json.dumps({"models": [loaded_on_gpu1]}))
+            if url == "http://gpu0.test/v1/models/loaded":
+                return _FakeHTTPResponse(body=json.dumps({"models": [{"id": "example", "device": "cuda:0"}]}))
+            if url == "http://gpu0.test/v1/capabilities":
+                return _FakeHTTPResponse(body=json.dumps({"supports_streaming": True, "supports_tools": False}))
+            if url == "http://gpu0.test/v1/responses/stream":
+                return _FakeHTTPResponse(
+                    lines=[
+                        '{"type":"response.started","response_id":"resp_gpu0"}\n',
+                        '{"type":"response.completed","response_id":"resp_gpu0","text":"GPU zero."}\n',
+                    ]
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(events[-1].text, "GPU zero.")
+        self.assertIn("http://gpu1.test/v1/models/loaded", captured_urls)
+        self.assertIn("http://gpu0.test/v1/models/loaded", captured_urls)
+        self.assertIn("http://gpu0.test/v1/responses/stream", captured_urls)
+        self.assertNotIn("http://gpu1.test/v1/responses/stream", captured_urls)
 
     def test_pool_skips_available_item_loaded_on_wrong_gpu(self) -> None:
         provider = LLMRunPoolProvider(

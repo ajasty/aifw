@@ -5,9 +5,15 @@ import time
 import unittest
 from pathlib import Path
 
+from backend.auth import hash_password
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
+from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
 from llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
+
+
+def _auth_params(**values: object) -> dict[str, object]:
+    return {PROTOCOL_VERSION_FIELD: WORKSPACE_PROTOCOL_VERSION, **values}
 
 
 class _StubProvider:
@@ -84,7 +90,13 @@ class BackendAgentInstructTests(unittest.TestCase):
             server._llm_provider = stub_provider
             client_id = server.open_client_session()
 
-            result = server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Only invited bots reply."})
+            result = server.dispatch(
+                client_id,
+                {
+                    "method": "chat.send",
+                    "params": {"conversation_id": conversation.id, "text": "Only invited bots reply."},
+                },
+            )
             messages = backend.message_repository.list_by_conversation(conversation.id)
 
             self.assertIn("user_message", result)
@@ -226,10 +238,16 @@ class BackendAgentInstructTests(unittest.TestCase):
             server._llm_provider = stub_provider
             client_id = server.open_client_session()
 
-            server._chat_send(client_id, {"conversation_id": conversation.id, "text": "Handle this."})
-            result = server._chat_respond_as_agent(
+            server.dispatch(
                 client_id,
-                {"conversation_id": conversation.id, "agent_id": default_agent.id},
+                {"method": "chat.send", "params": {"conversation_id": conversation.id, "text": "Handle this."}},
+            )
+            result = server.dispatch(
+                client_id,
+                {
+                    "method": "chat.respond_as_agent",
+                    "params": {"conversation_id": conversation.id, "agent_id": default_agent.id},
+                },
             )
             _wait_for_server_streams(server)
 
@@ -381,6 +399,12 @@ class BackendAgentInstructTests(unittest.TestCase):
             backend.llm_provider = stub_provider
             backend.chat_session_service._llm_provider = stub_provider
             backend.conversation_service._llm_provider = stub_provider
+            backend.user_repository.create(
+                login_name="summarizer",
+                display_name="Summarizer",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
 
             project, root_node = backend.workspace_service.create_project("Linux", "")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
@@ -415,18 +439,46 @@ class BackendAgentInstructTests(unittest.TestCase):
             server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
             server._llm_provider = stub_provider
             client_id = server.open_client_session()
+            summarizer_client = server.open_client_session()
+            server.dispatch(
+                summarizer_client,
+                {"method": "auth.login", "params": _auth_params(login_name="summarizer", password="agentpw")},
+            )
+            server.dispatch(
+                summarizer_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Summarizer", "supported_response_modes": ["text"]},
+                },
+            )
+            server.poll_client_events(summarizer_client, timeout_seconds=0.0)
             before_messages = backend.message_repository.list_by_conversation(conversation.id)
 
-            result = server._chat_generate_summary(client_id, {"conversation_id": conversation.id})
+            result = server.dispatch(
+                client_id,
+                {"method": "chat.generate_summary", "params": {"conversation_id": conversation.id}},
+            )
 
             self.assertEqual(result["conversation_id"], conversation.id)
-            deadline = time.monotonic() + 1.0
-            stored_summary = None
-            while time.monotonic() < deadline:
-                stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
-                if stored_summary is not None and stored_summary.id != previous_summary.id:
-                    break
-                time.sleep(0.02)
+            response_events = [
+                event
+                for event in server.poll_client_events(summarizer_client, timeout_seconds=0.0)
+                if event.get("event") == "agent.response_requested"
+            ]
+            self.assertEqual(len(response_events), 1)
+            response_request = response_events[0]["data"]["response_request"]
+            request_text = "\n".join(item["content"] for item in response_request["host_payload_json"]["messages"])
+            self.assertIn("[Conversation summary trigger]", request_text)
+            self.assertIn("Earlier generated summary.", request_text)
+            server.dispatch(
+                summarizer_client,
+                {
+                    "method": "agent.response.submit",
+                    "params": {"response_request_id": response_request["id"], "text": "Stubbed agent reply."},
+                },
+            )
+
+            stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
 
             self.assertIsNotNone(stored_summary)
             assert stored_summary is not None
@@ -434,11 +486,7 @@ class BackendAgentInstructTests(unittest.TestCase):
             self.assertEqual(stored_summary.manual_append_markdown, "Pinned manual appendix.")
             self.assertEqual(stored_summary.created_by_agent_id, summarizer.id)
             self.assertEqual(backend.message_repository.list_by_conversation(conversation.id), before_messages)
-            self.assertTrue(stub_provider.requests)
-            request = stub_provider.requests[-1]
-            self.assertEqual(request.backend_tools, [])
-            self.assertFalse(request.allow_web_tools)
-            self.assertIn("[Conversation summary trigger]", request.latest_user_text)
+            self.assertEqual(stub_provider.requests, [])
             _wait_for_server_summary_jobs(server)
 
     def test_conversation_summary_rpc_uses_configured_summary_agent(self) -> None:
@@ -448,6 +496,12 @@ class BackendAgentInstructTests(unittest.TestCase):
             backend.llm_provider = stub_provider
             backend.chat_session_service._llm_provider = stub_provider
             backend.conversation_service._llm_provider = stub_provider
+            backend.user_repository.create(
+                login_name="compact-agent",
+                display_name="compact-agent",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
 
             _project, root_node = backend.workspace_service.create_project("Linux", "")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
@@ -483,29 +537,54 @@ class BackendAgentInstructTests(unittest.TestCase):
             server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
             server._llm_provider = stub_provider
             client_id = server.open_client_session()
+            summary_agent_client = server.open_client_session()
+            server.dispatch(
+                summary_agent_client,
+                {"method": "auth.login", "params": _auth_params(login_name="compact-agent", password="agentpw")},
+            )
+            server.dispatch(
+                summary_agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "compact-agent", "supported_response_modes": ["text"]},
+                },
+            )
+            server.poll_client_events(summary_agent_client, timeout_seconds=0.0)
 
-            result = server._chat_generate_summary(client_id, {"conversation_id": conversation.id})
+            result = server.dispatch(
+                client_id,
+                {"method": "chat.generate_summary", "params": {"conversation_id": conversation.id}},
+            )
 
             self.assertEqual(result["through_message_id"], user_message.id)
-            deadline = time.monotonic() + 1.0
-            stored_summary = None
-            while time.monotonic() < deadline:
-                stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
-                if stored_summary is not None:
-                    break
-                time.sleep(0.02)
+            response_events = [
+                event
+                for event in server.poll_client_events(summary_agent_client, timeout_seconds=0.0)
+                if event.get("event") == "agent.response_requested"
+            ]
+            self.assertEqual(len(response_events), 1)
+            response_request = response_events[0]["data"]["response_request"]
+            request_text = "\n".join(item["content"] for item in response_request["host_payload_json"]["messages"])
+            self.assertIn("compact-agent", response_request["host_payload_json"]["instructions"])
+            self.assertIn("Summarize using the configured agent.", request_text)
+            self.assertNotIn("Configured-agent tail state 1.", request_text)
+            self.assertNotIn("Configured-agent tail state 4.", request_text)
+            server.dispatch(
+                summary_agent_client,
+                {
+                    "method": "agent.response.submit",
+                    "params": {"response_request_id": response_request["id"], "text": "Configured summary."},
+                },
+            )
+
+            stored_summary = backend.conversation_summary_repository.get_latest(conversation.id)
 
             self.assertIsNotNone(stored_summary)
             assert stored_summary is not None
             self.assertEqual(stored_summary.created_by_agent_id, summary_agent.id)
             self.assertEqual(stored_summary.created_by_agent_name, "compact-agent")
-            self.assertTrue(stub_provider.requests)
-            request = stub_provider.requests[-1]
-            request_text = "\n".join(item["content"] for item in request.messages)
-            self.assertIn("compact-agent", request.instructions)
-            self.assertIn("Summarize using the configured agent.", request_text)
-            self.assertNotIn("Configured-agent tail state 1.", request_text)
-            self.assertNotIn("Configured-agent tail state 4.", request_text)
+            self.assertEqual(stored_summary.summary_markdown, "Configured summary.")
+            self.assertEqual(stub_provider.requests, [])
             _wait_for_server_summary_jobs(server)
 
     def test_update_conversation_summary_append_rpc_preserves_generated_summary(self) -> None:

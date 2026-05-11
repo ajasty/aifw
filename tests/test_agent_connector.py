@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -538,6 +539,96 @@ class AgentConnectorTests(unittest.TestCase):
             )
             self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
 
+    def test_generate_summary_dispatches_to_summarizer_role_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            summarizer = backend.user_repository.create(
+                login_name="summarizer",
+                display_name="Summarizer",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            summarizer_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, summarizer_client, "summarizer", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                summarizer_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Summarizer", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, summarizer_client)
+            for index in range(1, 7):
+                backend.message_repository.create(
+                    conversation_id=conversation_id,
+                    role="user" if index % 2 else "assistant",
+                    content_markdown=f"Summary source detail {index}.",
+                    status="complete",
+                    content_structured_json={
+                        "participant_kind": "human" if index % 2 else "agent",
+                        "participant_name": "Root" if index % 2 else "Default",
+                    },
+                )
+            before_messages = backend.message_repository.list_by_conversation(conversation_id)
+
+            result = server.dispatch(
+                admin_client,
+                {"method": "chat.generate_summary", "params": {"conversation_id": conversation_id}},
+            )
+
+            self.assertEqual(result["target_agent_login_name"], "summarizer")
+            self.assertEqual(result["through_message_id"], before_messages[1].id)
+            response_events = _events_named(_drain(server, summarizer_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+            response_request = response_events[0]["data"]["response_request"]
+            self.assertEqual(response_request["target_user_id"], summarizer.id)
+            self.assertEqual(response_request["request_kind"], "system")
+            self.assertEqual(response_request["host_payload_json"]["kind"], "conversation_summary")
+            self.assertEqual(response_request["host_payload_json"]["summary_job_id"], result["summary_job_id"])
+            request_text = "\n".join(
+                item["content"] for item in response_request["host_payload_json"]["messages"]
+            )
+            self.assertIn("[Conversation summary trigger]", request_text)
+            self.assertIn("Summary source detail 1.", request_text)
+
+            snapshot = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            self.assertNotIn(
+                response_request["id"],
+                [request["id"] for request in snapshot["agent_response_requests"]],
+            )
+
+            completed = server.dispatch(
+                summarizer_client,
+                {
+                    "method": "agent.response.submit",
+                    "params": {"response_request_id": response_request["id"], "text": "Compact hidden summary."},
+                },
+            )
+
+            self.assertTrue(completed["private"])
+            self.assertEqual(completed["summary"]["summary_markdown"], "Compact hidden summary.")
+            stored_summary = backend.conversation_summary_repository.get_latest(conversation_id)
+            self.assertIsNotNone(stored_summary)
+            assert stored_summary is not None
+            self.assertEqual(stored_summary.summary_markdown, "Compact hidden summary.")
+            self.assertEqual(stored_summary.created_by_agent_id, None)
+            self.assertEqual(stored_summary.created_by_agent_name, "Summarizer")
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), before_messages)
+            _wait_for_summary_jobs(server)
+
     def test_agent_register_restores_invited_subscriptions_after_reconnect(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -1046,6 +1137,15 @@ def _drain(server: WorkspaceJSONServer, client_id: str) -> list[dict[str, object
 
 def _events_named(events: list[dict[str, object]], event_name: str) -> list[dict[str, object]]:
     return [event for event in events if event.get("event") == event_name]
+
+
+def _wait_for_summary_jobs(server: WorkspaceJSONServer, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with server._summary_jobs_lock:
+            if not server._summary_jobs_by_conversation:
+                return
+        time.sleep(0.02)
 
 
 if __name__ == "__main__":

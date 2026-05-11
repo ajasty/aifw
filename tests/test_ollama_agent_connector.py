@@ -575,6 +575,53 @@ agents:
         self.assertEqual(params["squelch"], 0.8)
         self.assertEqual(params["reason"], "Maybe useful.")
 
+    def test_worker_ignores_raise_hand_decision_provider_error(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise RuntimeError("llm-run request timed out")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {"messages": []}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_chat_message(
+            connection,
+            {
+                "conversation_id": 73,
+                "agent_speaking": {"squelch": 0.8},
+                "message": {"id": 9, "role": "user", "content_markdown": "Any thoughts?"},
+            },
+        )
+
+        self.assertEqual([call[0] for call in connection.calls], ["conversation.get_snapshot"])
+
     def test_worker_processes_auto_accepted_raise_hand_once(self) -> None:
         response_request = {
             "id": "agentreq_auto",
@@ -765,10 +812,11 @@ agents:
         self.assertEqual(missing_host.action, "none")
         self.assertEqual(generic_tool.action, "none")
 
-    def test_worker_lets_admin_agent_extract_management_command(self) -> None:
+    def test_worker_lets_admin_agent_call_management_tool(self) -> None:
         class FakeOllama:
             def __init__(self) -> None:
                 self.messages: list[list[dict[str, str]]] = []
+                self.tool_names: list[str] = []
 
             def chat(
                 self,
@@ -776,11 +824,32 @@ agents:
                 model: str,
                 messages: list[dict[str, str]],
                 temperature: float | None,
-                **_kwargs: object,
+                **kwargs: object,
             ) -> str:
                 del model, temperature
                 self.messages.append(messages)
-                return '{"action":"verify_agent","login_name":"helper"}'
+                self.tool_names = [
+                    tool.name
+                    for tool in kwargs.get("backend_tools", [])
+                    if isinstance(tool, ProviderFunctionTool)
+                ]
+                trace_callback = kwargs.get("trace_callback")
+                backend_tool_callback = kwargs.get("backend_tool_callback")
+                arguments = {"login_name": "helper"}
+                if callable(trace_callback):
+                    trace_callback({"type": "tool_call", "tool_name": "verify_agent", "arguments": arguments, "round": 0})
+                result = backend_tool_callback("verify_agent", arguments) if callable(backend_tool_callback) else ""
+                if callable(trace_callback):
+                    trace_callback(
+                        {
+                            "type": "tool_result",
+                            "tool_name": "verify_agent",
+                            "arguments": arguments,
+                            "result": result,
+                            "round": 0,
+                        }
+                    )
+                return ""
 
         class Runtime:
             def __init__(self, store: AgentConnectorStore) -> None:
@@ -845,6 +914,7 @@ agents:
                 manager=runtime,
             )
 
+            trace_events: list[dict[str, object]] = []
             natural = worker._maybe_handle_management_request(
                 snapshot={
                     "messages": [
@@ -858,6 +928,7 @@ agents:
                 },
                 event_payload={},
                 response_request={"requested_by_user_id": 99, "cause_message_id": 1},
+                trace_callback=trace_events.append,
             )
             structured = worker._maybe_handle_management_request(
                 snapshot={"messages": []},
@@ -870,6 +941,7 @@ agents:
                         "arguments": {"login_name": "adminbot"},
                     },
                 },
+                trace_callback=trace_events.append,
             )
             non_admin_structured = helper_worker._maybe_handle_management_request(
                 snapshot={"messages": []},
@@ -887,13 +959,105 @@ agents:
             self.assertIsNone(non_admin_structured)
             self.assertEqual([command.action for command in runtime.commands], ["verify_agent", "verify_agent"])
             self.assertEqual(len(fake_ollama.messages), 1)
-            self.assertIn("Return JSON only", fake_ollama.messages[0][-1]["content"])
+            self.assertIn("create_agent", fake_ollama.tool_names)
+            self.assertIn("verify_agent", fake_ollama.tool_names)
+            self.assertIn("calling the appropriate management tool", fake_ollama.messages[0][-1]["content"])
             self.assertIsNotNone(natural)
             self.assertIsNotNone(structured)
             assert natural is not None
             assert structured is not None
             self.assertIn("Connector agent verified", natural)
             self.assertIn("Connector agent verified", structured)
+            self.assertEqual(
+                [event["type"] for event in trace_events],
+                ["tool_call", "tool_result", "tool_call", "tool_result"],
+            )
+            self.assertEqual(trace_events[0]["tool_name"], "verify_agent")
+            self.assertEqual(trace_events[2]["tool_name"], "agent_connector.verify_agent")
+
+    def test_worker_submits_failure_when_management_model_errors(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise RuntimeError("llm-run request timed out")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {
+                        "messages": [
+                            {
+                                "id": 1,
+                                "role": "user",
+                                "user_id": 99,
+                                "content_markdown": "admin: list agents",
+                            }
+                        ]
+                    }
+                if method == "agent.response.submit":
+                    return {"response_request": {"id": params["response_request_id"]}, "message": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        class Runtime:
+            def __init__(self, store: AgentConnectorStore) -> None:
+                self.store = store
+
+            def execute_management_command(self, **_kwargs: object) -> None:
+                raise AssertionError("management tool should not run after provider failure")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "agents.db")
+            store.initialize()
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            agent = ConnectorAgentRecord(
+                id=1,
+                login_name="adminbot",
+                display_name="Admin Bot",
+                password="",
+                password_env="",
+                model="gpt20",
+                instructions="",
+                enabled=True,
+                temperature=None,
+                max_context_messages=8,
+                respond_to_agent_messages=False,
+                connector_admin=True,
+            )
+            worker = AgentWorker(
+                agent=agent,
+                config=AgentConnectorConfig(),
+                ollama=FakeOllama(),
+                stop_event=threading.Event(),
+                manager=Runtime(store),
+            )
+            connection = FakeConnection()
+
+            worker._handle_response_requested(
+                connection,
+                {
+                    "conversation_id": 73,
+                    "response_request": {
+                        "id": "agentreq_admin_timeout",
+                        "conversation_id": 73,
+                        "requested_by_user_id": 99,
+                        "cause_message_id": 1,
+                        "reason": "admin: list agents",
+                    },
+                    "backend_tools": [],
+                },
+            )
+
+        self.assertEqual(connection.calls[0][0], "conversation.get_snapshot")
+        method, params, _timeout = connection.calls[-1]
+        self.assertEqual(method, "agent.response.submit")
+        self.assertEqual(params["response_request_id"], "agentreq_admin_timeout")
+        self.assertIn("llm-run request failed", str(params["text"]))
+        self.assertIn("timed out", str(params["text"]))
 
     def test_parse_management_command_from_request_text_handles_create_list_and_verify(self) -> None:
         create = parse_management_command_from_request_text(
@@ -1737,6 +1901,134 @@ agents:
         self.assertFalse(fake_provider.request.allow_web_tools)
         self.assertEqual([tool.name for tool in fake_provider.request.backend_tools], ["web_search", "web_fetch", "read_file"])
 
+    def test_provider_chat_client_requests_llm_run_visible_reasoning_for_traces(self) -> None:
+        class FakeProvider:
+            def __init__(self) -> None:
+                self.request = None
+
+            def capabilities(self):
+                return ProviderCapabilities(
+                    provider_name="llm_run",
+                    supports_remote_threads=True,
+                    supports_response_retrieval=True,
+                    supports_usage_metrics=True,
+                    supports_reasoning_effort=True,
+                    supports_web_search=False,
+                )
+
+            def list_models(self):
+                return ["example"]
+
+            def stream_response(self, request, *, stop_requested=None):
+                del stop_requested
+                self.request = request
+                yield ProviderStreamEvent(type="response.thinking.done", text="Checking the request.")
+                yield ProviderStreamEvent(type="response.completed", text="Done")
+
+            def retrieve_response(self, request, response_id):
+                raise AssertionError("not used")
+
+        fake_provider = FakeProvider()
+        trace_events: list[dict[str, object]] = []
+        client = ProviderChatClient(
+            ProviderConfig(provider="llm_run", enabled_providers=("llm_run",)),
+            provider=fake_provider,
+        )
+
+        text = client.chat(
+            model="llm_run:example",
+            messages=[{"role": "user", "content": "hello"}],
+            temperature=None,
+            trace_callback=trace_events.append,
+        )
+
+        self.assertEqual(text, "Done")
+        self.assertIsNotNone(fake_provider.request)
+        self.assertEqual(fake_provider.request.reasoning_visibility, "summary")
+        self.assertEqual(trace_events[0]["type"], "thinking")
+        self.assertEqual(trace_events[0]["text"], "Checking the request.")
+
+    def test_provider_chat_client_traces_local_web_tool_results(self) -> None:
+        class FakeWebClient:
+            def __init__(self) -> None:
+                self.searches: list[tuple[str, int | None]] = []
+                self.fetches: list[str] = []
+
+            def web_search(self, query: str, max_results: int | None = None) -> dict[str, object]:
+                self.searches.append((query, max_results))
+                return {
+                    "results": [
+                        {
+                            "title": "Coheed lyrics",
+                            "url": "https://example.test/coheed",
+                            "content": "Search result snippet.",
+                        }
+                    ]
+                }
+
+            def web_fetch(self, url: str) -> dict[str, object]:
+                self.fetches.append(url)
+                return {"title": "Fetched Page", "content": "Fetched content.", "links": ["https://example.test/next"]}
+
+        class FakeProvider:
+            def __init__(self) -> None:
+                self.request = None
+
+            def capabilities(self):
+                return ProviderCapabilities(
+                    provider_name="llm_run",
+                    supports_remote_threads=True,
+                    supports_response_retrieval=True,
+                    supports_usage_metrics=True,
+                    supports_reasoning_effort=True,
+                    supports_web_search=False,
+                )
+
+            def list_models(self):
+                return ["example"]
+
+            def stream_response(self, request, *, stop_requested=None):
+                del stop_requested
+                self.request = request
+                assert request.backend_tool_callback is not None
+                request.backend_tool_callback("web_search", {"query": "coheed lyrics", "max_results": 3}, None)
+                request.backend_tool_callback("web_fetch", {"url": "https://example.test/coheed"}, None)
+                yield ProviderStreamEvent(type="response.completed", text="Done")
+
+            def retrieve_response(self, request, response_id):
+                raise AssertionError("not used")
+
+        fake_provider = FakeProvider()
+        fake_web_client = FakeWebClient()
+        trace_events: list[dict[str, object]] = []
+        client = ProviderChatClient(
+            ProviderConfig(provider="llm_run", enabled_providers=("llm_run",)),
+            provider=fake_provider,
+        )
+        client._web_tool_client = fake_web_client
+
+        text = client.chat(
+            model="llm_run:example",
+            messages=[{"role": "user", "content": "search and fetch"}],
+            temperature=None,
+            allow_local_web_tools=True,
+            trace_callback=trace_events.append,
+        )
+
+        self.assertEqual(text, "Done")
+        self.assertIsNotNone(fake_provider.request)
+        self.assertEqual([tool.name for tool in fake_provider.request.backend_tools], ["web_search", "web_fetch"])
+        self.assertEqual(fake_web_client.searches, [("coheed lyrics", 3)])
+        self.assertEqual(fake_web_client.fetches, ["https://example.test/coheed"])
+        self.assertEqual(
+            [event["type"] for event in trace_events],
+            ["tool_call", "tool_result", "tool_call", "tool_result"],
+        )
+        self.assertEqual(trace_events[0]["tool_name"], "web_search")
+        self.assertIn("Coheed lyrics", str(trace_events[1]["result"]))
+        self.assertEqual(trace_events[2]["tool_name"], "web_fetch")
+        self.assertIn("Fetched Page", str(trace_events[3]["result"]))
+
     def test_ollama_chat_client_accepts_action_json_for_backend_tool(self) -> None:
         class FakeClient(OllamaChatClient):
             def __init__(self) -> None:
@@ -1943,6 +2235,76 @@ agents:
         self.assertEqual(result, "consultation delivered")
         _method, params, _timeout = connection.calls[0]
         self.assertEqual(params["target_agent"], "@all")
+
+    def test_worker_uses_embedded_conversation_summary_payload(self) -> None:
+        class FakeOllama:
+            def __init__(self) -> None:
+                self.messages: list[dict[str, str]] = []
+
+            def chat(self, **kwargs: object) -> str:
+                self.messages = list(kwargs["messages"])
+                return "Compact summary from connector."
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    raise AssertionError("summary payload should avoid snapshot fetch")
+                if method == "agent.response.thinking":
+                    return {"message": {}}
+                if method == "agent.response.submit":
+                    return {"response_request": {"id": params["response_request_id"]}, "summary": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="summarizer",
+            display_name="Summarizer",
+            password="",
+            password_env="",
+            model="gpt20",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        fake_ollama = FakeOllama()
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=fake_ollama,
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": {
+                    "id": "summary_job",
+                    "conversation_id": 73,
+                    "request_kind": "system",
+                    "host_payload_json": {
+                        "kind": "conversation_summary",
+                        "instructions": "Return only a durable summary.",
+                        "messages": [
+                            {"role": "user", "content": "Summarize this transcript."},
+                        ],
+                    },
+                },
+                "backend_tools": [{"name": "agent.address"}],
+            },
+        )
+
+        self.assertEqual([message["role"] for message in fake_ollama.messages], ["system", "user"])
+        self.assertIn("durable summary", fake_ollama.messages[0]["content"])
+        self.assertEqual(connection.calls[-1][0], "agent.response.submit")
+        self.assertEqual(connection.calls[-1][1]["text"], "Compact summary from connector.")
 
     def test_response_tool_round_limit_submits_failure_without_stopping_worker(self) -> None:
         class FakeOllama:
