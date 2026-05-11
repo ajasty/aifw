@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from backend.llm_backends.external_provider import (
+from llm_backends.external_provider import (
     ExternalProvider,
     ExternalProviderConfig,
     _OPENAI_HARMONY_TOOL_FORMAT,

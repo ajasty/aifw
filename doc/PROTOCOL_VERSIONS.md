@@ -6,6 +6,10 @@ Change log for backend and client communication protocols to help migrate extern
   `metadata_json["hidden"]`.
 - Added `workspace.set_node_hidden` for toggling the metadata-backed hidden
   flag on writable local nodes.
+- Added the chat command `!remove <botname>` through `chat.send` and
+  `chat.append_message`. The backend removes the target role=`agent`
+  conversation membership, unsubscribes the bot account, and returns a private
+  command result instead of persisting the command as a chat message.
 
 ## 22
 
@@ -76,11 +80,20 @@ Change log for backend and client communication protocols to help migrate extern
 - Added `agent.response.thinking`, allowing registered role=`agent` clients to
   persist thinking/tool-call trace text as `role = "tool"` messages with
   `content_structured_json.kind = "thinking_feedback"` linked to a response
-  request.
+  request. Thinking/tool-result `conversation.changed` events now include the
+  serialized tool message payload for direct UI updates.
+- `agent.raise_hand` may include `score` and `squelch`. Below-threshold hands
+  remain pending for moderation even when the agent has speaking permission;
+  above-threshold hands can auto-start when speaking permission is present.
+- Added `chat.update_summary` for editing both generated hidden summaries and
+  manual appended summary notes while preserving the summary coverage point.
 - Conversation-scoped broadcast events delivered to role=`agent` sessions now
   require the agent to be subscribed to the conversation or have
   `agent_conversation_membership.can_hear = true`; workspace visibility alone no
   longer makes an agent hear room traffic.
+- Direct `chat.message` fanout to role=`agent` sessions now uses the same
+  subscribed-or-can-hear rule, so human turns reach subscribed connector agents
+  even when no explicit membership row exists.
 - `agent_connector.heartbeat` may include `agent_login_names`, an aggregate
   roster of live hosted role-agent workers. The backend refreshes only those
   role-agent registrations; omitted registrations expire after

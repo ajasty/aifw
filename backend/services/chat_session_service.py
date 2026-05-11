@@ -8,8 +8,8 @@ from backend.shared_settings import BackendSettingsService
 from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
 from backend.data.repositories.conversation_repository import ConversationRepository
 from backend.data.repositories.message_repository import MessageRepository
-from backend.llm_backends.base import LLMProvider
-from backend.llm_backends.routing_provider import resolve_provider_for_model
+from llm_backends.base import LLMProvider
+from llm_backends.routing_provider import resolve_provider_for_model
 from backend.models.agent import Agent
 from backend.models.agent_instance import AgentInstance
 from backend.models.conversation import Conversation
@@ -19,6 +19,7 @@ from backend.services.conversation_service import ConversationService, Effective
 
 
 _PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT = 4
+_REMOTE_THREAD_PROVIDER_NAMES = {"openai", "llm_run"}
 
 
 @dataclass(slots=True)
@@ -125,15 +126,16 @@ class ChatSessionService:
             history,
         )
         tool_loop_context_messages: list[dict[str, str]] = []
-        previous_response_id = active_agent_instance.openai_response_id
+        stored_response_id = active_agent_instance.openai_response_id
+        previous_response_id = _stored_remote_response_id_for_provider(
+            stored_response_id,
+            provider_name=resolved_provider.provider_name,
+        )
         if used_conversation_summary:
             previous_response_id = None
-            if active_agent_instance.openai_response_id:
+            if stored_response_id:
                 self._conversation_service.clear_agent_instance_openai_response_id(active_agent_instance.id)
-        elif (
-            resolved_provider.provider_name != "openai"
-            or not resolved_provider.capabilities.supports_remote_threads
-        ):
+        elif not resolved_provider.capabilities.supports_remote_threads:
             previous_response_id = None
         elif previous_response_id and not self._can_continue_remote_response(
             history,
@@ -216,6 +218,26 @@ class ChatSessionService:
         summary = self._conversation_summary_repository.update_manual_append(
             summary_id=summary_id,
             conversation_id=conversation_id,
+            manual_append_markdown=manual_append_markdown,
+        )
+        self._conversation_repository.touch(conversation_id)
+        return summary
+
+    def update_conversation_summary(
+        self,
+        conversation_id: int,
+        *,
+        summary_id: int,
+        summary_markdown: str,
+        manual_append_markdown: str,
+    ) -> ConversationSummary:
+        conversation = self._conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        summary = self._conversation_summary_repository.update_texts(
+            summary_id=summary_id,
+            conversation_id=conversation_id,
+            summary_markdown=summary_markdown,
             manual_append_markdown=manual_append_markdown,
         )
         self._conversation_repository.touch(conversation_id)
@@ -422,8 +444,11 @@ class ChatSessionService:
         if structured:
             updated = self._message_repository.update_structured_json(message_id, structured)
         self._conversation_repository.touch(conversation_id)
-        if remote_response_id and provider_name == "openai":
-            self._conversation_service.update_agent_instance_openai_response_id(agent_instance_id, remote_response_id)
+        if remote_response_id and provider_name in _REMOTE_THREAD_PROVIDER_NAMES:
+            self._conversation_service.update_agent_instance_openai_response_id(
+                agent_instance_id,
+                _stored_remote_response_id(provider_name=provider_name, response_id=remote_response_id),
+            )
         return updated
 
     def mark_assistant_error(
@@ -453,7 +478,7 @@ class ChatSessionService:
             structured["timing"] = timing_payload
         updated = self._message_repository.update_structured_json(message_id, structured)
         self._conversation_repository.touch(conversation_id)
-        if provider_name == "openai":
+        if provider_name in _REMOTE_THREAD_PROVIDER_NAMES:
             self._conversation_service.clear_agent_instance_openai_response_id(agent_instance_id)
         return updated
 
@@ -486,7 +511,7 @@ class ChatSessionService:
         updated = self._message_repository.update_structured_json(message_id, structured)
 
         self._conversation_repository.touch(conversation_id)
-        if provider_name == "openai":
+        if provider_name in _REMOTE_THREAD_PROVIDER_NAMES:
             self._conversation_service.clear_agent_instance_openai_response_id(agent_instance_id)
         return updated
 
@@ -823,3 +848,25 @@ def _decode_basic_html_entities(text: str) -> str:
             return current
         previous = current
     return previous
+
+
+def _stored_remote_response_id(*, provider_name: str, response_id: str) -> str:
+    normalized_provider = str(provider_name or "").strip().lower().replace("-", "_")
+    normalized_response_id = str(response_id or "").strip()
+    if normalized_provider == "openai":
+        return normalized_response_id
+    return f"{normalized_provider}:{normalized_response_id}"
+
+
+def _stored_remote_response_id_for_provider(value: str | None, *, provider_name: str) -> str | None:
+    normalized_value = str(value or "").strip()
+    if not normalized_value:
+        return None
+    normalized_provider = str(provider_name or "").strip().lower().replace("-", "_")
+    prefix, separator, response_id = normalized_value.partition(":")
+    if not separator:
+        return normalized_value if normalized_provider == "openai" else None
+    stored_provider = prefix.strip().lower().replace("-", "_")
+    if stored_provider != normalized_provider:
+        return None
+    return response_id.strip() or None

@@ -101,6 +101,36 @@ class ConversationSummaryRepository:
             raise LookupError(f"Conversation summary {summary_id} was not found after update")
         return self._row_to_summary(row)
 
+    def update_texts(
+        self,
+        *,
+        summary_id: int,
+        conversation_id: int,
+        summary_markdown: str,
+        manual_append_markdown: str,
+    ) -> ConversationSummary:
+        normalized_summary = summary_markdown.strip()
+        normalized_append = manual_append_markdown.strip()
+        if not normalized_summary and not normalized_append:
+            raise ValueError("Conversation summary cannot be empty.")
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE conversation_summaries
+                SET summary_markdown = ?, manual_append_markdown = ?,
+                    status = 'complete', error_text = NULL, updated_at = ?
+                WHERE id = ? AND conversation_id = ?
+                """,
+                (normalized_summary, normalized_append, timestamp, summary_id, conversation_id),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError(f"Conversation summary {summary_id} was not found")
+            row = conn.execute("SELECT * FROM conversation_summaries WHERE id = ?", (summary_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"Conversation summary {summary_id} was not found after update")
+        return self._row_to_summary(row)
+
     def update_manual_append(
         self,
         *,

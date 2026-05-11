@@ -50,6 +50,32 @@ class ConversationServiceToolVisibilityTests(unittest.TestCase):
 
         self.assertEqual(visible_ids, set())
 
+    def test_latest_iteration_tool_messages_include_role_agent_response_request_trace(self) -> None:
+        messages = [
+            Message(id=1, conversation_id=1, role="user", content_markdown="question"),
+            Message(
+                id=2,
+                conversation_id=1,
+                role="tool",
+                content_markdown="connector tool trace",
+                content_structured_json={
+                    "kind": "thinking_feedback",
+                    "response_request_id": "agentreq_123",
+                },
+            ),
+            Message(
+                id=3,
+                conversation_id=1,
+                role="agent",
+                content_markdown="agent answer",
+                content_structured_json={"response_request_id": "agentreq_123"},
+            ),
+        ]
+
+        visible_ids = ConversationService.latest_iteration_tool_message_ids(messages)
+
+        self.assertEqual(visible_ids, {2})
+
     def test_has_other_human_participants_ignores_current_user_messages(self) -> None:
         messages = [
             Message(

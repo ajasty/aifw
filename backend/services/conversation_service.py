@@ -17,8 +17,8 @@ from backend.data.repositories.conversation_repository import ConversationReposi
 from backend.data.repositories.message_repository import MessageRepository
 from backend.data.repositories.project_repository import ProjectRepository
 from backend.data.repositories.tree_repository import TreeRepository
-from backend.llm_backends.base import LLMProvider
-from backend.llm_backends.routing_provider import resolve_provider_for_model, split_model_reference
+from llm_backends.base import LLMProvider
+from llm_backends.routing_provider import resolve_provider_for_model, split_model_reference
 from backend.models.agent import Agent
 from backend.models.agent_instance import AgentInstance
 from backend.models.category_settings import CategorySettings
@@ -353,12 +353,16 @@ class ConversationService:
 
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
-        latest_assistant_id: int | None = None
+        latest_response_id: int | None = None
+        latest_response_request_id = ""
         for message in reversed(messages):
-            if str(message.role or "").strip() == "assistant":
-                latest_assistant_id = int(message.id)
+            role = str(message.role or "").strip()
+            if role in {"assistant", "agent"}:
+                latest_response_id = int(message.id)
+                structured = dict(message.content_structured_json or {})
+                latest_response_request_id = str(structured.get("response_request_id") or "").strip()
                 break
-        if latest_assistant_id is None:
+        if latest_response_id is None:
             return set()
 
         visible_ids: set[int] = set()
@@ -367,7 +371,12 @@ class ConversationService:
                 continue
             structured = dict(message.content_structured_json or {})
             assistant_message_id = ConversationService._safe_int(structured.get("assistant_message_id"))
-            if assistant_message_id == latest_assistant_id or int(message.id) > latest_assistant_id:
+            response_request_id = str(structured.get("response_request_id") or "").strip()
+            if (
+                assistant_message_id == latest_response_id
+                or bool(latest_response_request_id and response_request_id == latest_response_request_id)
+                or int(message.id) > latest_response_id
+            ):
                 visible_ids.add(int(message.id))
         return visible_ids
 

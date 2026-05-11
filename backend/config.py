@@ -12,6 +12,7 @@ DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8765
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_EXTERNAL_BASE_URL = "http://127.0.0.1:8080"
+DEFAULT_LLM_RUN_BASE_URL = "http://127.0.0.1:9596"
 DEFAULT_VLLM_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS = 600.0
 DEFAULT_CLAUDE_MAX_TOOL_ROUNDS = 6
@@ -55,6 +56,14 @@ class ExternalProviderSettings:
 
 
 @dataclass(slots=True)
+class LLMRunProviderSettings:
+    base_url: str = DEFAULT_LLM_RUN_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = 6
+
+
+@dataclass(slots=True)
 class VLLMProviderSettings:
     base_url: str = DEFAULT_VLLM_BASE_URL
     api_key: str = ""
@@ -77,6 +86,7 @@ class EnabledProviderSettings:
     openai: bool = True
     ollama: bool = False
     external: bool = False
+    llm_run: bool = False
     vllm: bool = False
     claude: bool = False
 
@@ -87,6 +97,7 @@ class ProviderSettings:
     enabled: EnabledProviderSettings = field(default_factory=EnabledProviderSettings)
     ollama: OllamaProviderSettings = field(default_factory=OllamaProviderSettings)
     external: ExternalProviderSettings = field(default_factory=ExternalProviderSettings)
+    llm_run: LLMRunProviderSettings = field(default_factory=LLMRunProviderSettings)
     vllm: VLLMProviderSettings = field(default_factory=VLLMProviderSettings)
     claude: ClaudeProviderSettings = field(default_factory=ClaudeProviderSettings)
 
@@ -197,12 +208,14 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"  kind: {json.dumps(config.provider.kind)}",
         "  # Enable more than one provider to allow mixed-provider agents.",
         "  # When multiple providers are enabled, use model names like",
-        "  # 'openai:gpt-5', 'ollama:qwen3:8b', 'vllm:meta-llama/Llama-3.1-8B-Instruct',",
-        "  # or 'claude:claude-sonnet-4-6' to target a specific backend.",
+        "  # 'openai:gpt-5', 'ollama:qwen3:8b', 'llm_run:example',",
+        "  # 'vllm:meta-llama/Llama-3.1-8B-Instruct', or",
+        "  # 'claude:claude-sonnet-4-6' to target a specific backend.",
         "  enabled:",
         f"    openai: {json.dumps(bool(config.provider.enabled.openai))}",
         f"    ollama: {json.dumps(bool(config.provider.enabled.ollama))}",
         f"    external: {json.dumps(bool(config.provider.enabled.external))}",
+        f"    llm_run: {json.dumps(bool(config.provider.enabled.llm_run))}",
         f"    vllm: {json.dumps(bool(config.provider.enabled.vllm))}",
         f"    claude: {json.dumps(bool(config.provider.enabled.claude))}",
         "  ollama:",
@@ -217,6 +230,11 @@ def workspace_backend_config_to_yaml(config: WorkspaceBackendConfig) -> str:
         f"    request_timeout_seconds: {float(config.provider.external.request_timeout_seconds)}",
         f"    max_tool_rounds: {int(config.provider.external.max_tool_rounds)}",
         f"    tool_format: {json.dumps(config.provider.external.tool_format)}",
+        "  llm_run:",
+        f"    base_url: {json.dumps(config.provider.llm_run.base_url)}",
+        f"    api_key: {json.dumps(config.provider.llm_run.api_key)}",
+        f"    request_timeout_seconds: {float(config.provider.llm_run.request_timeout_seconds)}",
+        f"    max_tool_rounds: {int(config.provider.llm_run.max_tool_rounds)}",
         "  vllm:",
         f"    base_url: {json.dumps(config.provider.vllm.base_url)}",
         f"    api_key: {json.dumps(config.provider.vllm.api_key)}",
@@ -258,6 +276,7 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
     provider_enabled_payload = _as_mapping(provider_payload.get("enabled"))
     ollama_payload = _as_mapping(provider_payload.get("ollama"))
     external_payload = _as_mapping(provider_payload.get("external"))
+    llm_run_payload = _as_mapping(provider_payload.get("llm_run")) or _as_mapping(provider_payload.get("llm-run"))
     vllm_payload = _as_mapping(provider_payload.get("vllm"))
     claude_payload = _as_mapping(provider_payload.get("claude"))
     auth_payload = _as_mapping(payload.get("auth"))
@@ -303,6 +322,12 @@ def _config_from_mapping(payload: dict[str, object], *, default_sqlite_path: Pat
                 request_timeout_seconds=max(1.0, _as_float(external_payload.get("request_timeout_seconds"), 600.0)),
                 max_tool_rounds=max(1, _as_int(external_payload.get("max_tool_rounds"), 6)),
                 tool_format=_normalize_external_tool_format(external_payload.get("tool_format")),
+            ),
+            llm_run=LLMRunProviderSettings(
+                base_url=_as_text(llm_run_payload.get("base_url"), DEFAULT_LLM_RUN_BASE_URL),
+                api_key=_as_text(llm_run_payload.get("api_key"), ""),
+                request_timeout_seconds=max(1.0, _as_float(llm_run_payload.get("request_timeout_seconds"), 600.0)),
+                max_tool_rounds=max(1, _as_int(llm_run_payload.get("max_tool_rounds"), 6)),
             ),
             vllm=VLLMProviderSettings(
                 base_url=_as_text(vllm_payload.get("base_url"), DEFAULT_VLLM_BASE_URL),
@@ -506,8 +531,8 @@ def _normalize_database_backend(value: object) -> str:
 
 
 def _normalize_provider_kind(value: object) -> str:
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in {"openai", "ollama", "external", "vllm", "claude"} else "openai"
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    return normalized if normalized in {"openai", "ollama", "external", "llm_run", "vllm", "claude"} else "openai"
 
 
 def _normalize_external_tool_format(value: object) -> str:
@@ -532,6 +557,10 @@ def _provider_enabled_settings(
             openai=_as_bool(payload.get("openai"), default=default_provider_kind == "openai"),
             ollama=_as_bool(payload.get("ollama"), default=default_provider_kind == "ollama"),
             external=_as_bool(payload.get("external"), default=default_provider_kind == "external"),
+            llm_run=_as_bool(
+                payload.get("llm_run") if "llm_run" in payload else payload.get("llm-run"),
+                default=default_provider_kind == "llm_run",
+            ),
             vllm=_as_bool(payload.get("vllm"), default=default_provider_kind == "vllm"),
             claude=_as_bool(payload.get("claude"), default=default_provider_kind == "claude"),
         )
@@ -540,10 +569,11 @@ def _provider_enabled_settings(
             openai=default_provider_kind == "openai",
             ollama=default_provider_kind == "ollama",
             external=default_provider_kind == "external",
+            llm_run=default_provider_kind == "llm_run",
             vllm=default_provider_kind == "vllm",
             claude=default_provider_kind == "claude",
         )
-    if not any((enabled.openai, enabled.ollama, enabled.external, enabled.vllm, enabled.claude)):
+    if not any((enabled.openai, enabled.ollama, enabled.external, enabled.llm_run, enabled.vllm, enabled.claude)):
         setattr(enabled, default_provider_kind, True)
     return enabled
 

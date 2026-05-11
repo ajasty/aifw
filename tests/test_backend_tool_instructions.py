@@ -8,7 +8,7 @@ from pathlib import Path
 from backend.auth import reset_current_user, set_current_user
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
-from backend.llm_backends.base import ProviderStreamRequest
+from llm_backends.base import ProviderStreamRequest
 from backend.models.tool_request import ExecutorRegistration
 from executors.tool_support import ProviderFunctionTool
 

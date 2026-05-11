@@ -47,7 +47,7 @@ from executors.tool_support import (
     render_tool_format_guidance,
     tool_to_canonical_payload,
 )
-from backend.llm_backends.base import (
+from llm_backends.base import (
     LLMProviderError,
     ProviderFunctionTool,
     ProviderResponse,
@@ -61,8 +61,8 @@ from backend.models.user import User
 from lib.workspace_protocol.codec import workspace_browse_result_from_dict
 from lib.workspace_protocol.contracts import WorkspaceBrowseEntry, WorkspaceBrowseResult
 from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, ConversationSubscription, Message
-from backend.llm_backends.factory import ProviderConfig
-from backend.llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
+from llm_backends.factory import ProviderConfig
+from llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_address_service import ADDRESS_ALL_TARGET
 from backend.services.agent_consult_service import CONSULT_CONTEXT_MODES
 from backend.services.workspace_access import WorkspaceAccessPolicy
@@ -1797,6 +1797,8 @@ class WorkspaceJSONServer:
                 return self._chat_summarize_agent(client_id, params)
             if method == "chat.generate_summary":
                 return self._chat_generate_summary(client_id, params)
+            if method == "chat.update_summary":
+                return self._chat_update_summary(params)
             if method == "chat.update_summary_append":
                 return self._chat_update_summary_append(params)
             if method == "chat.stop":
@@ -3560,36 +3562,12 @@ class WorkspaceJSONServer:
         squelch = _normalize_squelch(params.get("squelch"), default=current_squelch)
         can_speak = bool(params.get("can_speak", False))
         if not can_hear:
-            removed = self.backend.agent_conversation_membership_repository.remove(
-                node_id=conversation.tree_node_id,
-                user_id=target_user.id,
-            )
-            self.backend.conversation_subscription_repository.set_subscribed(
-                node_id=conversation.tree_node_id,
-                user_id=target_user.id,
-                subscribed=False,
-                current_event_id=self._change_event_repository.latest_id(),
-            )
-            self._cancel_pending_raise_hands_for_agent(
-                conversation_id,
+            payload, _subscription, removed = self._remove_agent_conversation_membership(
+                conversation_id=conversation_id,
+                conversation_node_id=conversation.tree_node_id,
                 target_user_id=target_user.id,
+                squelch=squelch,
                 reason="agent_membership_removed",
-            )
-            payload = {
-                "conversation_id": conversation_id,
-                "node_id": conversation.tree_node_id,
-                "target_user_id": target_user.id,
-                "can_hear": False,
-                "can_speak": False,
-                "squelch": squelch,
-            }
-            self.broadcast_event("agent.conversation_membership.changed", payload)
-            self.broadcast_event(
-                "conversation.changed",
-                {
-                    "reason": "agent_membership_removed",
-                    **payload,
-                },
             )
             return {**payload, "removed": removed}
 
@@ -3640,6 +3618,59 @@ class WorkspaceJSONServer:
             ],
         }
 
+    def _remove_agent_conversation_membership(
+        self,
+        *,
+        conversation_id: int,
+        conversation_node_id: int,
+        target_user_id: int,
+        squelch: float,
+        reason: str,
+    ) -> tuple[dict[str, object], ConversationSubscription | None, bool]:
+        removed = self.backend.agent_conversation_membership_repository.remove(
+            node_id=conversation_node_id,
+            user_id=target_user_id,
+        )
+        subscription = self.backend.conversation_subscription_repository.set_subscribed(
+            node_id=conversation_node_id,
+            user_id=target_user_id,
+            subscribed=False,
+            current_event_id=self._change_event_repository.latest_id(),
+        )
+        self._cancel_pending_raise_hands_for_agent(
+            conversation_id,
+            target_user_id=target_user_id,
+            reason=reason,
+        )
+        payload = {
+            "conversation_id": conversation_id,
+            "node_id": conversation_node_id,
+            "target_user_id": target_user_id,
+            "can_hear": False,
+            "can_speak": False,
+            "squelch": squelch,
+        }
+        self.broadcast_event(
+            "conversation.subscription.changed",
+            {
+                "reason": reason,
+                "conversation_id": conversation_id,
+                "node_id": conversation_node_id,
+                "affected_user_ids": [target_user_id],
+                "subscribed": False,
+                "subscription": self._serialize_subscription(subscription),
+            },
+        )
+        self.broadcast_event("agent.conversation_membership.changed", payload)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": reason,
+                **payload,
+            },
+        )
+        return payload, subscription, removed
+
     def _agent_response_request_list(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         self._require_session_can_access_conversation(client_id, conversation_id)
@@ -3667,9 +3698,17 @@ class WorkspaceJSONServer:
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
         if conversation is None:
             raise LookupError(f"Conversation {conversation_id} was not found")
-        if not self._agent_can_hear_conversation(registration, conversation_id):
-            raise PermissionError("Agent is not present in this conversation.")
-        status = "accepted" if self._agent_can_speak_in_conversation(registration, conversation_id) else "pending"
+        if not self._agent_can_receive_chat_message(registration, conversation_id):
+            raise PermissionError("Agent is not subscribed to or present in this conversation.")
+        squelch = _normalize_squelch(
+            params.get("squelch"),
+            default=self._agent_squelch_for_conversation(registration, conversation_id),
+        )
+        score = _optional_score(params.get("score"))
+        can_auto_accept = self._agent_can_speak_in_conversation(registration, conversation_id) and (
+            score is None or score >= squelch
+        )
+        status = "accepted" if can_auto_accept else "pending"
         request = self._create_agent_response_request(
             conversation_id=conversation_id,
             target_user=user,
@@ -3886,6 +3925,7 @@ class WorkspaceJSONServer:
                 "node_id": conversation.tree_node_id,
                 "response_request_id": response_request.id,
                 "message_id": message.id,
+                "message": serialize_message(message),
             },
         )
         return {"message": serialize_message(message)}
@@ -4156,6 +4196,35 @@ class WorkspaceJSONServer:
             user_id=registration.user_id,
         )
 
+    def _agent_is_subscribed_to_conversation(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> bool:
+        if registration.user_id is None:
+            return False
+        node_id = self._node_id_for_conversation(conversation_id)
+        if node_id is None:
+            return False
+        subscription = self.backend.conversation_subscription_repository.get(
+            node_id=node_id,
+            user_id=registration.user_id,
+        )
+        return subscription is not None and subscription.subscribed
+
+    def _agent_can_receive_chat_message(
+        self,
+        registration: AgentRegistration,
+        conversation_id: int,
+    ) -> bool:
+        return self._agent_can_hear_conversation(
+            registration,
+            conversation_id,
+        ) or self._agent_is_subscribed_to_conversation(
+            registration,
+            conversation_id,
+        )
+
     def _agent_speaking_context_payload(
         self,
         registration: AgentRegistration,
@@ -4261,6 +4330,65 @@ class WorkspaceJSONServer:
                 return registration, target_user
         registration = text_capable[0]
         raise PermissionError(f"Bot {registration.display_name or registration.login_name} cannot access this conversation.")
+
+    def _resolve_present_agent_for_remove(self, target: str, conversation_node_id: int) -> User:
+        normalized = _normalize_agent_invite_target(target)
+        if not normalized:
+            raise ValueError("Usage: !remove <botname>")
+        memberships = self.backend.agent_conversation_membership_repository.list_by_node(
+            conversation_node_id,
+            can_hear_only=True,
+        )
+        member_users_by_id = {
+            user.id: user
+            for user_id in sorted(memberships)
+            for user in [self.backend.user_repository.get(user_id)]
+            if user is not None and user.role == "agent"
+        }
+        registrations_by_user_id: dict[int, list[AgentRegistration]] = {}
+        for registration in self._list_agent_registrations():
+            if registration.user_id is None or registration.user_id not in member_users_by_id:
+                continue
+            registrations_by_user_id.setdefault(registration.user_id, []).append(registration)
+        login_matches = [
+            user
+            for user in member_users_by_id.values()
+            if normalize_login_name(user.login_name) == normalized
+            or any(
+                normalize_login_name(registration.login_name) == normalized
+                for registration in registrations_by_user_id.get(user.id, [])
+            )
+        ]
+        display_matches = [
+            user
+            for user in member_users_by_id.values()
+            if normalize_login_name(user.display_name) == normalized
+            or any(
+                normalize_login_name(registration.display_name) == normalized
+                for registration in registrations_by_user_id.get(user.id, [])
+            )
+        ]
+        matches_by_id = {user.id: user for user in (login_matches or display_matches)}
+        if len(matches_by_id) > 1:
+            raise ValueError(f"Bot name {target!r} is ambiguous; remove by login name.")
+        if matches_by_id:
+            return next(iter(matches_by_id.values()))
+
+        target_user = self.backend.user_repository.get_by_login_name(normalized)
+        if target_user is None:
+            display_users = [
+                user
+                for user in self.backend.user_repository.list_all()
+                if normalize_login_name(user.display_name) == normalized and user.role == "agent"
+            ]
+            if len(display_users) > 1:
+                raise ValueError(f"Bot name {target!r} is ambiguous; remove by login name.")
+            target_user = display_users[0] if display_users else None
+        if target_user is None:
+            raise LookupError(f"Bot {target!r} was not found.")
+        if target_user.role != "agent":
+            raise PermissionError(f"Bot {target!r} is not a bot account.")
+        raise LookupError(f"Bot {target!r} is not in this chat.")
 
     def _resolve_present_agent_for_private_message(
         self,
@@ -4568,7 +4696,7 @@ class WorkspaceJSONServer:
         for registration in self._list_agent_registrations():
             if not self._agent_registration_can_access_conversation(registration, conversation_id):
                 continue
-            if not self._agent_can_hear_conversation(registration, conversation_id):
+            if not self._agent_can_receive_chat_message(registration, conversation_id):
                 continue
             speaking_context = self._agent_speaking_context_payload(registration, conversation_id)
             agent_payload = {
@@ -4758,6 +4886,9 @@ class WorkspaceJSONServer:
         invite_target = _parse_invite_command(text)
         if invite_target is not None:
             return self._chat_invite_agent(client_id, conversation_id, invite_target)
+        remove_target = _parse_remove_command(text)
+        if remove_target is not None:
+            return self._chat_remove_agent(client_id, conversation_id, remove_target)
         titled_conversation = self._auto_title_from_first_user_message(conversation_id, text)
         identity = self._resolve_current_identity(params)
         user_message = self.backend.chat_session_service.append_user_message(
@@ -4857,6 +4988,39 @@ class WorkspaceJSONServer:
             "membership": payload,
             "subscription": self._serialize_subscription(subscription),
             "message": f"Invited {registration.display_name or registration.login_name}.",
+        }
+
+    def _chat_remove_agent(self, client_id: str, conversation_id: int, target: str) -> dict[str, object]:
+        self._require_session_can_moderate_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        target_user = self._resolve_present_agent_for_remove(target, conversation.tree_node_id)
+        current_squelch = self.backend.agent_conversation_membership_repository.get_squelch(
+            node_id=conversation.tree_node_id,
+            user_id=target_user.id,
+            default=DEFAULT_AGENT_SQUELCH,
+        )
+        membership_payload, subscription, removed = self._remove_agent_conversation_membership(
+            conversation_id=conversation_id,
+            conversation_node_id=conversation.tree_node_id,
+            target_user_id=target_user.id,
+            squelch=current_squelch,
+            reason="agent_removed",
+        )
+        display_name = target_user.display_name or target_user.login_name
+        return {
+            "command": "remove",
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "target_user_id": target_user.id,
+            "target_login_name": target_user.login_name,
+            "target_display_name": display_name,
+            "membership": membership_payload,
+            "subscription": self._serialize_subscription(subscription),
+            "subscribed": False,
+            "removed": removed,
+            "message": f"Removed {display_name}.",
         }
 
     def _chat_private_message(
@@ -5066,6 +5230,33 @@ class WorkspaceJSONServer:
                 "summary_id": summary.id,
                 "through_message_id": summary.through_message_id,
                 "source": "manual_append",
+                "summary": serialize_dataclass(summary),
+            },
+        )
+        return {"summary": serialize_dataclass(summary)}
+
+    def _chat_update_summary(self, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        summary_id = _require_int(params, "summary_id")
+        summary_markdown = str(params.get("summary_markdown") or "")
+        manual_append_markdown = str(params.get("manual_append_markdown") or "")
+        summary = self.backend.chat_session_service.update_conversation_summary(
+            conversation_id,
+            summary_id=summary_id,
+            summary_markdown=summary_markdown,
+            manual_append_markdown=manual_append_markdown,
+        )
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "summary_updated",
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id if conversation is not None else None,
+                "summary_id": summary.id,
+                "through_message_id": summary.through_message_id,
+                "source": "manual_edit",
+                "summary": serialize_dataclass(summary),
             },
         )
         return {"summary": serialize_dataclass(summary)}
@@ -6981,7 +7172,7 @@ class WorkspaceJSONServer:
             payload["arguments"] = dict(arguments)
         if structured_json:
             payload.update(structured_json)
-        self.backend.message_repository.create(
+        message = self.backend.message_repository.create(
             conversation_id=conversation_id,
             role="tool",
             content_markdown=content,
@@ -6991,7 +7182,13 @@ class WorkspaceJSONServer:
         self.backend.conversation_repository.touch(conversation_id)
         self.broadcast_event(
             "conversation.changed",
-            {"reason": "tool_result", "conversation_id": conversation_id, "tool_name": tool_name},
+            {
+                "reason": "tool_result",
+                "conversation_id": conversation_id,
+                "tool_name": tool_name,
+                "message_id": message.id,
+                "message": serialize_message(message),
+            },
         )
 
     def _record_thinking_feedback(self, stream: ActiveStream, feedback: str, *, replace: bool) -> None:
@@ -7035,11 +7232,12 @@ class WorkspaceJSONServer:
                 "conversation_id": stream.conversation_id,
                 "assistant_message_id": stream.assistant_message_id,
                 "message_id": stream.thinking_message_id,
+                "message": serialize_message(message),
             },
         )
 
     def _persist_tool_message(self, *, conversation_id: int, tool_request: ToolRequest, content: str) -> None:
-        self.backend.message_repository.create(
+        message = self.backend.message_repository.create(
             conversation_id=conversation_id,
             role="tool",
             content_markdown=content,
@@ -7059,7 +7257,13 @@ class WorkspaceJSONServer:
         self.backend.conversation_repository.touch(conversation_id)
         self.broadcast_event(
             "conversation.changed",
-            {"reason": "tool_result", "conversation_id": conversation_id, "tool_request_id": tool_request.id},
+            {
+                "reason": "tool_result",
+                "conversation_id": conversation_id,
+                "tool_request_id": tool_request.id,
+                "message_id": message.id,
+                "message": serialize_message(message),
+            },
         )
 
     @staticmethod
@@ -7754,7 +7958,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mysql-user", default=loaded_config.database.mysql_user, help="MySQL username")
     parser.add_argument("--mysql-password", default=loaded_config.database.mysql_password, help="MySQL password")
     parser.add_argument("--mysql-database", default=loaded_config.database.mysql_database, help="MySQL database name")
-    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external", "vllm", "claude"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
+    parser.add_argument("--llm-provider", choices=("openai", "ollama", "external", "llm_run", "llm-run", "vllm", "claude"), default=loaded_config.provider.kind, help=f"LLM backend provider, default {loaded_config.provider.kind}")
     parser.add_argument("--ollama-base-url", default=loaded_config.provider.ollama.base_url, help=f"Ollama base URL, default {loaded_config.provider.ollama.base_url}")
     parser.add_argument("--ollama-api-key", default=loaded_config.provider.ollama.api_key, help="Optional Ollama API key for hosted web search/fetch tools")
     parser.add_argument("--ollama-request-timeout", type=float, default=loaded_config.provider.ollama.request_timeout_seconds, help=f"Ollama request timeout in seconds, default {loaded_config.provider.ollama.request_timeout_seconds}")
@@ -7769,6 +7973,10 @@ def main(argv: list[str] | None = None) -> int:
         default=loaded_config.provider.external.tool_format,
         help=f"External provider tool protocol, default {loaded_config.provider.external.tool_format}",
     )
+    parser.add_argument("--llm-run-base-url", default=loaded_config.provider.llm_run.base_url, help=f"llm-run base URL, default {loaded_config.provider.llm_run.base_url}")
+    parser.add_argument("--llm-run-api-key", default=loaded_config.provider.llm_run.api_key, help="Optional llm-run bearer token")
+    parser.add_argument("--llm-run-request-timeout", type=float, default=loaded_config.provider.llm_run.request_timeout_seconds, help=f"llm-run request timeout in seconds, default {loaded_config.provider.llm_run.request_timeout_seconds}")
+    parser.add_argument("--llm-run-max-tool-rounds", type=int, default=loaded_config.provider.llm_run.max_tool_rounds, help=f"Maximum llm-run tool rounds before failing, default {loaded_config.provider.llm_run.max_tool_rounds}")
     parser.add_argument("--vllm-base-url", default=loaded_config.provider.vllm.base_url, help=f"vLLM base URL, default {loaded_config.provider.vllm.base_url}")
     parser.add_argument("--vllm-api-key", default=loaded_config.provider.vllm.api_key, help="Optional vLLM API key")
     parser.add_argument("--vllm-request-timeout", type=float, default=loaded_config.provider.vllm.request_timeout_seconds, help=f"vLLM request timeout in seconds, default {loaded_config.provider.vllm.request_timeout_seconds}")
@@ -7825,14 +8033,17 @@ def main(argv: list[str] | None = None) -> int:
         enabled_provider_names.append("ollama")
     if loaded_config.provider.enabled.external:
         enabled_provider_names.append("external")
+    if loaded_config.provider.enabled.llm_run:
+        enabled_provider_names.append("llm_run")
     if loaded_config.provider.enabled.vllm:
         enabled_provider_names.append("vllm")
     if loaded_config.provider.enabled.claude:
         enabled_provider_names.append("claude")
-    if str(args.llm_provider or "").strip().lower() not in enabled_provider_names:
-        enabled_provider_names.insert(0, str(args.llm_provider or "openai").strip().lower())
+    selected_provider_name = str(args.llm_provider or "openai").strip().lower().replace("-", "_")
+    if selected_provider_name not in enabled_provider_names:
+        enabled_provider_names.insert(0, selected_provider_name)
     provider_config = ProviderConfig(
-        provider=str(args.llm_provider or "openai"),
+        provider=selected_provider_name,
         enabled_providers=tuple(enabled_provider_names),
         ollama_base_url=str(args.ollama_base_url or "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434",
         ollama_api_key=str(args.ollama_api_key or "").strip() or None,
@@ -7844,6 +8055,10 @@ def main(argv: list[str] | None = None) -> int:
         external_request_timeout_seconds=max(1.0, float(args.external_request_timeout)),
         external_max_tool_rounds=max(1, int(args.external_max_tool_rounds)),
         external_tool_format=str(args.external_tool_format or "auto").strip() or "auto",
+        llm_run_base_url=str(args.llm_run_base_url or "http://127.0.0.1:9596").strip() or "http://127.0.0.1:9596",
+        llm_run_api_key=str(args.llm_run_api_key or "").strip() or None,
+        llm_run_request_timeout_seconds=max(1.0, float(args.llm_run_request_timeout)),
+        llm_run_max_tool_rounds=max(1, int(args.llm_run_max_tool_rounds)),
         vllm_base_url=str(args.vllm_base_url or "http://127.0.0.1:8000").strip() or "http://127.0.0.1:8000",
         vllm_api_key=str(args.vllm_api_key or "").strip() or None,
         vllm_request_timeout_seconds=max(1.0, float(args.vllm_request_timeout)),
@@ -8156,6 +8371,19 @@ def _parse_invite_command(value: object) -> str | None:
     return target
 
 
+def _parse_remove_command(value: object) -> str | None:
+    text = str(value or "").strip()
+    if not text.casefold().startswith("!remove"):
+        return None
+    match = re.fullmatch(r"!remove(?:\s+(.+))?", text, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    target = str(match.group(1) or "").strip()
+    if not target:
+        raise ValueError("Usage: !remove <botname>")
+    return target
+
+
 def _parse_private_message_command(value: object) -> tuple[str, str] | None:
     text = str(value or "").strip()
     if not text.startswith("!@"):
@@ -8376,6 +8604,22 @@ def _optional_float(value: object) -> float | None:
     return float(value)
 
 
+def _optional_score(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed != parsed:
+        return None
+    if parsed < 0.0:
+        return 0.0
+    if parsed > 1.0:
+        return 1.0
+    return parsed
+
+
 def _normalize_squelch(value: object, *, default: float = DEFAULT_AGENT_SQUELCH) -> float:
     if value is None or value == "":
         parsed = float(default)
@@ -8398,7 +8642,9 @@ def _agent_squelch_instruction(*, squelch: float) -> str:
     return (
         f"Conversation squelch threshold: {threshold:.2f}. "
         "For unsolicited turns, estimate your response value from 0.0 to 1.0. "
-        "If the value is greater than or equal to the threshold, call agent.raise_hand; otherwise stay quiet. "
+        "If you want to speak, call agent.raise_hand with that score even when the score is below the threshold. "
+        "Scores below the threshold raise a moderated hand; scores greater than or equal to the threshold may auto-start "
+        "the response when you already have speaking permission. "
         "If you receive an explicit agent.response_requested event, respond normally."
     )
 

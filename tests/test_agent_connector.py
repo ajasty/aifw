@@ -106,6 +106,245 @@ class AgentConnectorTests(unittest.TestCase):
                 {"identity.alter", "read_file"},
             )
 
+    def test_chat_remove_command_unsubscribes_agent_from_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            conversation = backend.conversation_service.get_conversation(conversation_id)
+            assert conversation is not None
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, agent_client)
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            _drain(server, agent_client)
+
+            removed = server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!remove @helper"},
+                },
+            )
+
+            self.assertEqual(removed["command"], "remove")
+            self.assertEqual(removed["target_user_id"], agent.id)
+            self.assertTrue(removed["removed"])
+            self.assertFalse(removed["membership"]["can_hear"])
+            self.assertFalse(removed["membership"]["can_speak"])
+            self.assertFalse(removed["subscribed"])
+            self.assertIsNone(removed["subscription"])
+            self.assertIsNone(
+                backend.agent_conversation_membership_repository.get(
+                    node_id=conversation.tree_node_id,
+                    user_id=agent.id,
+                )
+            )
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+
+            snapshot = server.dispatch(
+                admin_client,
+                {"method": "conversation.get_snapshot", "params": {"conversation_id": conversation_id}},
+            )
+            self.assertEqual(snapshot["agent_registrations"], [])
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "after removal"},
+                },
+            )
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "chat.message")), 0)
+
+    def test_chat_remove_command_prevents_offline_agent_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            first_agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, first_agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                first_agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, first_agent_client)
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            server.close_client_session(first_agent_client)
+
+            removed = server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!remove Helper"},
+                },
+            )
+            self.assertEqual(removed["command"], "remove")
+            self.assertEqual(removed["target_user_id"], agent.id)
+            self.assertTrue(removed["removed"])
+
+            reconnected_agent_client = server.open_client_session()
+            _login(server, reconnected_agent_client, "helper", "agentpw")
+            registered = server.dispatch(
+                reconnected_agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            self.assertEqual(registered["conversation_memberships"], [])
+
+    def test_raise_hand_below_squelch_remains_pending_with_speaking_permission(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "agent.speaking_permission.set",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "target_user_id": agent.id,
+                        "can_speak": True,
+                        "squelch": 0.8,
+                    },
+                },
+            )
+            _drain(server, agent_client)
+
+            low_score = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "reason": "Maybe useful",
+                        "score": 0.3,
+                        "squelch": 0.8,
+                    },
+                },
+            )
+            self.assertEqual(low_score["response_request"]["status"], "pending")
+            self.assertEqual(len(_events_named(_drain(server, agent_client), "agent.response_requested")), 0)
+
+            high_score = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {
+                        "conversation_id": conversation_id,
+                        "reason": "Definitely useful",
+                        "score": 0.9,
+                        "squelch": 0.8,
+                    },
+                },
+            )
+            self.assertEqual(high_score["response_request"]["status"], "accepted")
+            response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
+            self.assertEqual(len(response_events), 1)
+
+            _drain(server, admin_client)
+            thinking = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.thinking",
+                    "params": {
+                        "response_request_id": high_score["response_request"]["id"],
+                        "delta": "\n\n**Tool result: `read_file`**\n\n```text\nhello\n```",
+                    },
+                },
+            )
+            self.assertEqual(thinking["message"]["role"], "tool")
+            thinking_events = [
+                event
+                for event in _events_named(_drain(server, admin_client), "conversation.changed")
+                if event["data"].get("reason") == "thinking_feedback"
+            ]
+            self.assertTrue(thinking_events)
+            self.assertEqual(thinking_events[-1]["data"]["message"]["id"], thinking["message"]["id"])
+            self.assertIn("Tool result", thinking_events[-1]["data"]["message"]["content_markdown"])
+
     def test_registered_role_agent_receives_address_tool_when_other_room_exists(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
@@ -487,6 +726,69 @@ class AgentConnectorTests(unittest.TestCase):
                 )
 
             self.assertEqual(agent.id, response_request["requested_by_user_id"])
+
+    def test_subscribed_agent_receives_chat_without_membership(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            _drain(server, agent_client)
+
+            subscribed = server.dispatch(
+                agent_client,
+                {
+                    "method": "conversation.subscription.set",
+                    "params": {"conversation_id": conversation_id, "subscribed": True},
+                },
+            )
+            self.assertTrue(subscribed["subscribed"])
+            _drain(server, agent_client)
+
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "subscribed agent listening?"},
+                },
+            )
+
+            chat_events = _events_named(_drain(server, agent_client), "chat.message")
+            self.assertEqual(len(chat_events), 1)
+            self.assertEqual(chat_events[0]["data"]["message"]["content_markdown"], "subscribed agent listening?")
+            self.assertFalse(chat_events[0]["data"]["agent_speaking"]["can_speak"])
+
+            raised = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "I am subscribed and can help"},
+                },
+            )
+            self.assertEqual(raised["response_request"]["status"], "pending")
+            self.assertEqual(raised["response_request"]["target_user_id"], agent.id)
 
     def test_direct_request_and_can_speak_raise_hand_create_agent_messages(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

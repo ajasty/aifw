@@ -87,6 +87,7 @@ provider:
     openai: true
     ollama: true
     external: false
+    llm_run: false
     vllm: false
     claude: false
   ollama:
@@ -94,6 +95,8 @@ provider:
   external:
     base_url: "http://127.0.0.1:8080"
     tool_format: "auto"
+  llm_run:
+    base_url: "http://127.0.0.1:9596"
   vllm:
     base_url: "http://127.0.0.1:8000"
     tool_format: "auto"
@@ -105,7 +108,7 @@ provider:
 
 When multiple providers are enabled, use explicit model names such as
 `openai:gpt-5`, `ollama:qwen3:8b`, or
-`vllm:meta-llama/Llama-3.1-8B-Instruct`, or
+`llm_run:example`, `vllm:meta-llama/Llama-3.1-8B-Instruct`, or
 `claude:claude-sonnet-4-6` for agents or defaults that should target a
 specific backend. Unqualified model names continue to use the configured
 default provider.
@@ -115,6 +118,10 @@ For external providers, `provider.external.tool_format` can be set to
 models. The default `auto` mode keeps native structured tools when the external
 provider advertises them and otherwise auto-enables Harmony tool parsing for
 `gpt-oss*` model names.
+
+For llm-run, set `provider.llm_run.base_url` or `--llm-run-base-url`. The
+backend talks to llm-run's `/v1/responses` and `/v1/responses/stream` protocol
+directly, including native `requires_tool_outputs` continuations.
 
 For vLLM, `provider.vllm.tool_format` accepts `auto`, `native`,
 `openai_harmony`, and `xml`. The default `auto` mode prefers Harmony for
@@ -154,6 +161,7 @@ python3 -m backend.json_server --llm-provider openai
 python3 -m backend.json_server --llm-provider ollama --ollama-base-url http://127.0.0.1:11434
 python3 -m backend.json_server --llm-provider ollama --ollama-api-key YOUR_OLLAMA_API_KEY
 python3 -m backend.json_server --llm-provider external --external-base-url http://127.0.0.1:8080
+python3 -m backend.json_server --llm-provider llm_run --llm-run-base-url http://127.0.0.1:9596
 python3 -m backend.json_server --llm-provider vllm --vllm-base-url http://127.0.0.1:8000
 ```
 

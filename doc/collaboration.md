@@ -141,7 +141,8 @@ In the first version, `@all` should mean:
 The reply trigger should use explicit response requests. That means a bot can
 be asked to answer a specific `@all` prompt even if it would normally stay quiet
 for unsolicited room traffic. Ordinary unsolicited turns still use the room's
-squelch and speaking-permission behavior.
+squelch and speaking-permission behavior: a below-threshold bot should raise a
+moderated hand instead of silently discarding its intent to speak.
 
 Response request ids created for `@all` address replies start with
 `agentaddr_`. A target agent should treat such a request as an address to itself

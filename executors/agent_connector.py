@@ -29,7 +29,13 @@ except ModuleNotFoundError:
     BACKEND_DEFAULT_PORT = 8765
 
 from backend.config import (
+    DEFAULT_CLAUDE_MAX_TOKENS,
+    DEFAULT_CLAUDE_MAX_TOOL_ROUNDS,
+    DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_EXTERNAL_BASE_URL,
+    DEFAULT_LLM_RUN_BASE_URL,
     DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_VLLM_BASE_URL,
     _as_bool,
     _as_float,
     _as_int,
@@ -39,13 +45,16 @@ from backend.config import (
     _load_yaml_mapping,
     load_workspace_backend_config,
 )
-from backend.llm_backends.base import format_tool_error_result
-from backend.llm_backends.ollama_web_tools import (
+from llm_backends.base import LLMProvider, ProviderKind, ProviderStreamRequest, format_tool_error_result
+from llm_backends.factory import ProviderConfig, build_provider
+from llm_backends.llm_run_provider import LLMRunProvider, LLMRunProviderConfig
+from llm_backends.ollama_web_tools import (
     FallbackWebToolClient,
     FallbackWebToolConfig,
     format_web_fetch_result,
     format_web_search_result,
 )
+from llm_backends.routing_provider import resolve_provider_for_model
 from executors.tool_support import (
     ProviderFunctionTool,
     WEB_FETCH_TOOL,
@@ -83,7 +92,67 @@ class ConnectorBackendSettings:
 @dataclass(slots=True)
 class OllamaConnectorSettings:
     base_url: str = DEFAULT_OLLAMA_BASE_URL
+    api_key: str = ""
     request_timeout_seconds: float = 600.0
+    stream_idle_timeout_seconds: float = 120.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    temperature: float | None = None
+
+
+@dataclass(slots=True)
+class OpenAIConnectorSettings:
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    temperature: float | None = None
+
+
+@dataclass(slots=True)
+class ExternalConnectorSettings:
+    base_url: str = DEFAULT_EXTERNAL_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    tool_format: str = "auto"
+    temperature: float | None = None
+
+
+@dataclass(slots=True)
+class LLMRunConnectorSettings:
+    base_url: str = DEFAULT_LLM_RUN_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    temperature: float | None = None
+    backends: tuple["LLMRunBackendSettings", ...] = field(default_factory=tuple)
+
+
+@dataclass(slots=True, frozen=True)
+class LLMRunBackendSettings:
+    name: str = ""
+    base_url: str = DEFAULT_LLM_RUN_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+
+
+@dataclass(slots=True)
+class VLLMConnectorSettings:
+    base_url: str = DEFAULT_VLLM_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    tool_format: str = "auto"
+    extra_body_json: str = ""
+    temperature: float | None = None
+
+
+@dataclass(slots=True)
+class ClaudeConnectorSettings:
+    api_key: str = ""
+    request_timeout_seconds: float = DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS
+    max_tool_rounds: int = DEFAULT_CLAUDE_MAX_TOOL_ROUNDS
+    max_tokens: int = DEFAULT_CLAUDE_MAX_TOKENS
     temperature: float | None = None
 
 
@@ -110,6 +179,7 @@ class ConnectorAgentSeed:
     connector_admin: bool = False
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
+    gpu_affinity: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -128,6 +198,7 @@ class ConnectorAgentRecord:
     connector_admin: bool = False
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
+    gpu_affinity: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -140,7 +211,14 @@ class ConnectorAdminSettings:
 class AgentConnectorConfig:
     backend: ConnectorBackendSettings = field(default_factory=ConnectorBackendSettings)
     database_path: Path = field(default_factory=lambda: get_app_paths().base_dir / DEFAULT_DATABASE_FILENAME)
+    model_provider: ProviderKind = "ollama"
+    enabled_model_providers: tuple[ProviderKind, ...] = ("ollama",)
+    openai: OpenAIConnectorSettings = field(default_factory=OpenAIConnectorSettings)
     ollama: OllamaConnectorSettings = field(default_factory=OllamaConnectorSettings)
+    external: ExternalConnectorSettings = field(default_factory=ExternalConnectorSettings)
+    llm_run: LLMRunConnectorSettings = field(default_factory=LLMRunConnectorSettings)
+    vllm: VLLMConnectorSettings = field(default_factory=VLLMConnectorSettings)
+    claude: ClaudeConnectorSettings = field(default_factory=ClaudeConnectorSettings)
     identity: ConnectorIdentitySettings = field(default_factory=ConnectorIdentitySettings)
     admin: ConnectorAdminSettings = field(default_factory=ConnectorAdminSettings)
     agents: list[ConnectorAgentSeed] = field(default_factory=list)
@@ -172,6 +250,7 @@ class ManagementCommand:
     connector_admin: bool = False
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
+    gpu_affinity: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -212,6 +291,7 @@ class AgentConnectorStore:
                     password TEXT NOT NULL DEFAULT '',
                     password_env TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
+                    gpu_affinity TEXT NOT NULL DEFAULT '',
                     instructions TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     temperature REAL,
@@ -247,6 +327,7 @@ class AgentConnectorStore:
                     raise ValueError("Agent login_name is required.")
                 display_name = agent.display_name.strip() or login_name
                 model = agent.model.strip()
+                gpu_affinity = _as_gpu_affinity(agent.gpu_affinity)
                 if agent.enabled and not model:
                     raise ValueError(f"Agent {login_name!r} needs a model.")
                 existing = conn.execute("SELECT * FROM agents WHERE login_name = ?", (login_name,)).fetchone()
@@ -255,12 +336,12 @@ class AgentConnectorStore:
                     conn.execute(
                         """
                         INSERT INTO agents (
-                            login_name, display_name, password, password_env, model, instructions,
+                            login_name, display_name, password, password_env, model, gpu_affinity, instructions,
                             enabled, temperature, max_context_messages, respond_to_agent_messages,
                             connector_admin, owner_user_ids_json, modifier_user_ids_json,
                             created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             login_name,
@@ -268,6 +349,7 @@ class AgentConnectorStore:
                             agent.password,
                             agent.password_env,
                             model,
+                            gpu_affinity,
                             agent.instructions,
                             1 if agent.enabled else 0,
                             agent.temperature,
@@ -299,6 +381,7 @@ class AgentConnectorStore:
                         password = ?,
                         password_env = ?,
                         model = ?,
+                        gpu_affinity = ?,
                         instructions = ?,
                         enabled = ?,
                         temperature = ?,
@@ -315,6 +398,7 @@ class AgentConnectorStore:
                         password,
                         password_env,
                         model,
+                        gpu_affinity,
                         agent.instructions,
                         1 if agent.enabled else 0,
                         agent.temperature,
@@ -406,6 +490,7 @@ class AgentConnectorStore:
         *,
         login_name: str,
         respond_to_agent_messages: bool | None = None,
+        gpu_affinity: str | None = None,
     ) -> ConnectorAgentRecord:
         normalized = str(login_name or "").strip()
         if not normalized:
@@ -413,6 +498,8 @@ class AgentConnectorStore:
         updates: dict[str, object] = {}
         if respond_to_agent_messages is not None:
             updates["respond_to_agent_messages"] = 1 if respond_to_agent_messages else 0
+        if gpu_affinity is not None:
+            updates["gpu_affinity"] = _as_gpu_affinity(gpu_affinity)
         if not updates:
             raise ValueError("No agent flags were provided.")
         timestamp = _utc_timestamp()
@@ -456,6 +543,7 @@ class AgentConnectorStore:
             "password": "TEXT NOT NULL DEFAULT ''",
             "password_env": "TEXT NOT NULL DEFAULT ''",
             "model": "TEXT NOT NULL DEFAULT ''",
+            "gpu_affinity": "TEXT NOT NULL DEFAULT ''",
             "instructions": "TEXT NOT NULL DEFAULT ''",
             "enabled": "INTEGER NOT NULL DEFAULT 1",
             "temperature": "REAL",
@@ -481,6 +569,7 @@ class AgentConnectorStore:
             password=str(row["password"] or ""),
             password_env=str(row["password_env"] or ""),
             model=str(row["model"] or ""),
+            gpu_affinity=str(row["gpu_affinity"] or ""),
             instructions=str(row["instructions"] or ""),
             enabled=bool(row["enabled"]),
             temperature=float(temperature) if temperature is not None else None,
@@ -507,6 +596,7 @@ class OllamaChatClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float | None,
+        gpu_affinity: str = "",
         backend_tools: list[ProviderFunctionTool] | None = None,
         backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
         allow_local_web_tools: bool = False,
@@ -523,7 +613,8 @@ class OllamaChatClient:
             tools=available_tools,
         )
 
-        for _round in range(AGENT_CONNECTOR_MAX_TOOL_ROUNDS + 1):
+        max_tool_rounds = max(1, int(self._settings.max_tool_rounds))
+        for _round in range(max_tool_rounds + 1):
             response = self._chat_round(
                 model=model,
                 messages=working_messages,
@@ -539,8 +630,8 @@ class OllamaChatClient:
             tool_calls = _extract_agent_connector_tool_calls(response, tools=available_tools, model=model)
             if not tool_calls:
                 return content
-            if _round >= AGENT_CONNECTOR_MAX_TOOL_ROUNDS:
-                raise RuntimeError("Ollama exceeded the agent connector tool round limit.")
+            if _round >= max_tool_rounds:
+                raise RuntimeError(f"Ollama exceeded the agent connector tool round limit ({max_tool_rounds}).")
             assistant_message: dict[str, Any] = {"role": "assistant", "content": content}
             raw_tool_calls = message_payload.get("tool_calls")
             if isinstance(raw_tool_calls, list):
@@ -579,7 +670,7 @@ class OllamaChatClient:
                         "content": result,
                     }
                 )
-        raise RuntimeError("Ollama exceeded the agent connector tool round limit.")
+        raise RuntimeError(f"Ollama exceeded the agent connector tool round limit ({max_tool_rounds}).")
 
     def _chat_round(
         self,
@@ -670,13 +761,309 @@ class OllamaChatClient:
         return decoded
 
 
+class LLMRunChatClient:
+    def __init__(self, settings: LLMRunConnectorSettings, *, debug: bool = False) -> None:
+        self._settings = settings
+        self._debug = debug
+        self._provider = LLMRunProvider(
+            LLMRunProviderConfig(
+                base_url=settings.base_url,
+                api_key=settings.api_key.strip() or None,
+                request_timeout_seconds=settings.request_timeout_seconds,
+                max_tool_rounds=settings.max_tool_rounds,
+            )
+        )
+        self._web_tool_client = FallbackWebToolClient(
+            FallbackWebToolConfig(request_timeout_seconds=min(30.0, settings.request_timeout_seconds))
+        )
+
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        temperature: float | None,
+        gpu_affinity: str = "",
+        backend_tools: list[ProviderFunctionTool] | None = None,
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
+        allow_local_web_tools: bool = False,
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> str:
+        tools = self._available_tools(
+            backend_tools=backend_tools or [],
+            backend_tool_callback=backend_tool_callback,
+            allow_local_web_tools=allow_local_web_tools,
+        )
+        callback = None
+        if tools:
+            callback = lambda tool_name, arguments, _stop=None: self._execute_tool(
+                tool_name,
+                arguments,
+                backend_tools=backend_tools or [],
+                backend_tool_callback=backend_tool_callback,
+                trace_callback=trace_callback,
+            )
+        resolved_provider = resolve_provider_for_model(self._provider, model)
+        request = ProviderStreamRequest(
+            model=resolved_provider.model,
+            messages=list(messages),
+            latest_user_text=_latest_user_text(messages),
+            temperature=temperature,
+            gpu_affinity=gpu_affinity,
+            allow_web_tools=False,
+            backend_tools=tools,
+            backend_tool_callback=callback,
+        )
+        if self._debug:
+            _debug_dump(
+                "llm_run.request",
+                {
+                    "base_url": self._settings.base_url,
+                    "model": resolved_provider.qualified_model,
+                    "messages": messages,
+                    "tool_names": [tool.name for tool in tools],
+                },
+            )
+
+        full_text = ""
+        completed = False
+        for event in resolved_provider.provider.stream_response(request):
+            if event.type == "response.output_text.delta":
+                full_text += event.delta or ""
+            elif event.type == "response.output_text.done":
+                if event.text:
+                    full_text = event.text
+            elif event.type in {"response.thinking.delta", "response.thinking.done"}:
+                feedback = event.delta if event.type.endswith(".delta") else event.text
+                if feedback and trace_callback is not None:
+                    trace_callback({"type": "thinking", "text": feedback, "round": 0})
+            elif event.type == "response.completed":
+                completed = True
+                if event.text:
+                    full_text = _prefer_longer_text(full_text, event.text)
+            elif event.type == "response.incomplete":
+                reason = event.incomplete_reason or "unknown_reason"
+                raise RuntimeError(f"llm-run response incomplete: {reason}")
+            elif event.type == "response.failed":
+                raise RuntimeError(event.error_message or "llm-run response failed.")
+            elif event.type == "error":
+                raise RuntimeError(event.error_message or "Unknown llm-run streaming error.")
+
+        if not completed:
+            raise RuntimeError("llm-run response stream ended before completion.")
+        if self._debug:
+            _debug_dump("llm_run.response", {"text": full_text})
+        return full_text
+
+    @staticmethod
+    def _available_tools(
+        *,
+        backend_tools: list[ProviderFunctionTool],
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+        allow_local_web_tools: bool,
+    ) -> list[ProviderFunctionTool]:
+        tools: list[ProviderFunctionTool] = []
+        if allow_local_web_tools:
+            tools.extend([WEB_SEARCH_TOOL, WEB_FETCH_TOOL])
+        if backend_tool_callback is not None:
+            tools.extend(backend_tools)
+        return tools
+
+    def _execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        backend_tools: list[ProviderFunctionTool],
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+        trace_callback: Callable[[dict[str, Any]], None] | None,
+    ) -> str:
+        name = str(tool_name or "").strip()
+        if trace_callback is not None:
+            trace_callback({"type": "tool_call", "tool_name": name, "arguments": arguments, "round": 0})
+        try:
+            if self._debug:
+                _debug_dump("tool.request", {"tool_name": name, "arguments": arguments})
+            if name == "web_search":
+                query = str(arguments.get("query") or "").strip()
+                max_results = _optional_int(arguments.get("max_results"))
+                result = format_web_search_result(self._web_tool_client.web_search(query, max_results))
+            elif name == "web_fetch":
+                url = str(arguments.get("url") or "").strip()
+                result = format_web_fetch_result(self._web_tool_client.web_fetch(url))
+            elif backend_tool_callback is not None and any(tool.name == name for tool in backend_tools):
+                result = backend_tool_callback(name, arguments)
+            else:
+                result = format_tool_error_result(name, f"Unknown or unavailable tool: {name}", status="unknown_tool")
+            if self._debug:
+                _debug_dump("tool.response", {"tool_name": name, "content": result})
+        except Exception as exc:
+            result = format_tool_error_result(name, exc)
+            if self._debug:
+                _debug_dump("tool.response.error", {"tool_name": name, "content": result})
+        if trace_callback is not None:
+            trace_callback({"type": "tool_result", "tool_name": name, "arguments": arguments, "result": result, "round": 0})
+        return result
+
+
+class ProviderChatClient:
+    def __init__(
+        self,
+        provider_config: ProviderConfig,
+        *,
+        openai_api_key: str = "",
+        debug: bool = False,
+        provider: LLMProvider | None = None,
+    ) -> None:
+        self._provider_config = provider_config
+        self._openai_api_key = str(openai_api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
+        self._debug = debug
+        self._provider = provider or build_provider(provider_config)
+        self._web_tool_client = FallbackWebToolClient(
+            FallbackWebToolConfig(request_timeout_seconds=min(30.0, _provider_request_timeout(provider_config)))
+        )
+
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        temperature: float | None,
+        gpu_affinity: str = "",
+        backend_tools: list[ProviderFunctionTool] | None = None,
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
+        allow_local_web_tools: bool = False,
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> str:
+        tools = self._available_tools(
+            backend_tools=backend_tools or [],
+            backend_tool_callback=backend_tool_callback,
+            allow_local_web_tools=allow_local_web_tools,
+        )
+        callback = None
+        if tools:
+            callback = lambda tool_name, arguments, _stop=None: self._execute_tool(
+                tool_name,
+                arguments,
+                backend_tools=backend_tools or [],
+                backend_tool_callback=backend_tool_callback,
+                trace_callback=trace_callback,
+            )
+        resolved_provider = resolve_provider_for_model(self._provider, model)
+        request = ProviderStreamRequest(
+            model=resolved_provider.model,
+            messages=list(messages),
+            latest_user_text=_latest_user_text(messages),
+            temperature=temperature,
+            gpu_affinity=gpu_affinity,
+            api_key=self._openai_api_key,
+            allow_web_tools=False,
+            backend_tools=tools,
+            backend_tool_callback=callback,
+        )
+        if self._debug:
+            _debug_dump(
+                "provider.request",
+                {
+                    "provider": self._provider_config.provider,
+                    "enabled_providers": list(self._provider_config.enabled_providers),
+                    "model": resolved_provider.qualified_model,
+                    "messages": messages,
+                    "tool_names": [tool.name for tool in tools],
+                },
+            )
+
+        full_text = ""
+        completed = False
+        for event in resolved_provider.provider.stream_response(request):
+            if event.type == "response.output_text.delta":
+                full_text += event.delta or ""
+            elif event.type == "response.output_text.done":
+                if event.text:
+                    full_text = event.text
+            elif event.type in {"response.thinking.delta", "response.thinking.done"}:
+                feedback = event.delta if event.type.endswith(".delta") else event.text
+                if feedback and trace_callback is not None:
+                    trace_callback({"type": "thinking", "text": feedback, "round": 0})
+            elif event.type == "response.completed":
+                completed = True
+                if event.text:
+                    full_text = _prefer_longer_text(full_text, event.text)
+            elif event.type == "response.incomplete":
+                reason = event.incomplete_reason or "unknown_reason"
+                raise RuntimeError(f"{self._provider_config.provider} response incomplete: {reason}")
+            elif event.type == "response.failed":
+                raise RuntimeError(event.error_message or f"{self._provider_config.provider} response failed.")
+            elif event.type == "error":
+                raise RuntimeError(event.error_message or f"Unknown {self._provider_config.provider} streaming error.")
+
+        if not completed:
+            raise RuntimeError(f"{self._provider_config.provider} response stream ended before completion.")
+        if self._debug:
+            _debug_dump("provider.response", {"text": full_text})
+        return full_text
+
+    @staticmethod
+    def _available_tools(
+        *,
+        backend_tools: list[ProviderFunctionTool],
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+        allow_local_web_tools: bool,
+    ) -> list[ProviderFunctionTool]:
+        tools: list[ProviderFunctionTool] = []
+        if allow_local_web_tools:
+            tools.extend([WEB_SEARCH_TOOL, WEB_FETCH_TOOL])
+        if backend_tool_callback is not None:
+            tools.extend(backend_tools)
+        return tools
+
+    def _execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        backend_tools: list[ProviderFunctionTool],
+        backend_tool_callback: Callable[[str, dict[str, Any]], str] | None,
+        trace_callback: Callable[[dict[str, Any]], None] | None,
+    ) -> str:
+        name = str(tool_name or "").strip()
+        if trace_callback is not None:
+            trace_callback({"type": "tool_call", "tool_name": name, "arguments": arguments, "round": 0})
+        try:
+            if self._debug:
+                _debug_dump("tool.request", {"tool_name": name, "arguments": arguments})
+            if name == "web_search":
+                query = str(arguments.get("query") or "").strip()
+                max_results = _optional_int(arguments.get("max_results"))
+                result = format_web_search_result(self._web_tool_client.web_search(query, max_results))
+            elif name == "web_fetch":
+                url = str(arguments.get("url") or "").strip()
+                result = format_web_fetch_result(self._web_tool_client.web_fetch(url))
+            elif backend_tool_callback is not None and any(tool.name == name for tool in backend_tools):
+                result = backend_tool_callback(name, arguments)
+            else:
+                result = format_tool_error_result(name, f"Unknown or unavailable tool: {name}", status="unknown_tool")
+            if self._debug:
+                _debug_dump("tool.response", {"tool_name": name, "content": result})
+        except Exception as exc:
+            result = format_tool_error_result(name, exc)
+            if self._debug:
+                _debug_dump("tool.response.error", {"tool_name": name, "content": result})
+        if trace_callback is not None:
+            trace_callback({"type": "tool_result", "tool_name": name, "arguments": arguments, "result": result, "round": 0})
+        return result
+
+
+AgentConnectorModelClient = OllamaChatClient | LLMRunChatClient | ProviderChatClient
+
+
 class AgentConnectorRuntime:
     def __init__(
         self,
         *,
         config: AgentConnectorConfig,
         store: AgentConnectorStore,
-        ollama: OllamaChatClient,
+        ollama: AgentConnectorModelClient,
         stop_event: threading.Event,
         login_filter: set[str] | None = None,
     ) -> None:
@@ -841,7 +1228,7 @@ class AgentWorker:
         *,
         agent: ConnectorAgentRecord,
         config: AgentConnectorConfig,
-        ollama: OllamaChatClient,
+        ollama: AgentConnectorModelClient,
         stop_event: threading.Event,
         manager: AgentConnectorRuntime | None = None,
         aggregate_heartbeat: bool = False,
@@ -856,6 +1243,7 @@ class AgentWorker:
         self._thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
         self._user_id: int | None = None
+        self._processed_response_request_ids: set[str] = set()
         self.error: BaseException | None = None
 
     @property
@@ -1008,7 +1396,8 @@ class AgentWorker:
             raw_decision = self._ollama.chat(
                 model=self.agent.model,
                 messages=decision_messages,
-                temperature=_agent_temperature(self.agent, self._config.ollama),
+                temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                gpu_affinity=self.agent.gpu_affinity,
             )
             decision = parse_raise_hand_decision(raw_decision, threshold=squelch)
         if not decision.speak:
@@ -1017,7 +1406,9 @@ class AgentWorker:
             return
         params: dict[str, object] = {
             "conversation_id": conversation_id,
-            "reason": decision.reason or f"score={decision.score:.2f} >= squelch={squelch:.2f}",
+            "reason": decision.reason or f"score={decision.score:.2f}, squelch={squelch:.2f}",
+            "score": decision.score,
+            "squelch": squelch,
         }
         cause_request_id = str(payload.get("cause_request_id") or "").strip()
         if cause_request_id:
@@ -1034,6 +1425,17 @@ class AgentWorker:
         if self._config.verbose:
             status = response_request.get("status") if isinstance(response_request, dict) else "unknown"
             self._log(f"raised hand, score={decision.score:.2f}, status={status}")
+        if isinstance(response_request, dict) and str(response_request.get("status") or "") == "accepted":
+            # Accepted hands should become real agent work immediately. The backend
+            # also emits agent.response_requested; _handle_response_requested dedupes
+            # that later event so this fast path cannot double-submit.
+            self._handle_response_requested(
+                connection,
+                {
+                    **payload,
+                    "response_request": response_request,
+                },
+            )
 
     def _handle_response_requested(self, connection: ExecutorJSONConnection, payload: dict[str, object]) -> None:
         response_request = _as_mapping(payload.get("response_request"))
@@ -1041,6 +1443,11 @@ class AgentWorker:
         conversation_id = _optional_int(response_request.get("conversation_id") or payload.get("conversation_id"))
         if not request_id or conversation_id is None:
             return
+        if request_id in self._processed_response_request_ids:
+            if self._config.verbose:
+                self._log(f"response request already processed: {request_id}")
+            return
+        self._processed_response_request_ids.add(request_id)
         backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(payload)]
         tool_suffix = f"; backend_tools={', '.join(backend_tool_names)}" if backend_tool_names else ""
         self._log(f"response requested: {request_id} in conversation {conversation_id}{tool_suffix}")
@@ -1075,25 +1482,35 @@ class AgentWorker:
             event_payload=payload,
             response_request=response_request,
         )
-        response_text = self._ollama.chat(
-            model=self.agent.model,
-            messages=response_messages,
-            temperature=_agent_temperature(self.agent, self._config.ollama),
-            backend_tools=_backend_tools_from_event_payload(payload),
-            backend_tool_callback=lambda tool_name, arguments: self._execute_backend_tool_request(
-                connection,
-                conversation_id=conversation_id,
-                tool_name=tool_name,
-                arguments=arguments,
-                request_message_id=_optional_int(response_request.get("cause_message_id")),
-            ),
-            allow_local_web_tools=True,
-            trace_callback=lambda event: self._submit_agent_response_trace(
+        try:
+            response_text = self._ollama.chat(
+                model=self.agent.model,
+                messages=response_messages,
+                temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                gpu_affinity=self.agent.gpu_affinity,
+                backend_tools=_backend_tools_from_event_payload(payload),
+                backend_tool_callback=lambda tool_name, arguments: self._execute_backend_tool_request(
+                    connection,
+                    conversation_id=conversation_id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    request_message_id=_optional_int(response_request.get("cause_message_id")),
+                ),
+                allow_local_web_tools=True,
+                trace_callback=lambda event: self._submit_agent_response_trace(
+                    connection,
+                    response_request_id=request_id,
+                    event=event,
+                ),
+            ).strip()
+        except Exception as exc:
+            self._submit_agent_response_failure(
                 connection,
                 response_request_id=request_id,
-                event=event,
-            ),
-        ).strip()
+                exc=exc,
+            )
+            self._log(f"submitted response failure: {request_id}: {exc}")
+            return
         if _is_connector_management_artifact(response_text):
             self._log(f"response request {request_id} produced stale management artifact; skipping submit")
             return
@@ -1111,6 +1528,28 @@ class AgentWorker:
             debug=self._config.debug,
         )
         self._log(f"submitted response: {request_id}")
+
+    def _submit_agent_response_failure(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        exc: BaseException,
+    ) -> None:
+        try:
+            _backend_request(
+                connection,
+                "agent.response.submit",
+                {
+                    "response_request_id": response_request_id,
+                    "text": _agent_response_failure_text(exc),
+                },
+                timeout=30.0,
+                debug=self._config.debug,
+            )
+        except Exception as submit_exc:
+            if self._config.verbose:
+                self._log(f"response failure submit skipped: {submit_exc}")
 
     def _submit_agent_response_trace(
         self,
@@ -1165,7 +1604,14 @@ class AgentWorker:
                 connection,
                 "agent.address",
                 address_params,
-                timeout=max(30.0, min(self._config.ollama.request_timeout_seconds, AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS) + 5.0),
+                timeout=max(
+                    30.0,
+                    min(
+                        _connector_model_settings(self._config).request_timeout_seconds,
+                        AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS,
+                    )
+                    + 5.0,
+                ),
                 debug=self._config.debug,
             )
             return str(result.get("result") or "")
@@ -1189,7 +1635,13 @@ class AgentWorker:
         tool_request_id = _optional_int(tool_request.get("id"))
         if tool_request_id is None:
             return format_tool_error_result(tool_name, "Backend did not return a tool request id.")
-        deadline = time.monotonic() + max(1.0, min(self._config.ollama.request_timeout_seconds, AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS))
+        deadline = time.monotonic() + max(
+            1.0,
+            min(
+                _connector_model_settings(self._config).request_timeout_seconds,
+                AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS,
+            ),
+        )
         last_status = str(tool_request.get("status") or "").strip()
         while time.monotonic() < deadline and not self._stop_event.is_set():
             refreshed_payload = _backend_request(
@@ -1272,7 +1724,8 @@ class AgentWorker:
                 event_payload=event_payload,
                 response_request=management_response_request,
             ),
-            temperature=_agent_temperature(self.agent, self._config.ollama),
+            temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+            gpu_affinity=self.agent.gpu_affinity,
         )
         command = parse_management_command(raw_command)
         if command.action == "none":
@@ -1307,10 +1760,49 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
 
     backend_payload = _as_mapping(payload.get("backend")) or _as_mapping(payload.get("server"))
     database_payload = _as_mapping(payload.get("database")) or _as_mapping(payload.get("db"))
-    ollama_payload = _as_mapping(payload.get("ollama")) or _as_mapping(payload.get("llm"))
+    provider_payload = _as_mapping(payload.get("provider"))
+    provider_defaults = backend_config.provider
+    openai_payload = _merge_mappings(_as_mapping(provider_payload.get("openai")), _as_mapping(payload.get("openai")))
+    ollama_payload = _merge_mappings(
+        _as_mapping(provider_payload.get("ollama")),
+        _as_mapping(payload.get("ollama")) or _as_mapping(payload.get("llm")),
+    )
+    external_payload = _merge_mappings(_as_mapping(provider_payload.get("external")), _as_mapping(payload.get("external")))
+    llm_run_payload = _merge_mappings(
+        _as_mapping(provider_payload.get("llm_run")) or _as_mapping(provider_payload.get("llm-run")),
+        _as_mapping(payload.get("llm_run")) or _as_mapping(payload.get("llm-run")),
+    )
+    vllm_payload = _merge_mappings(_as_mapping(provider_payload.get("vllm")), _as_mapping(payload.get("vllm")))
+    claude_payload = _merge_mappings(_as_mapping(provider_payload.get("claude")), _as_mapping(payload.get("claude")))
     connector_payload = _as_mapping(payload.get("connector")) or _as_mapping(payload.get("agent_connector"))
     runtime_payload = _as_mapping(payload.get("runtime"))
     agent_seeds = _parse_agent_seeds(payload.get("agents") or payload.get("seed_agents"))
+    model_provider = _normalize_model_provider(
+        connector_payload.get("model_provider")
+        or connector_payload.get("llm_provider")
+        or runtime_payload.get("model_provider")
+        or runtime_payload.get("llm_provider")
+        or payload.get("model_provider")
+        or payload.get("llm_provider")
+        or provider_payload.get("kind")
+        or _infer_model_provider_from_payloads(
+            openai=openai_payload,
+            ollama=ollama_payload,
+            external=external_payload,
+            llm_run=llm_run_payload,
+            vllm=vllm_payload,
+            claude=claude_payload,
+        )
+        or "ollama"
+    )
+    enabled_model_providers = _parse_enabled_model_providers(
+        payload.get("enabled_model_providers")
+        or payload.get("enabled_llm_providers")
+        or provider_payload.get("enabled_providers"),
+        _as_mapping(provider_payload.get("enabled")),
+        default_provider_name=model_provider,
+        explicit_enabled_section=isinstance(provider_payload.get("enabled"), dict),
+    )
     admin_agent_login = _as_text(
         connector_payload.get("admin_agent_login")
         or connector_payload.get("admin_agent")
@@ -1332,17 +1824,124 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
         or _as_path(payload.get("database_path"))
         or (get_app_paths().base_dir / DEFAULT_DATABASE_FILENAME)
     )
-    temperature = _optional_float(ollama_payload.get("temperature"))
+    common_max_tool_rounds = (
+        connector_payload.get("max_tool_rounds")
+        or runtime_payload.get("max_tool_rounds")
+        or payload.get("max_tool_rounds")
+    )
+    common_temperature = (
+        connector_payload.get("temperature")
+        or runtime_payload.get("temperature")
+        or payload.get("temperature")
+    )
+    llm_run_base_url = _as_text(llm_run_payload.get("base_url"), provider_defaults.llm_run.base_url or DEFAULT_LLM_RUN_BASE_URL)
+    llm_run_api_key = _as_text(llm_run_payload.get("api_key"), provider_defaults.llm_run.api_key)
+    llm_run_request_timeout_seconds = max(
+        1.0,
+        _as_float(llm_run_payload.get("request_timeout_seconds"), provider_defaults.llm_run.request_timeout_seconds),
+    )
+    llm_run_max_tool_rounds = max(
+        1,
+        _as_int(
+            llm_run_payload.get("max_tool_rounds") or common_max_tool_rounds,
+            provider_defaults.llm_run.max_tool_rounds,
+        ),
+    )
     config = AgentConnectorConfig(
         backend=ConnectorBackendSettings(
             host=_as_text(backend_payload.get("host"), backend_config.server.host or BACKEND_DEFAULT_HOST),
             port=_as_int(backend_payload.get("port"), backend_config.server.port or BACKEND_DEFAULT_PORT),
         ),
         database_path=database_path,
+        model_provider=model_provider,
+        enabled_model_providers=enabled_model_providers,
+        openai=OpenAIConnectorSettings(
+            api_key=_as_text(openai_payload.get("api_key"), ""),
+            request_timeout_seconds=max(1.0, _as_float(openai_payload.get("request_timeout_seconds"), 600.0)),
+            max_tool_rounds=max(1, _as_int(openai_payload.get("max_tool_rounds") or common_max_tool_rounds, AGENT_CONNECTOR_MAX_TOOL_ROUNDS)),
+            temperature=_optional_float(openai_payload.get("temperature") if "temperature" in openai_payload else common_temperature),
+        ),
         ollama=OllamaConnectorSettings(
-            base_url=_as_text(ollama_payload.get("base_url"), DEFAULT_OLLAMA_BASE_URL),
-            request_timeout_seconds=max(1.0, _as_float(ollama_payload.get("request_timeout_seconds"), 600.0)),
-            temperature=temperature,
+            base_url=_as_text(ollama_payload.get("base_url"), provider_defaults.ollama.base_url or DEFAULT_OLLAMA_BASE_URL),
+            api_key=_as_text(ollama_payload.get("api_key"), provider_defaults.ollama.api_key),
+            request_timeout_seconds=max(
+                1.0,
+                _as_float(ollama_payload.get("request_timeout_seconds"), provider_defaults.ollama.request_timeout_seconds),
+            ),
+            stream_idle_timeout_seconds=max(
+                1.0,
+                _as_float(
+                    ollama_payload.get("stream_idle_timeout_seconds"),
+                    provider_defaults.ollama.stream_idle_timeout_seconds,
+                ),
+            ),
+            max_tool_rounds=max(
+                1,
+                _as_int(
+                    ollama_payload.get("max_tool_rounds") or common_max_tool_rounds,
+                    provider_defaults.ollama.max_tool_rounds,
+                ),
+            ),
+            temperature=_optional_float(ollama_payload.get("temperature") if "temperature" in ollama_payload else common_temperature),
+        ),
+        external=ExternalConnectorSettings(
+            base_url=_as_text(external_payload.get("base_url"), provider_defaults.external.base_url or DEFAULT_EXTERNAL_BASE_URL),
+            api_key=_as_text(external_payload.get("api_key"), provider_defaults.external.api_key),
+            request_timeout_seconds=max(
+                1.0,
+                _as_float(external_payload.get("request_timeout_seconds"), provider_defaults.external.request_timeout_seconds),
+            ),
+            max_tool_rounds=max(
+                1,
+                _as_int(external_payload.get("max_tool_rounds") or common_max_tool_rounds, provider_defaults.external.max_tool_rounds),
+            ),
+            tool_format=_as_text(external_payload.get("tool_format"), provider_defaults.external.tool_format or "auto"),
+            temperature=_optional_float(external_payload.get("temperature") if "temperature" in external_payload else common_temperature),
+        ),
+        llm_run=LLMRunConnectorSettings(
+            base_url=llm_run_base_url,
+            api_key=llm_run_api_key,
+            request_timeout_seconds=llm_run_request_timeout_seconds,
+            max_tool_rounds=llm_run_max_tool_rounds,
+            temperature=_optional_float(llm_run_payload.get("temperature") if "temperature" in llm_run_payload else common_temperature),
+            backends=_parse_llm_run_backend_settings(
+                llm_run_payload,
+                default_base_url=llm_run_base_url,
+                default_api_key=llm_run_api_key,
+                default_request_timeout_seconds=llm_run_request_timeout_seconds,
+                default_max_tool_rounds=llm_run_max_tool_rounds,
+            ),
+        ),
+        vllm=VLLMConnectorSettings(
+            base_url=_as_text(vllm_payload.get("base_url"), provider_defaults.vllm.base_url or DEFAULT_VLLM_BASE_URL),
+            api_key=_as_text(vllm_payload.get("api_key"), provider_defaults.vllm.api_key),
+            request_timeout_seconds=max(
+                1.0,
+                _as_float(vllm_payload.get("request_timeout_seconds"), provider_defaults.vllm.request_timeout_seconds),
+            ),
+            max_tool_rounds=max(
+                1,
+                _as_int(vllm_payload.get("max_tool_rounds") or common_max_tool_rounds, provider_defaults.vllm.max_tool_rounds),
+            ),
+            tool_format=_as_text(vllm_payload.get("tool_format"), provider_defaults.vllm.tool_format or "auto"),
+            extra_body_json=_as_provider_json_text(
+                vllm_payload.get("extra_body_json") if "extra_body_json" in vllm_payload else vllm_payload.get("extra_body"),
+                default=provider_defaults.vllm.extra_body_json,
+            ),
+            temperature=_optional_float(vllm_payload.get("temperature") if "temperature" in vllm_payload else common_temperature),
+        ),
+        claude=ClaudeConnectorSettings(
+            api_key=_as_text(claude_payload.get("api_key"), provider_defaults.claude.api_key),
+            request_timeout_seconds=max(
+                1.0,
+                _as_float(claude_payload.get("request_timeout_seconds"), provider_defaults.claude.request_timeout_seconds),
+            ),
+            max_tool_rounds=max(
+                1,
+                _as_int(claude_payload.get("max_tool_rounds") or common_max_tool_rounds, provider_defaults.claude.max_tool_rounds),
+            ),
+            max_tokens=max(1024, _as_int(claude_payload.get("max_tokens"), provider_defaults.claude.max_tokens)),
+            temperature=_optional_float(claude_payload.get("temperature") if "temperature" in claude_payload else common_temperature),
         ),
         identity=ConnectorIdentitySettings(
             login_name=_as_text(connector_payload.get("login_name") or connector_payload.get("login"), ""),
@@ -1381,8 +1980,10 @@ def build_raise_hand_decision_messages(
         task=(
             "You are deciding whether to ask for permission to speak in this chat. "
             "Return exactly one JSON object with keys speak, score, and reason. "
-            "speak must be true only if your response would be clearly useful. "
-            "score is your response value from 0.0 to 1.0."
+            "speak must be true if you want to offer a useful response, even when "
+            "your score is below the squelch threshold. "
+            "score is your response value from 0.0 to 1.0; the backend uses it "
+            "to decide whether a raised hand can be auto-accepted."
         ),
     )
     messages = [{"role": "system", "content": system_prompt}]
@@ -1396,7 +1997,8 @@ def build_raise_hand_decision_messages(
                 f"Latest chat event role: {latest_role}\n"
                 f"Latest chat event text:\n{latest_text}\n\n"
                 f"Squelch threshold: {squelch:.2f}\n"
-                "Should you raise your hand to speak? Return JSON only."
+                "Should you raise your hand to speak? If you want to speak but your score is "
+                "below the threshold, still return speak=true with that lower score. Return JSON only."
             ),
         }
     )
@@ -1629,6 +2231,23 @@ def _format_agent_response_trace_event(event: dict[str, Any]) -> str:
     return ""
 
 
+def _agent_response_failure_text(exc: BaseException) -> str:
+    detail = str(exc or "").strip() or "Unknown response error."
+    lowered = detail.lower()
+    if "tool round" in lowered:
+        return (
+            "I could not complete that response because I hit the connector tool-round limit. "
+            "The agent is still connected. Try again with a narrower request or fewer tool-driven steps."
+        )
+    if "ollama request failed" in lowered or "ollama returned" in lowered:
+        return f"I could not complete that response because the local Ollama request failed: {detail}"
+    if "llm-run" in lowered or "llm_run" in lowered:
+        return f"I could not complete that response because the llm-run request failed: {detail}"
+    if "external provider" in lowered or "openai" in lowered or "anthropic" in lowered or "claude" in lowered or "vllm" in lowered:
+        return f"I could not complete that response because the model provider request failed: {detail}"
+    return f"I could not complete that response: {detail}"
+
+
 def _trace_json(value: object) -> str:
     try:
         text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
@@ -1801,9 +2420,9 @@ def build_management_command_messages(
         "Supported connector management actions are: "
         "none, create_agent, update_instructions, update_agent_settings, list_agents, verify_agent. "
         "create_agent accepts login_name, display_name, model, password_env or password, instructions, enabled, "
-        "temperature, max_context_messages, respond_to_agent_messages, owner_user_ids, "
+        "temperature, max_context_messages, respond_to_agent_messages, gpu_affinity, owner_user_ids, "
         "and modifier_user_ids. update_instructions accepts login_name and instructions. "
-        "update_agent_settings accepts login_name and agent flags such as respond_to_agent_messages. "
+        "update_agent_settings accepts login_name and agent flags such as respond_to_agent_messages or gpu_affinity. "
         "list_agents takes no required fields. verify_agent accepts login_name. "
         "If the request is ordinary conversation, return {\"action\":\"none\"}."
     )
@@ -2001,6 +2620,7 @@ def _contains_agent_word(text: str) -> bool:
 
 
 def parse_raise_hand_decision(text: str, *, threshold: float) -> RaiseHandDecision:
+    del threshold
     payload = _extract_first_json_object(text)
     if not isinstance(payload, dict):
         return RaiseHandDecision(speak=False, score=0.0, reason="")
@@ -2010,7 +2630,7 @@ def parse_raise_hand_decision(text: str, *, threshold: float) -> RaiseHandDecisi
     score = _clamp_float(payload.get("score", payload.get("value", score_default)), default=score_default)
     reason = _single_line(str(payload.get("reason") or payload.get("summary") or ""), limit=240)
     return RaiseHandDecision(
-        speak=bool(wants_to_speak and score >= _clamp_float(threshold, default=DEFAULT_AGENT_SQUELCH)),
+        speak=bool(wants_to_speak),
         score=score,
         reason=reason,
     )
@@ -2073,6 +2693,7 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
         modifier_user_ids=_parse_user_id_tuple(
             values.get("modifier_user_ids") or values.get("modifiers") or values.get("modify_user_ids")
         ),
+        gpu_affinity=_as_gpu_affinity(values.get("gpu_affinity") or values.get("gpu") or values.get("device")),
     )
 
 
@@ -2090,6 +2711,8 @@ def _management_command_host_payload(command: ManagementCommand) -> dict[str, ob
         arguments["password_env"] = command.password_env
     if command.model:
         arguments["model"] = command.model
+    if command.gpu_affinity:
+        arguments["gpu_affinity"] = command.gpu_affinity
     if command.instructions:
         arguments["instructions"] = command.instructions
     if command.action == "create_agent":
@@ -2478,6 +3101,7 @@ def _execute_create_agent_command(
         connector_admin=False,
         owner_user_ids=owner_user_ids,
         modifier_user_ids=command.modifier_user_ids,
+        gpu_affinity=command.gpu_affinity,
     )
     backend_result: BackendAgentProvisionResult | None = None
     if backend_agent_provisioner is not None:
@@ -2571,11 +3195,11 @@ def _execute_update_agent_settings_command(
             success=False,
             message=f"Connector agent {target_login!r} was not found.",
         )
-    if command.respond_to_agent_messages is None:
+    if command.respond_to_agent_messages is None and not command.gpu_affinity:
         return ManagementExecutionResult(
             handled=True,
             success=False,
-            message="I need an agent flag to update, such as respond_to_agent_messages.",
+            message="I need an agent flag to update, such as respond_to_agent_messages or gpu_affinity.",
         )
     if not _can_modify_connector_agent(
         acting_agent=acting_agent,
@@ -2594,13 +3218,19 @@ def _execute_update_agent_settings_command(
     updated = store.update_agent_flags(
         login_name=target.login_name,
         respond_to_agent_messages=command.respond_to_agent_messages,
+        gpu_affinity=command.gpu_affinity if command.gpu_affinity else None,
     )
+    changed_fields: list[str] = []
+    if command.respond_to_agent_messages is not None:
+        changed_fields.append(f"respond_to_agent_messages={str(updated.respond_to_agent_messages).lower()}")
+    if command.gpu_affinity:
+        changed_fields.append(f"gpu_affinity={updated.gpu_affinity or 'default'}")
     return ManagementExecutionResult(
         handled=True,
         success=True,
         message=(
             f"Updated settings for connector agent {updated.display_name} ({updated.login_name}): "
-            f"respond_to_agent_messages={str(updated.respond_to_agent_messages).lower()}."
+            f"{', '.join(changed_fields)}."
         ),
         affected_login_name=updated.login_name,
         updated_agent=updated,
@@ -2750,7 +3380,7 @@ def _format_agent_record_summary(agent: ConnectorAgentRecord) -> str:
     modifiers = ",".join(str(item) for item in agent.modifier_user_ids) or "none"
     return (
         f"id={agent.id} login={agent.login_name} display={agent.display_name!r} "
-        f"model={agent.model or 'unset'} status={'+'.join(flags)} "
+        f"model={agent.model or 'unset'} gpu_affinity={agent.gpu_affinity or 'default'} status={'+'.join(flags)} "
         f"credential={credential} owners={owners} modifiers={modifiers}"
     )
 
@@ -2763,6 +3393,7 @@ def _format_agent_record_details(agent: ConnectorAgentRecord) -> str:
             f"- {_format_agent_record_summary(agent)}",
             f"- instructions: {instructions}",
             f"- temperature: {temperature}",
+            f"- gpu_affinity: {agent.gpu_affinity or 'default'}",
             f"- max_context_messages: {agent.max_context_messages}",
             f"- respond_to_agent_messages: {str(agent.respond_to_agent_messages).lower()}",
             f"- connector_admin: {str(agent.connector_admin).lower()}",
@@ -2841,6 +3472,7 @@ def _parse_agent_seed(raw_agent: object, *, index: int) -> ConnectorAgentSeed:
         modifier_user_ids=_parse_user_id_tuple(
             payload.get("modifier_user_ids") or payload.get("modifiers") or payload.get("modify_user_ids")
         ),
+        gpu_affinity=_as_gpu_affinity(payload.get("gpu_affinity") or payload.get("gpu") or payload.get("device")),
     )
 
 
@@ -2994,10 +3626,15 @@ def _heartbeat_loop(
     debug: bool = False,
 ) -> None:
     while not stop_event.wait(heartbeat_interval_seconds):
+        if not bool(getattr(connection, "is_connected", True)):
+            return
         try:
             _backend_request(connection, "agent.heartbeat", {}, timeout=10.0, debug=debug)
-        except Exception:
-            return
+        except Exception as exc:
+            if stop_event.is_set() or not bool(getattr(connection, "is_connected", True)):
+                return
+            if debug:
+                _debug_dump("backend.heartbeat.error", {"method": "agent.heartbeat", "error": str(exc)})
 
 
 def _connector_heartbeat_loop(
@@ -3008,18 +3645,24 @@ def _connector_heartbeat_loop(
     debug: bool = False,
     agent_login_names_provider: Callable[[], list[str]] | None = None,
 ) -> None:
+    # Keep aggregate heartbeats independent from slower connector management
+    # RPCs. The heartbeat is the liveness source for hosted role-agent workers,
+    # so waiting behind a provisioning or roster-publish call can make agents
+    # age out while they are otherwise healthy.
+    del request_lock
     while not stop_event.wait(heartbeat_interval_seconds):
+        if not bool(getattr(connection, "is_connected", True)):
+            return
         params: dict[str, object] = {}
         if agent_login_names_provider is not None:
             params["agent_login_names"] = agent_login_names_provider()
         try:
-            if request_lock is None:
-                _backend_request(connection, "agent_connector.heartbeat", params, timeout=10.0, debug=debug)
-            else:
-                with request_lock:
-                    _backend_request(connection, "agent_connector.heartbeat", params, timeout=10.0, debug=debug)
-        except Exception:
-            return
+            _backend_request(connection, "agent_connector.heartbeat", params, timeout=10.0, debug=debug)
+        except Exception as exc:
+            if stop_event.is_set() or not bool(getattr(connection, "is_connected", True)):
+                return
+            if debug:
+                _debug_dump("backend.heartbeat.error", {"method": "agent_connector.heartbeat", "error": str(exc)})
 
 
 def _agent_system_prompt(
@@ -3204,8 +3847,248 @@ def _event_squelch(payload: dict[str, object]) -> float:
     return _clamp_float(speaking.get("squelch"), default=DEFAULT_AGENT_SQUELCH)
 
 
-def _agent_temperature(agent: ConnectorAgentRecord, settings: OllamaConnectorSettings) -> float | None:
+def _merge_mappings(*mappings: dict[str, object]) -> dict[str, object]:
+    merged: dict[str, object] = {}
+    for mapping in mappings:
+        if mapping:
+            merged.update(mapping)
+    return merged
+
+
+def _infer_model_provider_from_payloads(
+    *,
+    openai: dict[str, object],
+    ollama: dict[str, object],
+    external: dict[str, object],
+    llm_run: dict[str, object],
+    vllm: dict[str, object],
+    claude: dict[str, object],
+) -> ProviderKind | None:
+    for provider_name, provider_payload in (
+        ("openai", openai),
+        ("external", external),
+        ("llm_run", llm_run),
+        ("vllm", vllm),
+        ("claude", claude),
+        ("ollama", ollama),
+    ):
+        if provider_payload:
+            return provider_name
+    return None
+
+
+def _parse_enabled_model_providers(
+    raw_values: object,
+    enabled_payload: dict[str, object],
+    *,
+    default_provider_name: ProviderKind,
+    explicit_enabled_section: bool,
+) -> tuple[ProviderKind, ...]:
+    if explicit_enabled_section:
+        enabled: list[ProviderKind] = []
+        for provider_name in ("openai", "ollama", "external", "llm_run", "vllm", "claude"):
+            key = "llm-run" if provider_name == "llm_run" and "llm-run" in enabled_payload else provider_name
+            if _as_bool(enabled_payload.get(key), default=provider_name == default_provider_name):
+                enabled.append(provider_name)
+        return _normalize_enabled_model_providers(enabled, default_provider_name=default_provider_name)
+    return _normalize_enabled_model_providers(raw_values, default_provider_name=default_provider_name)
+
+
+def _as_provider_json_text(value: object, *, default: str = "") -> str:
+    if value is None:
+        return str(default or "")
+    if isinstance(value, dict):
+        return json.dumps(value, separators=(",", ":"), sort_keys=True)
+    return _as_text(value, str(default or ""))
+
+
+def _parse_llm_run_backend_settings(
+    payload: dict[str, object],
+    *,
+    default_base_url: str,
+    default_api_key: str,
+    default_request_timeout_seconds: float,
+    default_max_tool_rounds: int,
+) -> tuple[LLMRunBackendSettings, ...]:
+    raw_backends = payload.get("backends") or payload.get("servers") or payload.get("endpoints")
+    if isinstance(raw_backends, dict):
+        raw_items: list[tuple[str, object]] = [(str(key), value) for key, value in raw_backends.items()]
+    elif isinstance(raw_backends, list):
+        raw_items = [(str(index + 1), value) for index, value in enumerate(raw_backends)]
+    else:
+        raw_items = []
+    backends: list[LLMRunBackendSettings] = []
+    for index, (fallback_name, item) in enumerate(raw_items):
+        if isinstance(item, str):
+            item_payload: dict[str, object] = {"base_url": item, "name": fallback_name}
+        else:
+            item_payload = _as_mapping(item)
+            if "name" not in item_payload and not str(fallback_name).isdigit():
+                item_payload["name"] = fallback_name
+        base_url = _as_text(item_payload.get("base_url") or item_payload.get("url"), default_base_url)
+        if not base_url:
+            continue
+        backends.append(
+            LLMRunBackendSettings(
+                name=_as_text(item_payload.get("name") or item_payload.get("id"), f"llm_run_{index + 1}"),
+                base_url=base_url,
+                api_key=_as_text(item_payload.get("api_key"), default_api_key),
+                request_timeout_seconds=max(
+                    1.0,
+                    _as_float(item_payload.get("request_timeout_seconds"), default_request_timeout_seconds),
+                ),
+                max_tool_rounds=max(
+                    1,
+                    _as_int(item_payload.get("max_tool_rounds"), default_max_tool_rounds),
+                ),
+            )
+        )
+    return tuple(backends)
+
+
+def _connector_model_settings(
+    config: AgentConnectorConfig,
+) -> (
+    OpenAIConnectorSettings
+    | OllamaConnectorSettings
+    | ExternalConnectorSettings
+    | LLMRunConnectorSettings
+    | VLLMConnectorSettings
+    | ClaudeConnectorSettings
+):
+    provider_name = _normalize_model_provider(config.model_provider)
+    if provider_name == "openai":
+        return config.openai
+    if provider_name == "external":
+        return config.external
+    if provider_name == "llm_run":
+        return config.llm_run
+    if provider_name == "vllm":
+        return config.vllm
+    if provider_name == "claude":
+        return config.claude
+    return config.ollama
+
+
+def build_agent_connector_model_client(
+    config: AgentConnectorConfig,
+) -> AgentConnectorModelClient:
+    return ProviderChatClient(
+        _provider_config_from_connector_config(config),
+        openai_api_key=config.openai.api_key,
+        debug=config.debug,
+    )
+
+
+def _agent_temperature(
+    agent: ConnectorAgentRecord,
+    settings: (
+        OpenAIConnectorSettings
+        | OllamaConnectorSettings
+        | ExternalConnectorSettings
+        | LLMRunConnectorSettings
+        | VLLMConnectorSettings
+        | ClaudeConnectorSettings
+    ),
+) -> float | None:
     return agent.temperature if agent.temperature is not None else settings.temperature
+
+
+def _provider_config_from_connector_config(config: AgentConnectorConfig) -> ProviderConfig:
+    provider_name = _normalize_model_provider(config.model_provider)
+    enabled = _normalize_enabled_model_providers(config.enabled_model_providers, default_provider_name=provider_name)
+    return ProviderConfig(
+        provider=provider_name,
+        enabled_providers=enabled,
+        ollama_base_url=config.ollama.base_url,
+        ollama_api_key=config.ollama.api_key.strip() or None,
+        ollama_request_timeout_seconds=max(1.0, float(config.ollama.request_timeout_seconds)),
+        ollama_stream_idle_timeout_seconds=max(1.0, float(config.ollama.stream_idle_timeout_seconds)),
+        ollama_max_tool_rounds=max(1, int(config.ollama.max_tool_rounds)),
+        external_base_url=config.external.base_url,
+        external_api_key=config.external.api_key.strip() or None,
+        external_request_timeout_seconds=max(1.0, float(config.external.request_timeout_seconds)),
+        external_max_tool_rounds=max(1, int(config.external.max_tool_rounds)),
+        external_tool_format=str(config.external.tool_format or "auto").strip() or "auto",
+        llm_run_base_url=config.llm_run.base_url,
+        llm_run_api_key=config.llm_run.api_key.strip() or None,
+        llm_run_request_timeout_seconds=max(1.0, float(config.llm_run.request_timeout_seconds)),
+        llm_run_max_tool_rounds=max(1, int(config.llm_run.max_tool_rounds)),
+        llm_run_backends=tuple(
+            LLMRunProviderConfig(
+                base_url=backend.base_url,
+                api_key=backend.api_key.strip() or None,
+                request_timeout_seconds=max(1.0, float(backend.request_timeout_seconds)),
+                max_tool_rounds=max(1, int(backend.max_tool_rounds)),
+                name=backend.name,
+            )
+            for backend in config.llm_run.backends
+        ),
+        vllm_base_url=config.vllm.base_url,
+        vllm_api_key=config.vllm.api_key.strip() or None,
+        vllm_request_timeout_seconds=max(1.0, float(config.vllm.request_timeout_seconds)),
+        vllm_max_tool_rounds=max(1, int(config.vllm.max_tool_rounds)),
+        vllm_tool_format=str(config.vllm.tool_format or "auto").strip() or "auto",
+        vllm_extra_body_json=str(config.vllm.extra_body_json or "").strip(),
+        claude_api_key=config.claude.api_key.strip() or None,
+        claude_request_timeout_seconds=max(1.0, float(config.claude.request_timeout_seconds)),
+        claude_max_tool_rounds=max(1, int(config.claude.max_tool_rounds)),
+        claude_max_tokens=max(1024, int(config.claude.max_tokens)),
+    )
+
+
+def _provider_request_timeout(provider_config: ProviderConfig) -> float:
+    provider_name = _normalize_model_provider(provider_config.provider)
+    if provider_name == "ollama":
+        return max(1.0, float(provider_config.ollama_request_timeout_seconds))
+    if provider_name == "external":
+        return max(1.0, float(provider_config.external_request_timeout_seconds))
+    if provider_name == "llm_run":
+        return max(1.0, float(provider_config.llm_run_request_timeout_seconds))
+    if provider_name == "vllm":
+        return max(1.0, float(provider_config.vllm_request_timeout_seconds))
+    if provider_name == "claude":
+        return max(1.0, float(provider_config.claude_request_timeout_seconds))
+    return 600.0
+
+
+def _latest_user_text(messages: list[dict[str, str]]) -> str:
+    for message in reversed(messages):
+        if str(message.get("role") or "").strip().lower() == "user":
+            return str(message.get("content") or "")
+    return str(messages[-1].get("content") or "") if messages else ""
+
+
+def _prefer_longer_text(current_text: str, candidate_text: str) -> str:
+    current = current_text or ""
+    candidate = candidate_text or ""
+    return candidate if len(candidate) >= len(current) else current
+
+
+def _normalize_model_provider(value: object) -> ProviderKind:
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    return normalized if normalized in {"openai", "ollama", "external", "llm_run", "vllm", "claude"} else "ollama"
+
+
+def _normalize_enabled_model_providers(
+    values: object,
+    *,
+    default_provider_name: ProviderKind,
+) -> tuple[ProviderKind, ...]:
+    if isinstance(values, str):
+        raw_values: list[object] = [part.strip() for part in values.replace(";", ",").split(",")]
+    elif isinstance(values, (list, tuple, set)):
+        raw_values = list(values)
+    else:
+        raw_values = []
+    ordered: list[ProviderKind] = []
+    for item in raw_values:
+        normalized = _normalize_model_provider(item)
+        if normalized not in ordered:
+            ordered.append(normalized)
+    if default_provider_name not in ordered:
+        ordered.insert(0, default_provider_name)
+    return tuple(ordered or [default_provider_name])
 
 
 def _as_event_payload(value: object) -> dict[str, object]:
@@ -3222,6 +4105,22 @@ def _optional_float(value: object) -> float | None:
         return float(text)
     except ValueError:
         return None
+
+
+def _as_gpu_affinity(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if lowered in {"none", "null", "auto", "default"}:
+        return ""
+    if lowered.isdigit():
+        return f"cuda:{lowered}"
+    if lowered.startswith("gpu") and lowered.removeprefix("gpu").isdigit():
+        return f"cuda:{lowered.removeprefix('gpu')}"
+    if lowered.startswith("cuda") and lowered.removeprefix("cuda").isdigit():
+        return f"cuda:{lowered.removeprefix('cuda')}"
+    return text
 
 
 def _optional_int(value: object) -> int | None:
@@ -3465,6 +4364,7 @@ def _cli_seed(args: argparse.Namespace) -> ConnectorAgentSeed | None:
             bool(args.respond_to_agent_messages),
             bool(args.owner_user_id),
             bool(args.modifier_user_id),
+            str(args.gpu_affinity or "").strip(),
             int(args.max_context_messages or DEFAULT_AGENT_MAX_CONTEXT_MESSAGES) != DEFAULT_AGENT_MAX_CONTEXT_MESSAGES,
         ]
     )
@@ -3486,17 +4386,32 @@ def _cli_seed(args: argparse.Namespace) -> ConnectorAgentSeed | None:
         connector_admin=bool(args.connector_admin),
         owner_user_ids=_parse_user_id_tuple(args.owner_user_id),
         modifier_user_ids=_parse_user_id_tuple(args.modifier_user_id),
+        gpu_affinity=_as_gpu_affinity(args.gpu_affinity),
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     _configure_line_buffered_stdio()
-    parser = argparse.ArgumentParser(description="Run out-of-process Ollama-backed role=agent connectors.")
+    parser = argparse.ArgumentParser(description="Run out-of-process role=agent connectors.")
     parser.add_argument("--config", type=Path, default=None, help="YAML config path for the agent connector")
     parser.add_argument("--db", "--database", dest="database_path", type=Path, default=None, help="Connector SQLite DB")
     parser.add_argument("--host", default=None, help="Backend host override")
     parser.add_argument("--port", type=int, default=None, help="Backend port override")
+    parser.add_argument(
+        "--llm-provider",
+        choices=("openai", "ollama", "external", "llm_run", "llm-run", "vllm", "claude"),
+        default=None,
+        help="Model provider for connector agents",
+    )
+    parser.add_argument("--openai-api-key", default=None, help="Optional OpenAI API key for connector agents")
     parser.add_argument("--ollama-base-url", default=None, help="Ollama base URL override")
+    parser.add_argument("--external-base-url", default=None, help="External provider base URL override")
+    parser.add_argument("--external-api-key", default=None, help="Optional external provider bearer token")
+    parser.add_argument("--llm-run-base-url", default=None, help="llm-run base URL override")
+    parser.add_argument("--llm-run-api-key", default=None, help="Optional llm-run bearer token")
+    parser.add_argument("--vllm-base-url", default=None, help="vLLM OpenAI-compatible base URL override")
+    parser.add_argument("--vllm-api-key", default=None, help="Optional vLLM bearer token")
+    parser.add_argument("--claude-api-key", default=None, help="Optional Anthropic API key for Claude")
     parser.add_argument("--connector-login", default="", help="Backend role=agent_connector login")
     parser.add_argument("--connector-password", default="", help="Password for --connector-login")
     parser.add_argument(
@@ -3506,14 +4421,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--connector-name", default="", help="Connector display name shown to the backend")
     parser.add_argument("--verbose", action="store_true", help="Print connector events and decisions")
-    parser.add_argument("--debug", action="store_true", help="Dump full backend and Ollama request/response JSON")
+    parser.add_argument("--debug", action="store_true", help="Dump full backend and model-provider request/response JSON")
     parser.add_argument("--login", default="", help="Seed/filter a single role=agent login")
     parser.add_argument("--password", default="", help="Password for --login when seeding from CLI")
     parser.add_argument("--password-env", default="", help="Environment variable containing the password for --login")
     parser.add_argument("--name", default="", help="Display name for --login when seeding from CLI")
-    parser.add_argument("--model", default="", help="Ollama model for --login when seeding from CLI")
+    parser.add_argument("--model", default="", help="Model for --login when seeding from CLI")
     parser.add_argument("--instructions", default="", help="Instructions for --login when seeding from CLI")
     parser.add_argument("--temperature", default="", help="Temperature for --login when seeding from CLI")
+    parser.add_argument("--gpu-affinity", default="", help="GPU/device affinity for --login when using llm-run")
     parser.add_argument("--max-context-messages", type=int, default=DEFAULT_AGENT_MAX_CONTEXT_MESSAGES)
     parser.add_argument("--respond-to-agent-messages", action="store_true")
     parser.add_argument("--connector-admin", action="store_true", help="Use --login as this connector's admin-agent")
@@ -3536,8 +4452,55 @@ def main(argv: list[str] | None = None) -> int:
         config.backend.port = int(args.port)
     if args.database_path is not None:
         config.database_path = args.database_path.expanduser()
+    if args.llm_provider:
+        config.model_provider = _normalize_model_provider(args.llm_provider)
+        config.enabled_model_providers = _normalize_enabled_model_providers(
+            config.enabled_model_providers,
+            default_provider_name=config.model_provider,
+        )
+    if args.openai_api_key is not None:
+        config.openai.api_key = str(args.openai_api_key or "")
     if args.ollama_base_url:
         config.ollama.base_url = str(args.ollama_base_url)
+        if not args.llm_provider:
+            config.model_provider = "ollama"
+            config.enabled_model_providers = _normalize_enabled_model_providers(
+                config.enabled_model_providers,
+                default_provider_name=config.model_provider,
+            )
+    if args.external_base_url:
+        config.external.base_url = str(args.external_base_url)
+        if not args.llm_provider:
+            config.model_provider = "external"
+            config.enabled_model_providers = _normalize_enabled_model_providers(
+                config.enabled_model_providers,
+                default_provider_name=config.model_provider,
+            )
+    if args.external_api_key is not None:
+        config.external.api_key = str(args.external_api_key or "")
+    if args.llm_run_base_url:
+        config.llm_run.base_url = str(args.llm_run_base_url)
+        config.llm_run.backends = ()
+        if not args.llm_provider:
+            config.model_provider = "llm_run"
+            config.enabled_model_providers = _normalize_enabled_model_providers(
+                config.enabled_model_providers,
+                default_provider_name=config.model_provider,
+            )
+    if args.llm_run_api_key is not None:
+        config.llm_run.api_key = str(args.llm_run_api_key or "")
+    if args.vllm_base_url:
+        config.vllm.base_url = str(args.vllm_base_url)
+        if not args.llm_provider:
+            config.model_provider = "vllm"
+            config.enabled_model_providers = _normalize_enabled_model_providers(
+                config.enabled_model_providers,
+                default_provider_name=config.model_provider,
+            )
+    if args.vllm_api_key is not None:
+        config.vllm.api_key = str(args.vllm_api_key or "")
+    if args.claude_api_key is not None:
+        config.claude.api_key = str(args.claude_api_key or "")
     if args.connector_login:
         config.identity = ConnectorIdentitySettings(
             login_name=str(args.connector_login).strip(),
@@ -3584,11 +4547,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     stop_event = threading.Event()
-    ollama = OllamaChatClient(config.ollama, debug=config.debug)
+    model_client = build_agent_connector_model_client(config)
     runtime = AgentConnectorRuntime(
         config=config,
         store=store,
-        ollama=ollama,
+        ollama=model_client,
         stop_event=stop_event,
         login_filter=login_filter,
     )

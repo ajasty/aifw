@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from html import escape
 
 from lib.workspace_defaults import PROFILE_TO_REASONING_EFFORT, ollama_model_supports_thinking
-from backend.llm_backends.routing_provider import split_model_reference
+from llm_backends.routing_provider import split_model_reference
 from backend.models.agent import Agent
 from backend.models.agent_instance import AgentInstance
 from backend.models.category_settings import CategorySettings
@@ -602,6 +602,25 @@ class RemoteChatSessionService:
         )
         return conversation_summary_from_dict(dict(payload["summary"]))
 
+    def update_conversation_summary(
+        self,
+        conversation_id: int,
+        *,
+        summary_id: int,
+        summary_markdown: str,
+        manual_append_markdown: str,
+    ) -> ConversationSummary:
+        payload = self._connection.request(
+            "chat.update_summary",
+            {
+                "conversation_id": conversation_id,
+                "summary_id": summary_id,
+                "summary_markdown": summary_markdown,
+                "manual_append_markdown": manual_append_markdown,
+            },
+        )
+        return conversation_summary_from_dict(dict(payload["summary"]))
+
     def stop_stream(self, *, stream_id: str | None = None, conversation_id: int | None = None) -> list[str]:
         payload = self._connection.request(
             "chat.stop",
@@ -731,12 +750,16 @@ class RemoteConversationService:
 
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
-        latest_assistant_id: int | None = None
+        latest_response_id: int | None = None
+        latest_response_request_id = ""
         for message in reversed(messages):
-            if str(message.role or "").strip() == "assistant":
-                latest_assistant_id = int(message.id)
+            role = str(message.role or "").strip()
+            if role in {"assistant", "agent"}:
+                latest_response_id = int(message.id)
+                structured = dict(message.content_structured_json or {})
+                latest_response_request_id = str(structured.get("response_request_id") or "").strip()
                 break
-        if latest_assistant_id is None:
+        if latest_response_id is None:
             return set()
 
         visible_ids: set[int] = set()
@@ -745,7 +768,12 @@ class RemoteConversationService:
                 continue
             structured = dict(message.content_structured_json or {})
             assistant_message_id = RemoteConversationService._safe_int(structured.get("assistant_message_id"))
-            if assistant_message_id == latest_assistant_id or int(message.id) > latest_assistant_id:
+            response_request_id = str(structured.get("response_request_id") or "").strip()
+            if (
+                assistant_message_id == latest_response_id
+                or bool(latest_response_request_id and response_request_id == latest_response_request_id)
+                or int(message.id) > latest_response_id
+            ):
                 visible_ids.add(int(message.id))
         return visible_ids
 

@@ -148,7 +148,13 @@ messages for these requests, then submits the answer through
 Role-agent connectors may stream diagnostic thinking/tool trace back with
 `agent.response.thinking`. The backend persists those records as `role = "tool"`
 messages with `content_structured_json.kind = "thinking_feedback"` linked to the
-response request.
+response request and includes the serialized tool message in the
+`conversation.changed` event so UIs can update directly.
+
+For unsolicited room turns, connectors should call `agent.raise_hand` whenever
+the agent wants to speak. The connector should include its estimated `score` and
+the current room `squelch`; below-threshold hands are moderated instead of being
+discarded.
 
 ## Connector Responsibilities
 

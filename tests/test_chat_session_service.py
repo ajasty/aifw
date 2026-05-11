@@ -5,8 +5,24 @@ import unittest
 from pathlib import Path
 
 from backend.container import build_backend_services
+from llm_backends.base import ProviderCapabilities
 from backend.services.chat_session_service import ChatSessionService
 from backend.services.workspace_access import TOP_PROJECT_NAME
+
+
+class _LLMRunThreadProvider:
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            provider_name="llm_run",
+            supports_remote_threads=True,
+            supports_response_retrieval=True,
+            supports_usage_metrics=True,
+            supports_reasoning_effort=True,
+            supports_web_search=False,
+        )
+
+    def list_models(self) -> list[str]:
+        return ["example"]
 
 
 class ChatSessionServiceTests(unittest.TestCase):
@@ -62,6 +78,43 @@ class ChatSessionServiceTests(unittest.TestCase):
             )
 
             self.assertEqual(message.content_markdown, "I can't find & fix")
+
+    def test_llm_run_response_id_is_stored_and_reused_for_remote_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            provider = _LLMRunThreadProvider()
+            backend.llm_provider = provider
+            backend.chat_session_service._llm_provider = provider
+            backend.conversation_service._llm_provider = provider
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="kernel",
+            )
+            agent = backend.agent_service.ensure_default_agent()
+            backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[agent.id],
+                active_agent_id=agent.id,
+            )
+            prepared = backend.chat_session_service.prepare_send(conversation.id, "Start the thread.")
+
+            backend.chat_session_service.complete_assistant_message(
+                conversation.id,
+                prepared.active_agent_instance.id,
+                prepared.assistant_message.id,
+                "Started.",
+                remote_response_id="resp_1",
+                provider_name="llm_run",
+            )
+            stored_instance = backend.agent_instance_repository.get(prepared.active_agent_instance.id)
+            self.assertIsNotNone(stored_instance)
+            self.assertEqual(stored_instance.openai_response_id, "llm_run:resp_1")
+
+            next_prepared = backend.chat_session_service.prepare_send(conversation.id, "Continue.")
+
+            self.assertEqual(next_prepared.previous_response_id, "resp_1")
 
     def test_update_summary_settings_persists_auto_compress_config(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -490,6 +543,46 @@ class ChatSessionServiceTests(unittest.TestCase):
                 manual_append_markdown="   ",
             )
             self.assertEqual(cleared.manual_append_markdown, "")
+
+    def test_update_conversation_summary_edits_generated_and_appendix_text(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="firewall",
+            )
+            summary = backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Original summary.",
+                manual_append_markdown="Original appendix.",
+                through_message_id=42,
+                created_by_agent_id=None,
+                created_by_agent_name="summarizer",
+            )
+
+            updated = backend.chat_session_service.update_conversation_summary(
+                conversation.id,
+                summary_id=summary.id,
+                summary_markdown="  Edited generated summary.  ",
+                manual_append_markdown="  Edited manual appendix.  ",
+            )
+
+            self.assertEqual(updated.id, summary.id)
+            self.assertEqual(updated.summary_markdown, "Edited generated summary.")
+            self.assertEqual(updated.manual_append_markdown, "Edited manual appendix.")
+            self.assertEqual(updated.through_message_id, 42)
+            self.assertIsNone(updated.error_text)
+            self.assertEqual(backend.conversation_summary_repository.get_latest(conversation.id), updated)
+
+            with self.assertRaisesRegex(ValueError, "cannot be empty"):
+                backend.chat_session_service.update_conversation_summary(
+                    conversation.id,
+                    summary_id=summary.id,
+                    summary_markdown=" ",
+                    manual_append_markdown=" ",
+                )
 
     def test_prepare_conversation_summary_uses_summarizer_agent_without_visible_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

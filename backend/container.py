@@ -29,8 +29,8 @@ from backend.services.chat_session_service import ChatSessionService
 from backend.services.conversation_service import ConversationService
 from backend.services.tool_request_service import ToolRequestService
 from backend.services.workspace_service import WorkspaceService
-from backend.llm_backends.base import LLMProvider
-from backend.llm_backends.factory import ProviderConfig, build_provider
+from llm_backends.base import LLMProvider
+from llm_backends.factory import ProviderConfig, build_provider
 
 from .shared_settings import BackendSettingsService
 

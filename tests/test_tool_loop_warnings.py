@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from backend.llm_backends.tool_loop_warnings import ToolLoopTrace, ToolLoopWarningState, traces_from_function_tool_calls
+from llm_backends.tool_loop_warnings import ToolLoopTrace, ToolLoopWarningState, traces_from_function_tool_calls
 
 
 class ToolLoopWarningTests(unittest.TestCase):

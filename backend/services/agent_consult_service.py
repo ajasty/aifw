@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from lib.workspace_defaults import ollama_reasoning_requests_thinking
 from backend.shared_settings import BackendSettingsService
-from backend.llm_backends.base import LLMProvider, LLMProviderError, ProviderStreamRequest
-from backend.llm_backends.routing_provider import resolve_provider_for_model
+from llm_backends.base import LLMProvider, LLMProviderError, ProviderStreamRequest
+from llm_backends.routing_provider import resolve_provider_for_model
 from backend.models.agent import Agent
 from backend.models.agent_instance import AgentInstance
 from backend.models.message import Message

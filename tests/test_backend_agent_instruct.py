@@ -7,7 +7,7 @@ from pathlib import Path
 
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
-from backend.llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
+from llm_backends.base import ProviderCapabilities, ProviderResponse, ProviderStreamEvent, ProviderStreamRequest
 
 
 class _StubProvider:
@@ -96,7 +96,7 @@ class BackendAgentInstructTests(unittest.TestCase):
     def test_backend_tools_include_agent_instruct_for_other_participants(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
-            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
             default_agent = backend.agent_service.ensure_default_agent()
             qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
@@ -127,7 +127,7 @@ class BackendAgentInstructTests(unittest.TestCase):
             backend.chat_session_service._llm_provider = stub_provider
             backend.conversation_service._llm_provider = stub_provider
 
-            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
             _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
             default_agent = backend.agent_service.ensure_default_agent()
             qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
@@ -540,6 +540,41 @@ class BackendAgentInstructTests(unittest.TestCase):
             assert updated is not None
             self.assertEqual(updated.summary_markdown, "Original hidden summary.")
             self.assertEqual(updated.manual_append_markdown, "Manual hidden appendix.")
+
+    def test_update_conversation_summary_rpc_edits_generated_summary_and_appendix(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+
+            project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(root_node.id, title="firewall")
+            summary = backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="Original hidden summary.",
+                manual_append_markdown="Original hidden appendix.",
+                through_message_id=7,
+                created_by_agent_id=None,
+                created_by_agent_name="summarizer",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            result = server._chat_update_summary(
+                {
+                    "conversation_id": conversation.id,
+                    "summary_id": summary.id,
+                    "summary_markdown": "Edited hidden summary.",
+                    "manual_append_markdown": "Edited hidden appendix.",
+                }
+            )
+
+            self.assertEqual(result["summary"]["id"], summary.id)
+            self.assertEqual(result["summary"]["summary_markdown"], "Edited hidden summary.")
+            self.assertEqual(result["summary"]["manual_append_markdown"], "Edited hidden appendix.")
+            self.assertEqual(result["summary"]["through_message_id"], 7)
+            updated = backend.conversation_summary_repository.get_latest(conversation.id)
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated.summary_markdown, "Edited hidden summary.")
+            self.assertEqual(updated.manual_append_markdown, "Edited hidden appendix.")
 
 
 def _wait_for_server_streams(server: WorkspaceJSONServer, *, timeout: float = 1.0) -> None:

@@ -10,8 +10,8 @@ import urllib.error
 import urllib.request
 
 from backend.logging_utils import get_backend_logger, log_web_request
-from backend.llm_backends.base import LLMProviderError
-from backend.llm_backends.ollama_web_tools import (
+from llm_backends.base import LLMProviderError
+from llm_backends.ollama_web_tools import (
     DEFAULT_FETCH_USER_AGENT,
     FallbackWebToolClient,
     FallbackWebToolConfig,

@@ -78,6 +78,50 @@ class RemoteChatSessionServiceTests(unittest.TestCase):
         assert isinstance(result, Message)
         self.assertEqual(result.content_markdown, "hello invited bots")
 
+    def test_update_conversation_summary_sends_generated_and_appendix_text(self) -> None:
+        connection = _FakeConnection(
+            {
+                "summary": {
+                    "id": 9,
+                    "conversation_id": 10,
+                    "summary_markdown": "Edited generated summary.",
+                    "manual_append_markdown": "Edited appendix.",
+                    "through_message_id": 42,
+                    "created_by_agent_id": None,
+                    "created_by_agent_name": "summarizer",
+                    "status": "complete",
+                    "error_text": None,
+                    "created_at": "",
+                    "updated_at": "",
+                }
+            }
+        )
+        service = RemoteChatSessionService(connection)
+
+        result = service.update_conversation_summary(
+            10,
+            summary_id=9,
+            summary_markdown="Edited generated summary.",
+            manual_append_markdown="Edited appendix.",
+        )
+
+        self.assertEqual(result.summary_markdown, "Edited generated summary.")
+        self.assertEqual(result.manual_append_markdown, "Edited appendix.")
+        self.assertEqual(
+            connection.requests,
+            [
+                (
+                    "chat.update_summary",
+                    {
+                        "conversation_id": 10,
+                        "summary_id": 9,
+                        "summary_markdown": "Edited generated summary.",
+                        "manual_append_markdown": "Edited appendix.",
+                    },
+                )
+            ],
+        )
+
 
 class RemoteConversationServiceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -100,6 +144,32 @@ class RemoteConversationServiceTests(unittest.TestCase):
         visible_ids = self.service.latest_iteration_tool_message_ids(messages)
 
         self.assertEqual(visible_ids, {4})
+
+    def test_latest_iteration_tool_message_ids_matches_agent_response_request_trace(self) -> None:
+        messages = [
+            Message(id=1, conversation_id=1, role="user", content_markdown="question"),
+            Message(
+                id=2,
+                conversation_id=1,
+                role="tool",
+                content_markdown="connector trace",
+                content_structured_json={
+                    "kind": "thinking_feedback",
+                    "response_request_id": "agentreq_123",
+                },
+            ),
+            Message(
+                id=3,
+                conversation_id=1,
+                role="agent",
+                content_markdown="agent answer",
+                content_structured_json={"response_request_id": "agentreq_123"},
+            ),
+        ]
+
+        visible_ids = self.service.latest_iteration_tool_message_ids(messages)
+
+        self.assertEqual(visible_ids, {2})
 
     def test_build_message_payload_includes_visual_and_display_roles(self) -> None:
         message = Message(

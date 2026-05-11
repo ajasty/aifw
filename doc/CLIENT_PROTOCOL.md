@@ -155,7 +155,9 @@ The backend can now run against either:
 - `openai`
 - `ollama`
 - `external`
+- `llm_run`
 - `vllm`
+- `claude`
 
 Provider selection is done at backend startup, not per request.
 
@@ -1023,6 +1025,8 @@ Notes:
   to the generated `summary_markdown` when building prompts
 - refreshing a summary with `chat.generate_summary` replaces `summary_markdown`
   but preserves `manual_append_markdown`
+- both `summary_markdown` and `manual_append_markdown` may be edited with
+  `chat.update_summary`
 - the backend sends the latest complete summary plus messages newer than
   `through_message_id` when constructing future model prompts
 - summary-backed prompts do not continue OpenAI remote response threads, so the
@@ -1920,15 +1924,20 @@ Params:
 {
   "conversation_id": 100,
   "reason": "I can answer this.",
+  "score": 0.7,
+  "squelch": 0.5,
   "cause_message_id": 240,
   "cause_request_id": null
 }
 ```
 
-If the agent already has speaking permission in the conversation, the response
-request is created with `status = "accepted"` and the backend immediately sends
-`agent.response_requested` back to that agent. Otherwise the request remains
-pending for moderation.
+If the agent already has speaking permission in the conversation and the
+optional `score` is greater than or equal to the conversation `squelch`, the
+response request is created with `status = "accepted"` and the backend
+immediately sends `agent.response_requested` back to that agent. If `score` is
+below `squelch`, or the agent does not have speaking permission, the request
+remains pending for moderation. Omitting `score` preserves the older behavior:
+speaking permission alone can auto-accept the hand.
 
 Result:
 
@@ -1961,7 +1970,8 @@ Result:
 The backend persists the trace as a `role = "tool"` message with
 `content_structured_json.kind = "thinking_feedback"` and
 `response_request_id` set to the linked request. It also broadcasts
-`conversation.changed` with `reason = "thinking_feedback"`.
+`conversation.changed` with `reason = "thinking_feedback"` and the serialized
+tool `message`.
 
 ### `agent.response.submit`
 
@@ -3664,6 +3674,46 @@ Successful command result:
 Invite command failures are normal request errors, so only the requesting client
 receives them.
 
+Protocol version 23 also accepts:
+
+```text
+!remove <botname>
+```
+
+The backend resolves `<botname>` against role=`agent` accounts currently in the
+conversation by login or display name, including persisted memberships for bots
+that are offline. The command removes the conversation membership, unsubscribes
+the bot account, cancels pending raise-hands for that bot, and does not persist
+the command text as a public chat message.
+
+Successful command result:
+
+```json
+{
+  "command": "remove",
+  "conversation_id": 100,
+  "node_id": 25,
+  "target_user_id": 12,
+  "target_login_name": "helper",
+  "target_display_name": "Helper",
+  "membership": {
+    "conversation_id": 100,
+    "node_id": 25,
+    "target_user_id": 12,
+    "can_hear": false,
+    "can_speak": false,
+    "squelch": 0.5
+  },
+  "subscription": null,
+  "subscribed": false,
+  "removed": true,
+  "message": "Removed Helper."
+}
+```
+
+Remove command failures are normal request errors, so only the requesting client
+receives them.
+
 Protocol version 22 adds a private inline command:
 
 ```text
@@ -3816,6 +3866,38 @@ Broadcasts:
 - `conversation.changed` with `reason = "summary_started"`
 - `conversation.changed` with `reason = "summary_updated"` when the summary is stored
 - `conversation.changed` with `reason = "summary_failed"` if generation fails
+
+### `chat.update_summary`
+
+Edits both text fields for an existing hidden conversation-level summary. This
+preserves the summary row's `through_message_id`, so future prompt compaction
+uses the edited generated summary plus the edited manual appendix for the same
+summarized snapshot. At least one of the generated summary or manual appendix
+must be non-empty.
+
+Params:
+
+```json
+{
+  "conversation_id": 100,
+  "summary_id": 9,
+  "summary_markdown": "Edited generated summary.",
+  "manual_append_markdown": "Edited manual appendix."
+}
+```
+
+Result:
+
+```json
+{
+  "summary": ConversationSummary
+}
+```
+
+Broadcasts:
+
+- `conversation.changed` with `reason = "summary_updated"` and
+  `source = "manual_edit"`
 
 ### `chat.update_summary_append`
 
@@ -4290,7 +4372,8 @@ Typical payload:
 ### `chat.message`
 
 Delivered to registered role=`agent` sessions when a message is appended to a
-conversation the agent is allowed to hear. Normal users should use
+conversation the agent is subscribed to or explicitly attending through
+`agent_conversation_membership.can_hear = true`. Normal users should use
 `conversation.changed` plus `conversation.get_snapshot`; `chat.message` is the
 connector-agent event that drives unsolicited raise-hand decisions.
 
@@ -4640,6 +4723,13 @@ External provider tool behavior:
   names, plus XML tool parsing for `nemotron*` model names
 - Harmony mode decorates tool specs with `functions.<tool_name>` recipients and
   accepts Harmony-formatted tool calls in assistant text
+
+llm-run provider behavior:
+
+- the backend uses llm-run's `/v1/responses` and `/v1/responses/stream`
+  protocol directly
+- `provider.llm_run.base_url` / `--llm-run-base-url` selects the llm-run server
+- tool calls use llm-run's native `requires_tool_outputs` continuation flow
 
 vLLM provider behavior:
 

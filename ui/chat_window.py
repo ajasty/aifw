@@ -32,6 +32,7 @@ from client.model_codec import message_from_dict
 from ui.render.bridge import ChatBridge
 from ui.conversation_agents_pane import ConversationAgentsPane
 from ui.dialogs.conversation_settings_dialog import ConversationSettingsDialog
+from lib.node_refs import maybe_local_sql_node_id
 
 if TYPE_CHECKING:
     from ui.app.bootstrap import AppServices
@@ -318,34 +319,39 @@ class ChatWindow(QMainWindow):
         self._run_js("window.chatTranscript.setTheme", theme)
 
     def _submit_current_input(self) -> None:
+        if self._should_default_submit_to_request():
+            self._request_response()
+            return
         self._send_only_message()
 
-    def _send_only_message(self) -> None:
+    def _send_only_message(self) -> bool:
         text = self._composer.toPlainText().strip()
         if not text:
-            return
+            return False
         try:
             result = self._services.chat_session_service.append_message(self._conversation_id, text)
         except Exception as exc:
             QMessageBox.warning(self, "Unable to Send", str(exc))
-            return
+            return False
 
         self._composer.clear()
         if _is_remote_command_result(result):
             self.refresh_from_database(force_full=False)
             self._set_status(str(getattr(result, "message", "") or "Command completed."))
             self._update_composer_actions()
-            return
+            return False
         self._queue_message_payload(self._services.conversation_service.build_message_payload(result))
         self._flush_pending_messages()
         self._update_composer_actions()
+        return True
 
     def _request_response(self) -> None:
         if self._active_stream_id is not None:
             return
         text = self._composer.toPlainText().strip()
         if text:
-            self._send_only_message()
+            if self._send_only_message():
+                self._request_active_agent_response()
             return
         self._request_active_agent_response()
 
@@ -831,7 +837,7 @@ class ChatWindow(QMainWindow):
 
         dialog = QDialog(self)
         summary_id = int(getattr(summary, "id", 0) or 0)
-        dialog.setWindowTitle("Append Hidden Conversation Summary")
+        dialog.setWindowTitle("Edit Hidden Conversation Summary")
         dialog.resize(640, 520)
 
         layout = QVBoxLayout(dialog)
@@ -840,14 +846,14 @@ class ChatWindow(QMainWindow):
         header.setStyleSheet("color: palette(mid);")
         layout.addWidget(header)
 
-        summary_label = QLabel("Current summary", dialog)
+        summary_label = QLabel("Generated summary", dialog)
         summary_label.setStyleSheet("font-weight: 600;")
         layout.addWidget(summary_label)
 
         summary_view = QTextEdit(dialog)
-        summary_view.setReadOnly(True)
         summary_view.setAcceptRichText(False)
         summary_view.setPlainText(summary_text)
+        summary_view.setPlaceholderText("Edit the generated compact summary saved for future prompts.")
         summary_view.setMinimumSize(560, 220)
 
         context_size = QLabel(
@@ -871,28 +877,38 @@ class ChatWindow(QMainWindow):
         append_view.setPlainText(manual_append_text)
         append_view.setPlaceholderText("Add durable corrections, decisions, or state to append to the hidden summary.")
         append_view.setMinimumSize(560, 110)
-        append_view.textChanged.connect(
-            lambda: context_size.setText(
+
+        def refresh_context_size() -> None:
+            context_size.setText(
                 self._summary_context_size_text(
                     summary,
-                    summary_text_override=self._effective_summary_text(summary_text, append_view.toPlainText()),
+                    summary_text_override=self._effective_summary_text(
+                        summary_view.toPlainText(),
+                        append_view.toPlainText(),
+                    ),
                 )
             )
-        )
+
+        summary_view.textChanged.connect(refresh_context_size)
+        append_view.textChanged.connect(refresh_context_size)
         layout.addWidget(append_view)
 
         buttons = QHBoxLayout()
         copy_button = QPushButton("Copy", dialog)
-        save_button = QPushButton("Save Appendix", dialog)
+        save_button = QPushButton("Save Summary", dialog)
         cancel_button = QPushButton("Cancel", dialog)
         copy_button.clicked.connect(
-            lambda: self._copy_summary_text(self._effective_summary_text(summary_text, append_view.toPlainText()))
+            lambda: self._copy_summary_text(
+                self._effective_summary_text(summary_view.toPlainText(), append_view.toPlainText())
+            )
         )
         save_button.clicked.connect(
-            lambda: self._save_conversation_summary_append_from_dialog(
+            lambda: self._save_conversation_summary_from_dialog(
                 dialog,
                 summary_id=summary_id,
+                original_summary_text=summary_text,
                 original_append_text=manual_append_text,
+                summary_text=summary_view.toPlainText(),
                 manual_append_text=append_view.toPlainText(),
             )
         )
@@ -909,28 +925,39 @@ class ChatWindow(QMainWindow):
         QApplication.clipboard().setText(summary_text)
         self._set_status("Summary copied")
 
-    def _save_conversation_summary_append_from_dialog(
+    def _save_conversation_summary_from_dialog(
         self,
         dialog: QDialog,
         *,
         summary_id: int,
+        original_summary_text: str,
         original_append_text: str,
+        summary_text: str,
         manual_append_text: str,
     ) -> None:
+        normalized_summary = summary_text.strip()
         normalized_append = manual_append_text.strip()
-        if normalized_append == original_append_text.strip():
+        if normalized_summary == original_summary_text.strip() and normalized_append == original_append_text.strip():
             dialog.accept()
             return
+        if not normalized_summary and not normalized_append:
+            QMessageBox.warning(
+                self,
+                "Unable to Save Summary",
+                "The generated summary and manual appendix cannot both be empty.",
+            )
+            return
         try:
-            self._services.chat_session_service.update_conversation_summary_append(
+            self._services.chat_session_service.update_conversation_summary(
                 self._conversation_id,
                 summary_id=summary_id,
+                summary_markdown=normalized_summary,
                 manual_append_markdown=normalized_append,
             )
         except Exception as exc:
-            QMessageBox.warning(self, "Unable to Save Summary Appendix", str(exc))
+            QMessageBox.warning(self, "Unable to Save Summary", str(exc))
             return
-        self._set_status("Summary appendix saved")
+        self._set_status("Summary saved")
         self.refresh_from_database(force_full=False)
         dialog.accept()
 
@@ -1069,13 +1096,13 @@ class ChatWindow(QMainWindow):
             tooltip = (
                 "Generating a hidden chat summary. "
                 f"Current saved coverage: {summarized_count}/{total_count} model-visible messages. "
-                "Right-click to view or append to the saved output."
+                "Right-click to view or edit the saved output."
             )
         elif has_summary:
             through_message_id = int(getattr(summary, "through_message_id", 0) or 0)
             tooltip = (
                 f"Hidden chat summary covers {summarized_count}/{total_count} model-visible messages "
-                f"through message {through_message_id}. Click to refresh it; right-click to view or append to it."
+                f"through message {through_message_id}. Click to refresh it; right-click to view or edit it."
             )
         else:
             tooltip = (
@@ -1352,6 +1379,8 @@ class ChatWindow(QMainWindow):
             reason = str(data.get("reason") or "")
             if reason == "message_appended" and self._already_has_message(data.get("user_message_id")):
                 return
+            if reason in {"thinking_feedback", "tool_result"}:
+                self._queue_backend_event_message(data)
             if reason == "summary_started":
                 self._summary_job_id = str(data.get("summary_job_id") or "") or self._summary_job_id
                 self._summary_running = True
@@ -1385,14 +1414,15 @@ class ChatWindow(QMainWindow):
         scope = str(data.get("scope") or "").strip().lower()
         if not scope:
             affected_conversation_ids = {
-                int(value)
+                conversation_id
                 for value in list(data.get("conversation_ids") or [])
-                if value is not None
+                for conversation_id in [_coerce_local_node_id(value)]
+                if conversation_id is not None
             }
             return not affected_conversation_ids or self._conversation_id in affected_conversation_ids
         if scope == "global":
             return True
-        target_node_id = int(data.get("target_node_id") or 0) if data.get("target_node_id") is not None else None
+        target_node_id = _coerce_local_node_id(data.get("target_node_id"))
         if target_node_id is None:
             return True
         snapshot = self._latest_snapshot
@@ -1483,6 +1513,13 @@ class ChatWindow(QMainWindow):
             self._active_stream_id = stream_id
             self._update_composer_actions()
 
+    def _queue_backend_event_message(self, data: dict[str, object]) -> None:
+        message_data = data.get("message")
+        if not isinstance(message_data, dict):
+            return
+        message = message_from_dict(message_data)
+        self._queue_message_payload(self._services.conversation_service.build_message_payload(message))
+
     def _sync_stream_state_from_snapshot(self, snapshot) -> None:
         streaming_messages = [message for message in snapshot.messages if message.status == "streaming"]
         if streaming_messages:
@@ -1533,7 +1570,7 @@ class ChatWindow(QMainWindow):
         return None
 
     def _should_default_submit_to_request(self) -> bool:
-        return False
+        return self._active_stream_id is None and self._active_agent_id_for_request() is not None
 
     @staticmethod
     def _agent_is_builtin_default(snapshot, agent_id: int) -> bool:
@@ -1560,6 +1597,13 @@ def _coerce_float(value: object) -> float | None:
     try:
         return float(value)
     except (TypeError, ValueError):
+        return None
+
+
+def _coerce_local_node_id(value: object) -> int | None:
+    try:
+        return maybe_local_sql_node_id(value)
+    except ValueError:
         return None
 
 

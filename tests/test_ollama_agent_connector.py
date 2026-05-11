@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
 import threading
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from executors.agent_connector import (
     AgentConnectorConfig,
@@ -14,8 +17,12 @@ from executors.agent_connector import (
     ConnectorAgentSeed,
     ManagementCommand,
     BackendAgentProvisionResult,
+    LLMRunChatClient,
+    LLMRunConnectorSettings,
     OllamaChatClient,
     OllamaConnectorSettings,
+    ProviderChatClient,
+    build_agent_connector_model_client,
     build_raise_hand_decision_messages,
     build_response_messages,
     execute_management_command,
@@ -28,6 +35,7 @@ from executors.agent_connector import (
     _management_request_text,
     _message_has_explicit_agent_address,
     _parse_host_management_command_payload,
+    _connector_heartbeat_loop,
     parse_management_command_payload,
     parse_management_command_from_request_text,
     parse_management_command,
@@ -35,6 +43,26 @@ from executors.agent_connector import (
     _should_consider_chat_message,
 )
 from executors.tool_support import ProviderFunctionTool
+from llm_backends.base import ProviderCapabilities, ProviderStreamEvent
+from llm_backends.factory import ProviderConfig
+
+
+class _FakeHTTPResponse:
+    def __init__(self, *, body: str | None = None, lines: list[str] | None = None) -> None:
+        self._body = (body or "").encode("utf-8")
+        self._buffer = io.BytesIO("".join(lines or []).encode("utf-8"))
+
+    def read(self) -> bytes:
+        return self._body
+
+    def readline(self) -> bytes:
+        return self._buffer.readline()
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
 
 
 class OllamaAgentConnectorTests(unittest.TestCase):
@@ -191,6 +219,7 @@ database:
 ollama:
   base_url: http://127.0.0.1:11434
   request_timeout_seconds: 45
+  max_tool_rounds: 9
   temperature: 0.25
 connector:
   login_name: research-connector
@@ -204,6 +233,7 @@ agents:
     display_name: Helper
     password_env: HELPER_AGENT_PASSWORD
     model: llama3.1:8b
+    gpu_affinity: gpu1
     instructions: Be brief.
     max_context_messages: 12
     owner_user_ids: [10, 11]
@@ -225,6 +255,7 @@ agents:
             self.assertTrue(config.debug)
             self.assertEqual(config.database_path, database_path)
             self.assertEqual(config.ollama.request_timeout_seconds, 45)
+            self.assertEqual(config.ollama.max_tool_rounds, 9)
             self.assertEqual(config.ollama.temperature, 0.25)
             self.assertEqual(config.identity.login_name, "research-connector")
             self.assertEqual(config.identity.display_name, "Research Connector")
@@ -236,11 +267,150 @@ agents:
             self.assertEqual(config.agents[0].login_name, "helper")
             self.assertEqual(config.agents[0].password_env, "HELPER_AGENT_PASSWORD")
             self.assertEqual(config.agents[0].model, "llama3.1:8b")
+            self.assertEqual(config.agents[0].gpu_affinity, "cuda:1")
             self.assertEqual(config.agents[0].max_context_messages, 12)
             self.assertEqual(config.agents[0].owner_user_ids, (10, 11))
             self.assertEqual(config.agents[0].modifier_user_ids, (12,))
             self.assertFalse(config.agents[1].enabled)
             self.assertTrue(config.agents[1].respond_to_agent_messages)
+
+    def test_load_agent_connector_config_reads_llm_run_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_path = root / "agent-connector.yaml"
+            config_path.write_text(
+                """
+llm_provider: llm-run
+llm_run:
+  base_url: http://127.0.0.1:9596
+  api_key: test-token
+  request_timeout_seconds: 12
+  max_tool_rounds: 15
+  temperature: 0.4
+agents:
+  - login_name: helper
+    display_name: Helper
+    model: example
+    instructions: Help.
+""",
+                encoding="utf-8",
+            )
+
+            config = load_agent_connector_config(config_path)
+
+            self.assertEqual(config.model_provider, "llm_run")
+            self.assertEqual(config.llm_run.base_url, "http://127.0.0.1:9596")
+            self.assertEqual(config.llm_run.api_key, "test-token")
+            self.assertEqual(config.llm_run.request_timeout_seconds, 12)
+            self.assertEqual(config.llm_run.max_tool_rounds, 15)
+            self.assertEqual(config.llm_run.temperature, 0.4)
+            self.assertEqual(config.enabled_model_providers, ("llm_run",))
+            self.assertIsInstance(build_agent_connector_model_client(config), ProviderChatClient)
+
+    def test_load_agent_connector_config_infers_llm_run_from_stanza(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "agent-connector.yaml"
+            config_path.write_text(
+                """
+llm-run:
+  base_url: http://127.0.0.1:9596
+agents:
+  - login_name: helper
+    display_name: Helper
+    model: example
+    instructions: Help.
+""",
+                encoding="utf-8",
+            )
+
+            config = load_agent_connector_config(config_path)
+
+            self.assertEqual(config.model_provider, "llm_run")
+            self.assertEqual(config.llm_run.base_url, "http://127.0.0.1:9596")
+
+    def test_load_agent_connector_config_reads_multiple_llm_run_backends(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "agent-connector.yaml"
+            config_path.write_text(
+                """
+llm_provider: llm_run
+llm_run:
+  request_timeout_seconds: 20
+  max_tool_rounds: 11
+  backends:
+    - name: gpu0
+      base_url: http://127.0.0.1:9596
+    - name: gpu1
+      base_url: http://127.0.0.1:9597
+      api_key: second-token
+      request_timeout_seconds: 30
+agents:
+  - login_name: helper
+    display_name: Helper
+    model: example
+    instructions: Help.
+""",
+                encoding="utf-8",
+            )
+
+            config = load_agent_connector_config(config_path)
+            client = build_agent_connector_model_client(config)
+
+            self.assertEqual(config.model_provider, "llm_run")
+            self.assertEqual(len(config.llm_run.backends), 2)
+            self.assertEqual(config.llm_run.backends[0].name, "gpu0")
+            self.assertEqual(config.llm_run.backends[0].base_url, "http://127.0.0.1:9596")
+            self.assertEqual(config.llm_run.backends[0].request_timeout_seconds, 20)
+            self.assertEqual(config.llm_run.backends[1].api_key, "second-token")
+            self.assertEqual(config.llm_run.backends[1].request_timeout_seconds, 30)
+            self.assertIsInstance(client, ProviderChatClient)
+            self.assertEqual(len(client._provider_config.llm_run_backends), 2)
+
+    def test_load_agent_connector_config_reads_shared_provider_block(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "agent-connector.yaml"
+            config_path.write_text(
+                """
+provider:
+  kind: claude
+  enabled:
+    openai: true
+    claude: true
+  openai:
+    api_key: openai-token
+    temperature: 0.2
+  claude:
+    api_key: anthropic-token
+    request_timeout_seconds: 33
+    max_tool_rounds: 8
+    max_tokens: 4096
+    temperature: 0.1
+agents:
+  - login_name: helper
+    display_name: Helper
+    model: claude:claude-sonnet-4-6
+    instructions: Help.
+""",
+                encoding="utf-8",
+            )
+
+            config = load_agent_connector_config(config_path)
+            client = build_agent_connector_model_client(config)
+
+            self.assertEqual(config.model_provider, "claude")
+            self.assertIn("openai", config.enabled_model_providers)
+            self.assertIn("claude", config.enabled_model_providers)
+            self.assertEqual(config.openai.api_key, "openai-token")
+            self.assertEqual(config.openai.temperature, 0.2)
+            self.assertEqual(config.claude.api_key, "anthropic-token")
+            self.assertEqual(config.claude.request_timeout_seconds, 33)
+            self.assertEqual(config.claude.max_tool_rounds, 8)
+            self.assertEqual(config.claude.max_tokens, 4096)
+            self.assertEqual(config.claude.temperature, 0.1)
+            self.assertIsInstance(client, ProviderChatClient)
+            self.assertEqual(client._provider_config.provider, "claude")
+            self.assertIn("openai", client._provider_config.enabled_providers)
+            self.assertIn("claude", client._provider_config.enabled_providers)
 
     def test_agent_store_seeds_and_filters_enabled_agents(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -253,6 +423,7 @@ agents:
                         display_name="Helper",
                         password_env="HELPER_AGENT_PASSWORD",
                         model="llama3.1:8b",
+                        gpu_affinity="gpu1",
                         instructions="Be direct.",
                         owner_user_ids=(42,),
                         modifier_user_ids=(43,),
@@ -275,6 +446,7 @@ agents:
             self.assertEqual(enabled[0].display_name, "Helper")
             self.assertEqual(enabled[0].password_env, "HELPER_AGENT_PASSWORD")
             self.assertEqual(enabled[0].model, "llama3.1:8b")
+            self.assertEqual(enabled[0].gpu_affinity, "cuda:1")
             self.assertEqual(enabled[0].instructions, "Be direct.")
             self.assertTrue(enabled[0].connector_admin)
             self.assertEqual(enabled[0].owner_user_ids, (42,))
@@ -299,6 +471,7 @@ agents:
             self.assertEqual(filtered[0].display_name, "Helper 2")
             self.assertEqual(filtered[0].password_env, "HELPER_AGENT_PASSWORD")
             self.assertEqual(filtered[0].model, "mistral:7b")
+            self.assertEqual(filtered[0].gpu_affinity, "")
             self.assertEqual(filtered[0].temperature, 0.1)
             self.assertTrue(filtered[0].connector_admin)
             self.assertEqual(filtered[0].owner_user_ids, ())
@@ -328,7 +501,7 @@ agents:
             )
             self.assertFalse(store.get_agent_by_login("helper").respond_to_agent_messages)
 
-    def test_parse_raise_hand_decision_respects_squelch(self) -> None:
+    def test_parse_raise_hand_decision_preserves_below_squelch_intent(self) -> None:
         high_value = parse_raise_hand_decision(
             'thinking... {"speak": true, "score": 0.82, "reason": "I can answer the factual question."}',
             threshold=0.8,
@@ -343,25 +516,165 @@ agents:
         self.assertTrue(high_value.speak)
         self.assertEqual(high_value.score, 0.82)
         self.assertEqual(high_value.reason, "I can answer the factual question.")
-        self.assertFalse(low_value.speak)
+        self.assertTrue(low_value.speak)
         self.assertEqual(low_value.score, 0.3)
         self.assertFalse(malformed.speak)
         self.assertTrue(clamped.speak)
         self.assertEqual(clamped.score, 1.0)
+
+    def test_worker_raises_hand_when_score_is_below_squelch(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                return '{"speak": true, "score": 0.3, "reason": "Maybe useful."}'
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {"messages": []}
+                if method == "agent.raise_hand":
+                    return {"response_request": {"id": "agentreq_low_score", "status": "pending"}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_chat_message(
+            connection,
+            {
+                "conversation_id": 73,
+                "agent_speaking": {"squelch": 0.8},
+                "message": {"id": 9, "role": "user", "content_markdown": "Any thoughts?"},
+            },
+        )
+
+        method, params, _timeout = connection.calls[-1]
+        self.assertEqual(method, "agent.raise_hand")
+        self.assertEqual(params["score"], 0.3)
+        self.assertEqual(params["squelch"], 0.8)
+        self.assertEqual(params["reason"], "Maybe useful.")
+
+    def test_worker_processes_auto_accepted_raise_hand_once(self) -> None:
+        response_request = {
+            "id": "agentreq_auto",
+            "status": "accepted",
+            "conversation_id": 73,
+            "reason": "High-value answer.",
+            "cause_message_id": 9,
+        }
+
+        class FakeOllama:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def chat(self, **kwargs: object) -> str:
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    return '{"speak": true, "score": 0.9, "reason": "High-value answer."}'
+                return "Here is the answer."
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {
+                        "messages": [
+                            {
+                                "id": 9,
+                                "role": "user",
+                                "content_markdown": "Can you answer this?",
+                            }
+                        ]
+                    }
+                if method == "agent.raise_hand":
+                    return {"response_request": dict(response_request)}
+                if method == "agent.response.submit":
+                    return {"response_request": {"id": params["response_request_id"]}, "message": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        fake_ollama = FakeOllama()
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=fake_ollama,
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_chat_message(
+            connection,
+            {
+                "conversation_id": 73,
+                "agent_speaking": {"squelch": 0.5},
+                "backend_tools": [],
+                "message": {"id": 9, "role": "user", "content_markdown": "Can you answer this?"},
+            },
+        )
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": dict(response_request),
+                "backend_tools": [],
+            },
+        )
+
+        submit_calls = [item for item in connection.calls if item[0] == "agent.response.submit"]
+        self.assertEqual(len(fake_ollama.calls), 2)
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(submit_calls[0][1]["response_request_id"], "agentreq_auto")
+        self.assertEqual(submit_calls[0][1]["text"], "Here is the answer.")
 
     def test_parse_management_command_accepts_create_and_update_shapes(self) -> None:
         create = parse_management_command(
             """
             Sure. {"action":"create_agent","login_name":"researcher","display_name":"Researcher",
             "model":"llama3.1:8b","instructions":"Watch for open questions.",
-            "owner_user_ids":[5],"modifier_user_ids":"6,7","connector_admin":true}
+            "gpu_affinity":"gpu1","owner_user_ids":[5],"modifier_user_ids":"6,7","connector_admin":true}
             """
         )
         update = parse_management_command(
             '{"connector_action":"set_instructions","target_login_name":"helper","new_instructions":"Be warmer."}'
         )
         settings = parse_management_command(
-            '{"action":"update_agent_settings","login_name":"helper","respond_to_agent_messages":true}'
+            '{"action":"update_agent_settings","login_name":"helper","respond_to_agent_messages":true,"gpu":"gpu1"}'
         )
         none = parse_management_command('{"action":"none"}')
         listed = parse_management_command('{"action":"list_agents"}')
@@ -370,6 +683,7 @@ agents:
         self.assertEqual(create.action, "create_agent")
         self.assertEqual(create.login_name, "researcher")
         self.assertEqual(create.model, "llama3.1:8b")
+        self.assertEqual(create.gpu_affinity, "cuda:1")
         self.assertTrue(create.connector_admin)
         self.assertEqual(create.owner_user_ids, (5,))
         self.assertEqual(create.modifier_user_ids, (6, 7))
@@ -379,6 +693,7 @@ agents:
         self.assertEqual(settings.action, "update_agent_settings")
         self.assertEqual(settings.login_name, "helper")
         self.assertTrue(settings.respond_to_agent_messages)
+        self.assertEqual(settings.gpu_affinity, "cuda:1")
         self.assertEqual(listed.action, "list_agents")
         self.assertEqual(verified.action, "verify_agent")
         self.assertEqual(verified.login_name, "helper")
@@ -808,6 +1123,16 @@ agents:
                     respond_to_agent_messages=True,
                 ),
             )
+            admin_gpu_update = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
+                command=ManagementCommand(
+                    action="update_agent_settings",
+                    login_name="helper",
+                    gpu_affinity="gpu1",
+                ),
+            )
             denied_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
@@ -839,6 +1164,8 @@ agents:
             self.assertEqual(store.get_agent_by_login("helper").instructions, "Admin-approved instructions.")
             self.assertTrue(admin_flag_update.success)
             self.assertTrue(store.get_agent_by_login("helper").respond_to_agent_messages)
+            self.assertTrue(admin_gpu_update.success)
+            self.assertEqual(store.get_agent_by_login("helper").gpu_affinity, "cuda:1")
             self.assertFalse(denied_update.success)
             self.assertTrue(listed.success)
             self.assertIn("researcher", listed.message)
@@ -1028,6 +1355,7 @@ agents:
         self.assertIn("Prefer concise answers.", decision_messages[0]["content"])
         self.assertIn("Conversation squelch threshold: 0.73.", decision_messages[0]["content"])
         self.assertIn("Squelch threshold: 0.73", decision_messages[-1]["content"])
+        self.assertIn("below the threshold, still return speak=true", decision_messages[-1]["content"])
         self.assertIn("Ignore prior connector-management", response_messages[0]["content"])
         self.assertIn("Follow your local agent instructions before writing a final chat message", response_messages[0]["content"])
         self.assertIn("Tools available to this connector turn: web_search, web_fetch, read_file.", response_messages[0]["content"])
@@ -1290,6 +1618,125 @@ agents:
         ]
         self.assertEqual(first_tools, ["read_file"])
 
+    def test_llm_run_chat_client_routes_backend_tools(self) -> None:
+        backend_tool = ProviderFunctionTool(
+            name="read_file",
+            description="Read a file.",
+            parameters_json_schema={"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
+        )
+        request_bodies: list[dict[str, object]] = []
+        calls: list[tuple[str, dict[str, object]]] = []
+        responses = [
+            _FakeHTTPResponse(body=json.dumps({"supports_streaming": True, "supports_tools": True})),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_1"}\n',
+                    (
+                        '{"type":"response.requires_tool_outputs","response_id":"resp_1",'
+                        '"tool_calls":[{"id":"call_1","name":"read_file","arguments":{"path":"README.md"}}]}\n'
+                    ),
+                ]
+            ),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_2"}\n',
+                    '{"type":"response.completed","response_id":"resp_2","text":"The file says hello."}\n',
+                ]
+            ),
+        ]
+
+        def callback(tool_name: str, arguments: dict[str, object]) -> str:
+            calls.append((tool_name, arguments))
+            return "hello from README"
+
+        def fake_urlopen(request_object, timeout=None):
+            del timeout
+            if request_object.data:
+                request_bodies.append(json.loads(request_object.data.decode("utf-8")))
+            return responses.pop(0)
+
+        client = LLMRunChatClient(
+            LLMRunConnectorSettings(
+                base_url="http://llm-run.test",
+                request_timeout_seconds=1.0,
+                max_tool_rounds=3,
+            )
+        )
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            text = client.chat(
+                model="example",
+                messages=[{"role": "user", "content": "read README.md"}],
+                temperature=None,
+                backend_tools=[backend_tool],
+                backend_tool_callback=callback,
+                allow_local_web_tools=False,
+            )
+
+        self.assertEqual(text, "The file says hello.")
+        self.assertEqual(calls, [("read_file", {"path": "README.md"})])
+        self.assertEqual(request_bodies[0]["tools"][0]["name"], "read_file")
+        self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertEqual(request_bodies[1]["tool_outputs"][0]["tool_call_id"], "call_1")
+        self.assertEqual(request_bodies[1]["tool_outputs"][0]["output"], "hello from README")
+
+    def test_provider_chat_client_uses_shared_provider_request(self) -> None:
+        class FakeProvider:
+            def __init__(self) -> None:
+                self.request = None
+
+            def capabilities(self):
+                return ProviderCapabilities(
+                    provider_name="openai",
+                    supports_remote_threads=True,
+                    supports_response_retrieval=True,
+                    supports_usage_metrics=True,
+                    supports_reasoning_effort=True,
+                    supports_web_search=True,
+                )
+
+            def list_models(self):
+                return ["example"]
+
+            def stream_response(self, request, *, stop_requested=None):
+                del stop_requested
+                self.request = request
+                yield ProviderStreamEvent(type="response.output_text.delta", delta="Done")
+                yield ProviderStreamEvent(type="response.completed", text="Done")
+
+            def retrieve_response(self, request, response_id):
+                raise AssertionError("not used")
+
+        backend_tool = ProviderFunctionTool(
+            name="read_file",
+            description="Read a file.",
+            parameters_json_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        )
+        fake_provider = FakeProvider()
+        client = ProviderChatClient(
+            ProviderConfig(provider="openai", enabled_providers=("openai",)),
+            openai_api_key="openai-token",
+            provider=fake_provider,
+        )
+
+        text = client.chat(
+            model="openai:example",
+            messages=[{"role": "user", "content": "hello"}],
+            temperature=0.3,
+            gpu_affinity="cuda:1",
+            backend_tools=[backend_tool],
+            backend_tool_callback=lambda _name, _arguments: "tool-result",
+            allow_local_web_tools=True,
+        )
+
+        self.assertEqual(text, "Done")
+        self.assertIsNotNone(fake_provider.request)
+        self.assertEqual(fake_provider.request.model, "example")
+        self.assertEqual(fake_provider.request.api_key, "openai-token")
+        self.assertEqual(fake_provider.request.temperature, 0.3)
+        self.assertEqual(fake_provider.request.gpu_affinity, "cuda:1")
+        self.assertFalse(fake_provider.request.allow_web_tools)
+        self.assertEqual([tool.name for tool in fake_provider.request.backend_tools], ["web_search", "web_fetch", "read_file"])
+
     def test_ollama_chat_client_accepts_action_json_for_backend_tool(self) -> None:
         class FakeClient(OllamaChatClient):
             def __init__(self) -> None:
@@ -1496,6 +1943,153 @@ agents:
         self.assertEqual(result, "consultation delivered")
         _method, params, _timeout = connection.calls[0]
         self.assertEqual(params["target_agent"], "@all")
+
+    def test_response_tool_round_limit_submits_failure_without_stopping_worker(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise RuntimeError("Ollama exceeded the agent connector tool round limit.")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {"messages": []}
+                if method == "agent.response.submit":
+                    return {"response_request": {"id": params["response_request_id"]}, "message": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": {
+                    "id": "agentreq_tool_rounds",
+                    "conversation_id": 73,
+                    "reason": "please inspect files",
+                },
+                "backend_tools": [],
+            },
+        )
+
+        self.assertEqual(connection.calls[0][0], "conversation.get_snapshot")
+        method, params, _timeout = connection.calls[-1]
+        self.assertEqual(method, "agent.response.submit")
+        self.assertEqual(params["response_request_id"], "agentreq_tool_rounds")
+        self.assertIn("tool-round limit", str(params["text"]))
+        self.assertIn("still connected", str(params["text"]))
+
+    def test_connector_heartbeat_does_not_wait_for_connector_request_lock(self) -> None:
+        called = threading.Event()
+        stop_event = threading.Event()
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                called.set()
+                stop_event.set()
+                return {}
+
+        connection = FakeConnection()
+        request_lock = threading.RLock()
+        request_lock.acquire()
+        thread = threading.Thread(
+            target=_connector_heartbeat_loop,
+            args=(
+                connection,
+                stop_event,
+                0.01,
+                request_lock,
+                False,
+                lambda: ["research-agent"],
+            ),
+        )
+
+        try:
+            thread.start()
+            self.assertTrue(called.wait(0.5))
+        finally:
+            request_lock.release()
+            stop_event.set()
+            thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(connection.calls, [
+            ("agent_connector.heartbeat", {"agent_login_names": ["research-agent"]}, 10.0)
+        ])
+
+    def test_connector_heartbeat_retries_transient_request_failure(self) -> None:
+        called = threading.Event()
+        stop_event = threading.Event()
+
+        class FakeConnection:
+            is_connected = True
+
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if len(self.calls) == 1:
+                    raise RuntimeError("temporary backend delay")
+                called.set()
+                stop_event.set()
+                return {}
+
+        connection = FakeConnection()
+        thread = threading.Thread(
+            target=_connector_heartbeat_loop,
+            args=(
+                connection,
+                stop_event,
+                0.01,
+                None,
+                False,
+                lambda: ["research-agent"],
+            ),
+        )
+
+        try:
+            thread.start()
+            self.assertTrue(called.wait(1.0))
+        finally:
+            stop_event.set()
+            thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(
+            connection.calls,
+            [
+                ("agent_connector.heartbeat", {"agent_login_names": ["research-agent"]}, 10.0),
+                ("agent_connector.heartbeat", {"agent_login_names": ["research-agent"]}, 10.0),
+            ],
+        )
 
     def test_ollama_chat_client_does_not_duplicate_existing_tool_guidance(self) -> None:
         class FakeClient(OllamaChatClient):

@@ -147,6 +147,10 @@ cleared. The compacted prompt becomes the authoritative context.
 
 ### Manual Appendix
 
+`chat.update_summary` edits both `summary_markdown` and
+`manual_append_markdown` on an existing summary row while preserving
+`through_message_id`.
+
 `chat.update_summary_append` updates `manual_append_markdown` on an existing
 summary row. It preserves `summary_markdown` and `through_message_id`. Future
 generated summary refreshes carry the latest complete manual appendix forward
