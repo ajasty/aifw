@@ -135,6 +135,8 @@ class ProtocolVersionTests(unittest.TestCase):
                     "sys.meta_path.insert(0, BlockPyQt())\n"
                     "from lib.workspace_client import ExecutorJSONConnection\n"
                     "from lib.workspace_transport import *\n"
+                    "from workspace_transport import *\n"
+                    "import workspace_transport.headless\n"
                     "import executors.file_executor\n"
                     "print(any(name.startswith('PyQt6') for name in sys.modules))"
                 ),
