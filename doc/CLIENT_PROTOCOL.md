@@ -1973,6 +1973,27 @@ The backend persists the trace as a `role = "tool"` message with
 `conversation.changed` with `reason = "thinking_feedback"` and the serialized
 tool `message`.
 
+### `agent.response.status`
+
+Updates the transient UI/status phase for an accepted role-agent response
+request. Registered role=`agent` sessions may call this while processing
+`agent.response_requested`.
+
+Params:
+
+```json
+{
+  "response_request_id": "agentreq_...",
+  "phase": "running_tools",
+  "event_type": "tool_call",
+  "tool_name": "read_file"
+}
+```
+
+The backend emits a transient `chat.progress` event for the conversation using
+the supplied phase. Private agent-command requests are delivered only to the
+requesting client/user.
+
 ### `agent.response.submit`
 
 Completes an accepted role-agent response request by appending a normal visible
@@ -4553,9 +4574,10 @@ latest append.
 
 ### `chat.progress`
 
-Sent only to the initiating client as a lightweight heartbeat during long
-reasoning, tool-use, or finalization phases, even when no new text delta is
-available yet.
+Sent as a lightweight heartbeat during long reasoning, tool-use, or finalization
+phases, even when no new text delta is available yet. Local assistant streams
+send it to the initiating client; role-agent responses may also emit it from
+`agent.response.status` as a transient conversation-visible progress update.
 
 Data:
 

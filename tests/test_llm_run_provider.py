@@ -13,7 +13,7 @@ from backend.config import (
     load_workspace_backend_config,
     workspace_backend_config_to_yaml,
 )
-from llm_backends.base import ProviderStreamRequest
+from llm_backends.base import LLMProviderError, ProviderStreamEvent, ProviderStreamRequest
 from llm_backends.factory import ProviderConfig, build_provider
 from llm_backends.llm_run_provider import LLMRunPoolProvider, LLMRunProvider, LLMRunProviderConfig
 from executors.tool_support import ProviderFunctionTool
@@ -38,6 +38,51 @@ class _FakeHTTPResponse:
 
 
 class LLMRunProviderTests(unittest.TestCase):
+    def test_pool_skips_backend_connection_failure_before_stream_start(self) -> None:
+        class FakeProvider:
+            def __init__(self, *, fail: bool) -> None:
+                self.fail = fail
+                self.stream_calls = 0
+
+            def loaded_model_details(self) -> list[dict[str, object]]:
+                return [{"id": "example", "loaded": True}]
+
+            def available_model_details(self) -> list[dict[str, object]]:
+                return [{"id": "example", "loaded": True}]
+
+            def stream_response(self, request: ProviderStreamRequest, *, stop_requested=None):
+                del request, stop_requested
+                self.stream_calls += 1
+                if self.fail:
+                    raise LLMProviderError("<urlopen error [Errno 111] Connection refused>")
+                yield ProviderStreamEvent(type="response.created", response_id="resp_live")
+                yield ProviderStreamEvent(type="response.completed", response_id="resp_live", text="ok")
+
+        dead = FakeProvider(fail=True)
+        live = FakeProvider(fail=False)
+        provider = LLMRunPoolProvider(
+            (
+                LLMRunProviderConfig(name="dead", base_url="http://127.0.0.1:9597"),
+                LLMRunProviderConfig(name="live", base_url="http://127.0.0.1:9596"),
+            )
+        )
+        provider._providers = (dead, live)
+
+        events = list(
+            provider.stream_response(
+                ProviderStreamRequest(
+                    model="example",
+                    messages=[{"role": "user", "content": "hi"}],
+                    latest_user_text="hi",
+                )
+            )
+        )
+
+        self.assertEqual(dead.stream_calls, 1)
+        self.assertEqual(live.stream_calls, 1)
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "ok")
+
     def test_stream_response_uses_llm_run_response_protocol(self) -> None:
         provider = LLMRunProvider(LLMRunProviderConfig(base_url="http://llm-run.test"))
         request = ProviderStreamRequest(
@@ -121,6 +166,7 @@ class LLMRunProviderTests(unittest.TestCase):
                     }
                 )
             ),
+            _FakeHTTPResponse(body=json.dumps({"models": [{"id": "example", "tool_format": "json"}]})),
             _FakeHTTPResponse(
                 lines=[
                     '{"type":"response.started","response_id":"resp_1"}\n',
@@ -156,7 +202,181 @@ class LLMRunProviderTests(unittest.TestCase):
         self.assertNotIn("harmony_name", request_bodies[0]["tools"][0])
         self.assertNotIn("tool_format", request_bodies[0])
         self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertNotIn("messages", request_bodies[1])
         self.assertEqual(request_bodies[1]["tool_outputs"][0]["tool_call_id"], "call_1")
+        self.assertEqual(request_bodies[1]["tool_outputs"][0]["output"], "contents:README.md")
+
+    def test_streaming_tool_loop_accepts_requires_tool_outputs_without_text(self) -> None:
+        provider = LLMRunProvider(LLMRunProviderConfig(base_url="http://llm-run.test"))
+        tool = ProviderFunctionTool(
+            name="list_files",
+            description="List files.",
+            parameters_json_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        )
+        calls: list[tuple[str, dict[str, object]]] = []
+        request = ProviderStreamRequest(
+            model="example",
+            messages=[{"role": "user", "content": "List files"}],
+            latest_user_text="List files",
+            backend_tools=[tool],
+            backend_tool_callback=lambda name, arguments, _stop=None: calls.append((name, arguments)) or "README.md",
+        )
+        request_bodies: list[dict[str, object]] = []
+        responses = [
+            _FakeHTTPResponse(body=json.dumps({"supports_streaming": True, "supports_tools": True})),
+            _FakeHTTPResponse(body=json.dumps({"models": [{"id": "example", "tool_format": "json"}]})),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_1"}\n',
+                    (
+                        '{"type":"response.requires_tool_outputs","response_id":"resp_1",'
+                        '"tool_calls":[{"id":"call_1","tool_name":"list_files","arguments":{"path":"."}}]}\n'
+                    ),
+                ]
+            ),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_2"}\n',
+                    '{"type":"response.completed","response_id":"resp_2","text":"README.md"}\n',
+                ]
+            ),
+        ]
+
+        def fake_urlopen(request_object, timeout=None):
+            del timeout
+            if request_object.data:
+                request_bodies.append(json.loads(request_object.data.decode("utf-8")))
+            return responses.pop(0)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(calls, [("list_files", {"path": "."})])
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "README.md")
+        self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertNotIn("messages", request_bodies[1])
+        self.assertEqual(request_bodies[1]["tool_outputs"][0]["tool_call_id"], "call_1")
+
+    def test_sync_tool_loop_reads_top_level_tool_calls(self) -> None:
+        provider = LLMRunProvider(LLMRunProviderConfig(base_url="http://llm-run.test"))
+        tool = ProviderFunctionTool(
+            name="list_files",
+            description="List files.",
+            parameters_json_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        )
+        calls: list[tuple[str, dict[str, object]]] = []
+        request = ProviderStreamRequest(
+            model="example",
+            messages=[{"role": "user", "content": "List files"}],
+            latest_user_text="List files",
+            backend_tools=[tool],
+            backend_tool_callback=lambda name, arguments, _stop=None: calls.append((name, arguments)) or "README.md",
+        )
+        request_bodies: list[dict[str, object]] = []
+        responses = [
+            _FakeHTTPResponse(body=json.dumps({"supports_streaming": False, "supports_tools": True})),
+            _FakeHTTPResponse(body=json.dumps({"models": [{"id": "example", "tool_format": "json"}]})),
+            _FakeHTTPResponse(
+                body=json.dumps(
+                    {
+                        "response_id": "resp_1",
+                        "status": "requires_tool_outputs",
+                        "tool_calls": [{"id": "call_1", "name": "list_files", "arguments": {"path": "."}}],
+                    }
+                )
+            ),
+            _FakeHTTPResponse(body=json.dumps({"response_id": "resp_2", "status": "completed", "text": "README.md"})),
+        ]
+
+        def fake_urlopen(request_object, timeout=None):
+            del timeout
+            if request_object.data:
+                request_bodies.append(json.loads(request_object.data.decode("utf-8")))
+            return responses.pop(0)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(calls, [("list_files", {"path": "."})])
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "README.md")
+        self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertNotIn("messages", request_bodies[1])
+        self.assertEqual(request_bodies[1]["tool_outputs"][0]["output"], "README.md")
+
+    def test_model_inventory_tool_format_enables_harmony_tool_loop(self) -> None:
+        provider = LLMRunProvider(LLMRunProviderConfig(base_url="http://llm-run.test"))
+        tool = ProviderFunctionTool(
+            name="read_file",
+            description="Read a file.",
+            parameters_json_schema={"type": "object", "properties": {"path": {"type": "string"}}},
+        )
+        request = ProviderStreamRequest(
+            model="gpt20",
+            messages=[{"role": "user", "content": "Read README.md"}],
+            latest_user_text="Read README.md",
+            backend_tools=[tool],
+            backend_tool_callback=lambda _name, arguments, _stop=None: f"contents:{arguments['path']}",
+        )
+        request_bodies: list[dict[str, object]] = []
+        responses = [
+            _FakeHTTPResponse(
+                body=json.dumps(
+                    {
+                        "supports_streaming": True,
+                        "supports_tools": False,
+                        "supports_remote_threads": True,
+                        "supports_response_retrieval": True,
+                    }
+                )
+            ),
+            _FakeHTTPResponse(
+                body=json.dumps(
+                    {
+                        "models": [
+                            {
+                                "id": "gpt20",
+                                "tool_info": {"tool_format": "harmony"},
+                            }
+                        ]
+                    }
+                )
+            ),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_1"}\n',
+                    (
+                        '{"type":"response.completed","response_id":"resp_1",'
+                        '"text":"<|channel|>commentary to=functions.read_file <|constrain|>json'
+                        '<|message|>{\\"path\\":\\"README.md\\"}<|call|>"}\n'
+                    ),
+                ]
+            ),
+            _FakeHTTPResponse(
+                lines=[
+                    '{"type":"response.started","response_id":"resp_2"}\n',
+                    '{"type":"response.completed","response_id":"resp_2","text":"Read it."}\n',
+                ]
+            ),
+        ]
+
+        def fake_urlopen(request_object, timeout=None):
+            del timeout
+            if request_object.data:
+                request_bodies.append(json.loads(request_object.data.decode("utf-8")))
+            return responses.pop(0)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "Read it.")
+        self.assertEqual(request_bodies[0]["tool_format"], "openai_harmony")
+        self.assertEqual(request_bodies[0]["tools"][0]["harmony_name"], "read_file")
+        self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertNotIn("messages", request_bodies[1])
+        self.assertTrue(request_bodies[1]["tool_outputs"][0]["tool_call_id"])
         self.assertEqual(request_bodies[1]["tool_outputs"][0]["output"], "contents:README.md")
 
     def test_model_inventory_endpoints_are_exposed(self) -> None:

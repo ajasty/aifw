@@ -28,6 +28,7 @@ from executors.agent_connector import (
     execute_management_command,
     load_agent_connector_config,
     _addressed_agent_reason,
+    _backend_request,
     _is_connector_management_artifact,
     _looks_like_management_request,
     _management_authorizing_user_id,
@@ -66,7 +67,7 @@ class _FakeHTTPResponse:
 
 
 class OllamaAgentConnectorTests(unittest.TestCase):
-    def test_addressed_agent_reason_matches_at_mentions_and_admin_alias(self) -> None:
+    def test_addressed_agent_reason_matches_at_mentions_only(self) -> None:
         admin_agent = ConnectorAgentRecord(
             id=2,
             login_name="agentadmin1",
@@ -102,10 +103,6 @@ class OllamaAgentConnectorTests(unittest.TestCase):
         )
         self.assertIn(
             "directly addressed",
-            _addressed_agent_reason({"content_markdown": "Admin: give me lyrics settings"}, agent=admin_agent),
-        )
-        self.assertIn(
-            "directly addressed",
             _addressed_agent_reason({"content_markdown": "@lyrics what is your model?"}, agent=lyrics_agent),
         )
         self.assertIn(
@@ -114,13 +111,81 @@ class OllamaAgentConnectorTests(unittest.TestCase):
         )
         self.assertIn(
             "directly addressed",
-            _addressed_agent_reason({"content_markdown": "!lyrics coheed and cambria"}, agent=lyrics_agent),
+            _addressed_agent_reason({"content_markdown": "  @lyrics, what is your model?"}, agent=lyrics_agent),
+        )
+        self.assertIn(
+            "directly addressed to @all",
+            _addressed_agent_reason({"content_markdown": "@all please weigh in"}, agent=admin_agent),
+        )
+        self.assertIn(
+            "directly addressed to @all",
+            _addressed_agent_reason({"content_markdown": "@all please weigh in"}, agent=lyrics_agent),
         )
         self.assertTrue(_message_has_explicit_agent_address({"content_markdown": "@other respond"}))
-        self.assertTrue(_message_has_explicit_agent_address({"content_markdown": "!invite lyrics"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "Admin: give me lyrics settings"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "!invite lyrics"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "!lyrics coheed and cambria"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "please ask @lyrics to check"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "npm install @scope/pkg"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "@scope/pkg install failed"}))
+        self.assertFalse(
+            _message_has_explicit_agent_address(
+                {"content_markdown": "ok, make the change for selecting the hardware device"}
+            )
+        )
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "hey, can you take a look?"}))
+        self.assertFalse(_message_has_explicit_agent_address({"content_markdown": "thanks, that explains it"}))
         self.assertEqual("", _addressed_agent_reason({"content_markdown": "!lyrics coheed"}, agent=admin_agent))
         self.assertEqual("", _addressed_agent_reason({"content_markdown": "@other respond"}, agent=admin_agent))
         self.assertEqual("", _addressed_agent_reason({"content_markdown": "@Admin respond"}, agent=lyrics_agent))
+
+    def test_worker_treats_leading_at_all_as_addressed_to_every_agent(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise AssertionError("@all should not need a raise-hand model decision")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "agent.raise_hand":
+                    return {"response_request": {"id": "agentreq_all", "status": "pending"}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_chat_message(
+            connection,
+            {
+                "conversation_id": 73,
+                "agent_speaking": {"squelch": 0.8},
+                "message": {"id": 9, "role": "user", "content_markdown": "@all please weigh in"},
+            },
+        )
+
+        self.assertEqual([call[0] for call in connection.calls], ["agent.raise_hand"])
+        self.assertEqual(connection.calls[0][1]["reason"], "directly addressed to @all")
 
     def test_addressed_chat_does_not_look_like_agent_management(self) -> None:
         request_text = "directly addressed to Lyrics Agent\n@lyrics give me the full lyrics for that song."
@@ -565,7 +630,11 @@ agents:
             {
                 "conversation_id": 73,
                 "agent_speaking": {"squelch": 0.8},
-                "message": {"id": 9, "role": "user", "content_markdown": "Any thoughts?"},
+                "message": {
+                    "id": 9,
+                    "role": "user",
+                    "content_markdown": "ok, make the change for selecting the hardware device",
+                },
             },
         )
 
@@ -659,6 +728,8 @@ agents:
                     }
                 if method == "agent.raise_hand":
                     return {"response_request": dict(response_request)}
+                if method == "agent.response.status":
+                    return {"phase": params["phase"], "response_request_id": params["response_request_id"]}
                 if method == "agent.response.submit":
                     return {"response_request": {"id": params["response_request_id"]}, "message": {}}
                 raise AssertionError(f"unexpected backend method {method}")
@@ -704,8 +775,10 @@ agents:
         )
 
         submit_calls = [item for item in connection.calls if item[0] == "agent.response.submit"]
+        status_calls = [item for item in connection.calls if item[0] == "agent.response.status"]
         self.assertEqual(len(fake_ollama.calls), 2)
         self.assertEqual(len(submit_calls), 1)
+        self.assertEqual([item[1]["phase"] for item in status_calls], ["thinking", "finalizing"])
         self.assertEqual(submit_calls[0][1]["response_request_id"], "agentreq_auto")
         self.assertEqual(submit_calls[0][1]["text"], "Here is the answer.")
 
@@ -975,6 +1048,100 @@ agents:
             self.assertEqual(trace_events[0]["tool_name"], "verify_agent")
             self.assertEqual(trace_events[2]["tool_name"], "agent_connector.verify_agent")
 
+    def test_worker_executes_authorized_list_agents_without_model_roundtrip(self) -> None:
+        class ExplodingOllama:
+            def __init__(self) -> None:
+                self.called = False
+
+            def chat(self, **_kwargs: object) -> str:
+                self.called = True
+                raise AssertionError("list_agents should execute directly after connector-side auth")
+
+        class Runtime:
+            def __init__(self, store: AgentConnectorStore) -> None:
+                self.store = store
+                self.commands: list[ManagementCommand] = []
+
+            def execute_management_command(
+                self,
+                *,
+                acting_agent: ConnectorAgentRecord,
+                response_request: dict[str, object],
+                command: ManagementCommand,
+            ):
+                self.commands.append(command)
+                return execute_management_command(
+                    self.store,
+                    acting_agent=acting_agent,
+                    response_request=response_request,
+                    command=command,
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "agents.db")
+            store.initialize()
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="adminbot",
+                        display_name="Admin Bot",
+                        model="llama3.1:8b",
+                        connector_admin=True,
+                    ),
+                    ConnectorAgentSeed(
+                        login_name="helper",
+                        display_name="Helper",
+                        model="llama3.1:8b",
+                        owner_user_ids=(99,),
+                    ),
+                ]
+            )
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            admin_agent = store.get_agent_by_login("adminbot")
+            assert admin_agent is not None
+            fake_ollama = ExplodingOllama()
+            runtime = Runtime(store)
+            worker = AgentWorker(
+                agent=admin_agent,
+                config=AgentConnectorConfig(),
+                ollama=fake_ollama,
+                stop_event=threading.Event(),
+                manager=runtime,
+            )
+
+            trace_events: list[dict[str, object]] = []
+            result = worker._maybe_handle_management_request(
+                snapshot={
+                    "messages": [
+                        {
+                            "id": 101,
+                            "role": "user",
+                            "user_id": 99,
+                            "content_markdown": "list agents",
+                        }
+                    ]
+                },
+                event_payload={},
+                response_request={
+                    "request_kind": "raise_hand",
+                    "requested_by_user_id": 14,
+                    "target_user_id": 14,
+                    "cause_message_id": 101,
+                },
+                trace_callback=trace_events.append,
+            )
+
+            self.assertFalse(fake_ollama.called)
+            self.assertEqual([command.action for command in runtime.commands], ["list_agents"])
+            assert result is not None
+            self.assertIn("Connector-local agents:", result)
+            self.assertIn("login=adminbot", result)
+            self.assertIn("login=helper", result)
+            self.assertEqual([event["type"] for event in trace_events], ["tool_call", "tool_result"])
+            self.assertEqual(trace_events[0]["tool_name"], "agent_connector.list_agents")
+
     def test_worker_submits_failure_when_management_model_errors(self) -> None:
         class FakeOllama:
             def chat(self, **_kwargs: object) -> str:
@@ -993,7 +1160,7 @@ agents:
                                 "id": 1,
                                 "role": "user",
                                 "user_id": 99,
-                                "content_markdown": "admin: list agents",
+                                "content_markdown": "admin: create a new agent named Research using gpt20",
                             }
                         ]
                     }
@@ -1046,7 +1213,7 @@ agents:
                         "conversation_id": 73,
                         "requested_by_user_id": 99,
                         "cause_message_id": 1,
-                        "reason": "admin: list agents",
+                        "reason": "admin: create a new agent named Research using gpt20",
                     },
                     "backend_tools": [],
                 },
@@ -1520,14 +1687,14 @@ agents:
         self.assertIn("Conversation squelch threshold: 0.73.", decision_messages[0]["content"])
         self.assertIn("Squelch threshold: 0.73", decision_messages[-1]["content"])
         self.assertIn("below the threshold, still return speak=true", decision_messages[-1]["content"])
-        self.assertIn("Ignore prior connector-management", response_messages[0]["content"])
+        self.assertIn("Earlier failed attempts or tool errors", response_messages[0]["content"])
         self.assertIn("Follow your local agent instructions before writing a final chat message", response_messages[0]["content"])
         self.assertIn("Tools available to this connector turn: web_search, web_fetch, read_file.", response_messages[0]["content"])
         self.assertIn("Backend-advertised tools: read_file.", response_messages[0]["content"])
         self.assertNotIn("no general tool access", response_messages[0]["content"])
         self.assertIn("Bill: What should we do next?", [item["content"] for item in decision_messages])
         self.assertIn("Agent One: Prior agent note.", [item["content"] for item in decision_messages])
-        self.assertNotIn(
+        self.assertIn(
             "I did not modify the connector",
             "\n".join(item["content"] for item in response_messages),
         )
@@ -1538,6 +1705,119 @@ agents:
         )
         self.assertIn("please answer", response_messages[-1]["content"])
         self.assertIn("req-1", response_messages[-1]["content"])
+
+    def test_response_prompt_keeps_agent_failure_messages_but_omits_tool_artifacts(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agent-one",
+            display_name="Agent One",
+            password="",
+            password_env="",
+            model="llm_run:gpt20",
+            instructions="Use tools when needed.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=12,
+            respond_to_agent_messages=False,
+        )
+        backend_tool = {
+            "name": "list_files",
+            "description": "List directory entries.",
+            "parameters_json_schema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {"path": {"type": "string"}},
+            },
+        }
+
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content_markdown": "list files",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": (
+                            "The tool call failed because `list_files` is not available. "
+                            "Executor error: Tool list_files is not available."
+                        ),
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": (
+                            "The `find_files` call failed: find_files requires a non-empty query or glob. "
+                            "(status: tool_error)."
+                        ),
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": "The `web_fetch` call failed: 404: Not Found (status: tool_failed).",
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "tool",
+                        "content_markdown": (
+                            "**Tool call: `read_file`**\n\n"
+                            "RAW TOOL ARTIFACT SHOULD STAY OUT\n\n"
+                            "**Tool result: `read_file`**\n\n"
+                            '{"status":"tool_error","tool":"read_file"}'
+                        ),
+                        "content_structured_json": {
+                            "kind": "thinking_feedback",
+                            "response_request_id": "agentreq_1",
+                        },
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": (
+                            "We need to respond to user: \"read it\". "
+                            'assistantmessage_or_tool_calls","text":"stale internal payload"}'
+                        ),
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "user",
+                        "content_markdown": "do you have list_files now?",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                ]
+            },
+            event_payload={"backend_tools": [backend_tool]},
+            response_request={
+                "reason": "The environment does not provide a list_files tool, so explain that it is unavailable."
+            },
+        )
+
+        combined = "\n".join(item["content"] for item in messages)
+        self.assertIn("Tools available to this connector turn", messages[0]["content"])
+        self.assertIn("list_files", messages[0]["content"])
+        self.assertIn("Bill: do you have list_files now?", combined)
+        self.assertIn("Request note (non-authoritative):", messages[-1]["content"])
+        self.assertIn("does not provide a list_files tool", messages[-1]["content"])
+        self.assertIn("Tool list_files is not available", combined)
+        self.assertIn("requires a non-empty query or glob", combined)
+        self.assertIn("404: Not Found", combined)
+        self.assertIn("status: tool_failed", combined)
+        self.assertNotIn("RAW TOOL ARTIFACT SHOULD STAY OUT", combined)
+        self.assertNotIn("assistantmessage_or_tool_calls", combined)
 
     def test_private_agent_command_prompt_omits_transcript_context(self) -> None:
         agent = ConnectorAgentRecord(
@@ -1792,6 +2072,7 @@ agents:
         calls: list[tuple[str, dict[str, object]]] = []
         responses = [
             _FakeHTTPResponse(body=json.dumps({"supports_streaming": True, "supports_tools": True})),
+            _FakeHTTPResponse(body=json.dumps({"models": [{"id": "example", "tool_format": "json"}]})),
             _FakeHTTPResponse(
                 lines=[
                     '{"type":"response.started","response_id":"resp_1"}\n',
@@ -1819,6 +2100,7 @@ agents:
                 request_bodies.append(json.loads(request_object.data.decode("utf-8")))
             return responses.pop(0)
 
+        trace_events: list[dict[str, object]] = []
         client = LLMRunChatClient(
             LLMRunConnectorSettings(
                 base_url="http://llm-run.test",
@@ -1834,14 +2116,18 @@ agents:
                 backend_tools=[backend_tool],
                 backend_tool_callback=callback,
                 allow_local_web_tools=False,
+                trace_callback=trace_events.append,
             )
 
         self.assertEqual(text, "The file says hello.")
         self.assertEqual(calls, [("read_file", {"path": "README.md"})])
         self.assertEqual(request_bodies[0]["tools"][0]["name"], "read_file")
+        self.assertNotIn("reasoning_visibility", request_bodies[0])
         self.assertEqual(request_bodies[1]["previous_response_id"], "resp_1")
+        self.assertNotIn("messages", request_bodies[1])
         self.assertEqual(request_bodies[1]["tool_outputs"][0]["tool_call_id"], "call_1")
         self.assertEqual(request_bodies[1]["tool_outputs"][0]["output"], "hello from README")
+        self.assertEqual([event["type"] for event in trace_events], ["tool_call", "tool_result"])
 
     def test_provider_chat_client_uses_shared_provider_request(self) -> None:
         class FakeProvider:
@@ -1901,7 +2187,7 @@ agents:
         self.assertFalse(fake_provider.request.allow_web_tools)
         self.assertEqual([tool.name for tool in fake_provider.request.backend_tools], ["web_search", "web_fetch", "read_file"])
 
-    def test_provider_chat_client_requests_llm_run_visible_reasoning_for_traces(self) -> None:
+    def test_provider_chat_client_does_not_force_llm_run_visible_reasoning_for_traces(self) -> None:
         class FakeProvider:
             def __init__(self) -> None:
                 self.request = None
@@ -1944,7 +2230,7 @@ agents:
 
         self.assertEqual(text, "Done")
         self.assertIsNotNone(fake_provider.request)
-        self.assertEqual(fake_provider.request.reasoning_visibility, "summary")
+        self.assertIsNone(fake_provider.request.reasoning_visibility)
         self.assertEqual(trace_events[0]["type"], "thinking")
         self.assertEqual(trace_events[0]["text"], "Checking the request.")
 
@@ -2452,6 +2738,36 @@ agents:
                 ("agent_connector.heartbeat", {"agent_login_names": ["research-agent"]}, 10.0),
             ],
         )
+
+    def test_backend_request_debug_suppresses_heartbeat_noise(self) -> None:
+        class FakeConnection:
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del method, params, timeout
+                return {"ok": True}
+
+        stdout = io.StringIO()
+        with patch("sys.stdout", stdout):
+            heartbeat_response = _backend_request(
+                FakeConnection(),
+                "agent_connector.heartbeat",
+                {"agent_login_names": ["research-agent"]},
+                timeout=10.0,
+                debug=True,
+            )
+            normal_response = _backend_request(
+                FakeConnection(),
+                "conversation.get_snapshot",
+                {"conversation_id": 1},
+                timeout=10.0,
+                debug=True,
+            )
+
+        self.assertEqual(heartbeat_response, {"ok": True})
+        self.assertEqual(normal_response, {"ok": True})
+        log_text = stdout.getvalue()
+        self.assertNotIn("agent_connector.heartbeat", log_text)
+        self.assertIn("backend.request.conversation.get_snapshot", log_text)
+        self.assertIn("backend.response.conversation.get_snapshot", log_text)
 
     def test_ollama_chat_client_does_not_duplicate_existing_tool_guidance(self) -> None:
         class FakeClient(OllamaChatClient):

@@ -809,7 +809,11 @@ class LLMRunChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
-            reasoning_visibility="summary" if trace_callback is not None else None,
+            # Trace callbacks also record tool calls/results. Do not force
+            # llm-run visible reasoning here: that switches text models into an
+            # internal structured-envelope mode and can fail otherwise normal
+            # prose answers when the model emits the wrong JSON shape.
+            reasoning_visibility=None,
             gpu_affinity=gpu_affinity,
             allow_web_tools=False,
             backend_tools=tools,
@@ -956,9 +960,11 @@ class ProviderChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
-            reasoning_visibility=(
-                "summary" if trace_callback is not None and resolved_provider.provider_name == "llm_run" else None
-            ),
+            # Trace callbacks also record tool calls/results. Do not force
+            # llm-run visible reasoning here: that switches text models into an
+            # internal structured-envelope mode and can fail otherwise normal
+            # prose answers when the model emits the wrong JSON shape.
+            reasoning_visibility=None,
             gpu_affinity=gpu_affinity,
             api_key=self._openai_api_key,
             allow_web_tools=False,
@@ -1474,6 +1480,12 @@ class AgentWorker:
             timeout=30.0,
             debug=self._config.debug,
         )
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=request_id,
+            phase="thinking",
+            event_type="agent.response.started",
+        )
         trace_callback = lambda event: self._submit_agent_response_trace(
             connection,
             response_request_id=request_id,
@@ -1495,6 +1507,12 @@ class AgentWorker:
             self._log(f"submitted management failure: {request_id}: {exc}")
             return
         if management_result is not None:
+            self._submit_agent_response_status(
+                connection,
+                response_request_id=request_id,
+                phase="finalizing",
+                event_type="agent.response.finalizing",
+            )
             _backend_request(
                 connection,
                 "agent.response.submit",
@@ -1540,10 +1558,28 @@ class AgentWorker:
             return
         if _is_connector_management_artifact(response_text):
             self._log(f"response request {request_id} produced stale management artifact; skipping submit")
+            self._submit_agent_response_status(
+                connection,
+                response_request_id=request_id,
+                phase="idle",
+                event_type="agent.response.skipped",
+            )
             return
         if not response_text:
             self._log(f"response request {request_id} produced empty text; skipping submit")
+            self._submit_agent_response_status(
+                connection,
+                response_request_id=request_id,
+                phase="idle",
+                event_type="agent.response.empty",
+            )
             return
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=request_id,
+            phase="finalizing",
+            event_type="agent.response.finalizing",
+        )
         _backend_request(
             connection,
             "agent.response.submit",
@@ -1563,6 +1599,12 @@ class AgentWorker:
         response_request_id: str,
         summary_payload: dict[str, object],
     ) -> None:
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=response_request_id,
+            phase="thinking",
+            event_type="agent.response.started",
+        )
         trace_callback = lambda event: self._submit_agent_response_trace(
             connection,
             response_request_id=response_request_id,
@@ -1595,6 +1637,12 @@ class AgentWorker:
             )
             self._log(f"submitted empty summary failure: {response_request_id}")
             return
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=response_request_id,
+            phase="finalizing",
+            event_type="agent.response.finalizing",
+        )
         _backend_request(
             connection,
             "agent.response.submit",
@@ -1614,6 +1662,12 @@ class AgentWorker:
         response_request_id: str,
         exc: BaseException,
     ) -> None:
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=response_request_id,
+            phase="finalizing",
+            event_type="agent.response.error",
+        )
         try:
             _backend_request(
                 connection,
@@ -1637,6 +1691,13 @@ class AgentWorker:
         response_request_id: str,
         event: dict[str, Any],
     ) -> None:
+        self._submit_agent_response_status(
+            connection,
+            response_request_id=response_request_id,
+            phase=_agent_response_trace_phase(event),
+            event_type=str(event.get("type") or ""),
+            tool_name=str(event.get("tool_name") or ""),
+        )
         delta = _format_agent_response_trace_event(event)
         if not delta:
             return
@@ -1655,6 +1716,35 @@ class AgentWorker:
         except Exception as exc:
             if self._config.verbose:
                 self._log(f"thinking trace skipped: {exc}")
+
+    def _submit_agent_response_status(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        phase: str,
+        event_type: str = "",
+        tool_name: str = "",
+    ) -> None:
+        params: dict[str, object] = {
+            "response_request_id": response_request_id,
+            "phase": phase,
+        }
+        if event_type:
+            params["event_type"] = event_type
+        if tool_name:
+            params["tool_name"] = tool_name
+        try:
+            _backend_request(
+                connection,
+                "agent.response.status",
+                params,
+                timeout=5.0,
+                debug=self._config.debug,
+            )
+        except Exception as exc:
+            if self._config.verbose:
+                self._log(f"response status skipped: {exc}")
 
     def _execute_backend_tool_request(
         self,
@@ -1798,6 +1888,18 @@ class AgentWorker:
                 "Connector management requires a structured admin-tool request to the connector "
                 "admin agent by a backend user with connector admin rights."
             )
+        direct_command = parse_management_command_from_request_text(request_text)
+        if direct_command.action == "list_agents":
+            self._emit_management_tool_call(trace_callback, direct_command)
+            result = self._manager.execute_management_command(
+                acting_agent=self.agent,
+                response_request=management_response_request,
+                command=direct_command,
+            )
+            self._emit_management_tool_result(trace_callback, direct_command, result.message)
+            if result.updated_agent is not None and result.updated_agent.login_name == self.agent.login_name:
+                self.agent = result.updated_agent
+            return result.message
         tool_results: list[ManagementExecutionResult] = []
 
         def _management_tool_callback(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -2217,7 +2319,11 @@ def build_response_messages(
         task_parts.append("No tools were advertised for this turn.")
     task_parts.extend(
         [
-            "Ignore prior connector-management status or error messages in the transcript; do not repeat them as your answer.",
+            (
+                "The transcript is history. Earlier failed attempts or tool errors may be useful context, but they do "
+                "not describe current tool availability. Use the tools advertised for this turn as the source of truth "
+                "for current capability, and do not simply repeat a prior failure when a new action can be attempted."
+            ),
             (
                 "If the user asks you to create, update, list, or verify connector agents, do not claim the action happened "
                 "unless this connector has already returned a persisted management receipt in this same response path."
@@ -2235,7 +2341,7 @@ def build_response_messages(
     cause_request_id = str(response_request.get("cause_request_id") or "").strip()
     details = []
     if reason:
-        details.append(f"Request reason: {reason}")
+        details.append(f"Request note (non-authoritative): {reason}")
     if cause_request_id:
         details.append(f"Cause/request id: {cause_request_id}")
     details_text = "\n".join(details) if details else "No extra request details were provided."
@@ -2411,6 +2517,23 @@ def _format_agent_response_trace_event(event: dict[str, Any]) -> str:
             result_text = "(empty result)"
         return f"\n\n**Tool result: `{tool_name}`**\n\n```text\n{result_text}\n```"
     return ""
+
+
+def _agent_response_trace_phase(event: dict[str, Any]) -> str:
+    event_type = str(event.get("type") or "").strip()
+    tool_name = str(event.get("tool_name") or "").strip()
+    normalized_tool = tool_name.casefold()
+    if event_type == "tool_call":
+        if normalized_tool in {"web_search", "web_fetch", "web_image_search"}:
+            return "searching_web"
+        if normalized_tool == "agent.address":
+            return "consulting_agent"
+        return "running_tools"
+    if event_type == "tool_result":
+        return "thinking"
+    if event_type == "thinking":
+        return "thinking"
+    return "thinking"
 
 
 def _agent_response_failure_text(exc: BaseException) -> str:
@@ -4030,10 +4153,10 @@ def _snapshot_transcript_messages(snapshot: dict[str, object], *, max_messages: 
         content = str(message.get("content_markdown") or "").strip()
         if not content:
             continue
-        if _is_connector_management_artifact(content):
-            continue
         role = _llm_role_for_message(message)
         if role is None:
+            continue
+        if role == "assistant" and _looks_like_leaked_internal_model_payload(content):
             continue
         speaker = _message_speaker(message)
         if speaker:
@@ -4048,6 +4171,18 @@ def _is_connector_management_artifact(content: str) -> bool:
         return False
     marker = "I did not modify the connector. I could not extract a supported connector management command"
     return marker in normalized
+
+
+def _looks_like_leaked_internal_model_payload(content: str) -> bool:
+    normalized = " ".join(str(content or "").split())
+    if not normalized:
+        return False
+    lowered = normalized.casefold()
+    if lowered.startswith("we need to respond to user:"):
+        return True
+    if "assistantmessage_or_tool_calls" in lowered:
+        return True
+    return False
 
 
 def _llm_role_for_message(message: dict[str, object]) -> str | None:
@@ -4109,7 +4244,10 @@ def _addressed_agent_reason(
     addressed_names = _extract_addressed_agent_names(content)
     if not addressed_names:
         return ""
-    if not {_normalize_address_name(item) for item in addressed_names} & _addressable_agent_names(agent):
+    normalized_names = {_normalize_address_name(item) for item in addressed_names}
+    if "all" in normalized_names:
+        return "directly addressed to @all"
+    if not normalized_names & _addressable_agent_names(agent):
         return ""
     label = agent.display_name.strip() or agent.login_name.strip() or "agent"
     return f"directly addressed to {label}"
@@ -4121,13 +4259,23 @@ def _message_has_explicit_agent_address(message: dict[str, object]) -> bool:
 
 
 def _extract_addressed_agent_names(content: str) -> list[str]:
-    names = re.findall(r"(?:^|\s)@([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\b", content)
-    command = re.match(r"\s*!([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\b", content)
-    if command:
-        names.append(command.group(1))
-    leading = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\s*(?=[:,!]\s*|\b(?:respond|reply)\b)", content, flags=re.IGNORECASE)
-    if leading:
-        names.append(leading.group(1))
+    text = str(content or "")
+    position = len(text) - len(text.lstrip())
+    names: list[str] = []
+    while position < len(text) and text[position] == "@":
+        match = re.match(r"@([A-Za-z0-9][A-Za-z0-9_.-]{0,80})\b", text[position:])
+        if match is None:
+            break
+        end = position + match.end()
+        next_char = text[end : end + 1]
+        if next_char and not next_char.isspace() and next_char not in {",", ":", ";"}:
+            return names
+        names.append(match.group(1))
+        position = end
+        while position < len(text) and text[position] in {",", ":", ";"}:
+            position += 1
+        while position < len(text) and text[position].isspace():
+            position += 1
     return names
 
 
@@ -4640,6 +4788,10 @@ def _debug_dump(label: str, payload: object) -> None:
     print(f"[agent-connector:debug] {label}:\n{body}", flush=True)
 
 
+def _should_debug_backend_method(method: str) -> bool:
+    return str(method or "").strip() not in {"agent.heartbeat", "agent_connector.heartbeat"}
+
+
 def _configure_line_buffered_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -4659,10 +4811,11 @@ def _backend_request(
     timeout: float,
     debug: bool = False,
 ) -> dict[str, object]:
-    if debug:
+    debug_backend_method = debug and _should_debug_backend_method(method)
+    if debug_backend_method:
         _debug_dump(f"backend.request.{method}", {"method": method, "params": params})
     response = connection.request(method, params, timeout=timeout)
-    if debug:
+    if debug_backend_method:
         _debug_dump(f"backend.response.{method}", response)
     return response
 

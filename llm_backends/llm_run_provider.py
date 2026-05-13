@@ -9,6 +9,7 @@ from .external_provider import (
     DEFAULT_EXTERNAL_TOOL_FORMAT,
     ExternalProvider,
     ExternalProviderConfig,
+    _normalize_tool_format as _normalize_external_tool_format,
 )
 
 
@@ -29,6 +30,8 @@ class LLMRunProvider(ExternalProvider):
 
     def __init__(self, config: LLMRunProviderConfig | None = None) -> None:
         self._llm_run_config = config or LLMRunProviderConfig()
+        self._model_details_by_id: dict[str, dict[str, object]] = {}
+        self._tool_format_probe_attempted: set[str] = set()
         super().__init__(
             ExternalProviderConfig(
                 base_url=self._llm_run_config.base_url,
@@ -41,34 +44,40 @@ class LLMRunProvider(ExternalProvider):
         )
 
     def _effective_tool_format(self, model: str) -> str:
-        del model
+        model_item = self._model_details_by_id.get(_normalize_model_id(model))
+        model_tool_format = _model_item_tool_format(model_item)
+        if model_tool_format != DEFAULT_EXTERNAL_TOOL_FORMAT:
+            return model_tool_format
         return DEFAULT_EXTERNAL_TOOL_FORMAT
+
+    def stream_response(
+        self,
+        request: ProviderStreamRequest,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> Iterable[ProviderStreamEvent]:
+        if _request_may_use_tools(request):
+            # Populate per-model tool metadata before ExternalProvider chooses a
+            # transport. llm-run exposes Harmony/JSON hints via model inventory,
+            # not provider-wide capabilities.
+            self.capabilities()
+            self._ensure_model_tool_metadata(request.model)
+        yield from super().stream_response(request, stop_requested=stop_requested)
+
+    def model_details(self) -> list[dict[str, object]]:
+        return self._model_details_from_path("/v1/models")
 
     def list_models(self) -> list[str]:
         return self.available_models()
 
     def available_model_details(self) -> list[dict[str, object]]:
-        return _model_items_from_payload(
-            self._request_json(
-                "GET",
-                "/v1/models/available",
-                auth_token=self._config.api_key,
-                timeout=min(self._config.request_timeout_seconds, 30.0),
-            )
-        )
+        return self._model_details_from_path("/v1/models/available")
 
     def available_models(self) -> list[str]:
         return _model_ids(self.available_model_details())
 
     def loaded_model_details(self) -> list[dict[str, object]]:
-        return _model_items_from_payload(
-            self._request_json(
-                "GET",
-                "/v1/models/loaded",
-                auth_token=self._config.api_key,
-                timeout=min(self._config.request_timeout_seconds, 30.0),
-            )
-        )
+        return self._model_details_from_path("/v1/models/loaded")
 
     def loaded_models(self) -> list[str]:
         return _model_ids(self.loaded_model_details())
@@ -84,6 +93,44 @@ class LLMRunProvider(ExternalProvider):
             auth_token=self._config.api_key,
             timeout=min(self._config.request_timeout_seconds, 30.0),
         )
+
+    def _model_details_from_path(self, path: str) -> list[dict[str, object]]:
+        items = _model_items_from_payload(
+            self._request_json(
+                "GET",
+                path,
+                auth_token=self._config.api_key,
+                timeout=min(self._config.request_timeout_seconds, 30.0),
+            )
+        )
+        self._remember_model_details(items)
+        return items
+
+    def _ensure_model_tool_metadata(self, model: str) -> None:
+        normalized_model = _normalize_model_id(model)
+        if not normalized_model:
+            return
+        cached = self._model_details_by_id.get(normalized_model)
+        if _model_item_tool_format(cached) != DEFAULT_EXTERNAL_TOOL_FORMAT:
+            return
+        if normalized_model in self._tool_format_probe_attempted:
+            return
+        self._tool_format_probe_attempted.add(normalized_model)
+        for loader in (self.model_details, self.available_model_details, self.loaded_model_details):
+            try:
+                items = loader()
+            except Exception:
+                continue
+            for item in items:
+                if _model_item_matches_id(item, normalized_model):
+                    return
+
+    def _remember_model_details(self, items: list[dict[str, object]]) -> None:
+        for item in items:
+            for key in ("id", "name", "label"):
+                model_id = _normalize_model_id(item.get(key))
+                if model_id:
+                    self._model_details_by_id[model_id] = dict(item)
 
 
 class LLMRunPoolProvider:
@@ -121,11 +168,41 @@ class LLMRunPoolProvider:
         *,
         stop_requested: Callable[[], bool] | None = None,
     ) -> Iterable[ProviderStreamEvent]:
-        provider_index = self._select_provider_index(request)
-        provider = self._providers[provider_index]
-        for event in provider.stream_response(request, stop_requested=stop_requested):
-            self._remember_response_route(event.response_id, provider_index)
-            yield event
+        previous_response_id = str(request.previous_response_id or "").strip()
+        provider_indices = (
+            (self._select_provider_index(request),)
+            if previous_response_id
+            else self._candidate_provider_indices(request)
+        )
+        last_error: Exception | None = None
+        attempted_labels: list[str] = []
+        attempted_indices: set[int] = set()
+        while provider_indices:
+            for provider_index in provider_indices:
+                attempted_indices.add(provider_index)
+                attempted_labels.append(_backend_label(self._configs[provider_index], provider_index))
+                provider = self._providers[provider_index]
+                yielded_event = False
+                try:
+                    for event in provider.stream_response(request, stop_requested=stop_requested):
+                        yielded_event = True
+                        self._remember_response_route(event.response_id, provider_index)
+                        yield event
+                    return
+                except Exception as exc:
+                    if yielded_event or previous_response_id or not _looks_like_backend_connection_failure(exc):
+                        raise
+                    last_error = exc
+                    continue
+            if previous_response_id:
+                break
+            provider_indices = self._available_provider_indices(request, exclude=attempted_indices)
+        if last_error is not None:
+            labels = ", ".join(attempted_labels)
+            raise LLMProviderError(
+                f"All candidate llm-run backends failed before starting a response"
+                f" ({labels or 'none'}); last error: {last_error}"
+            ) from last_error
 
     def retrieve_response(self, request: ProviderStreamRequest, response_id: str) -> ProviderResponse:
         provider_index = self._provider_index_for_response_id(response_id)
@@ -168,20 +245,49 @@ class LLMRunPoolProvider:
         if not model:
             raise LLMProviderError("A model name is required.")
         gpu_affinity = str(getattr(request, "gpu_affinity", "") or "").strip()
-        loaded_index = self._first_provider_with_model(model, loaded=True, gpu_affinity=gpu_affinity)
-        if loaded_index is not None:
-            return loaded_index
-        available_index = self._first_provider_with_model(model, loaded=False, gpu_affinity=gpu_affinity)
-        if available_index is not None:
-            return available_index
+        candidate_indices = self._candidate_provider_indices_for_model(model, gpu_affinity=gpu_affinity)
+        if candidate_indices:
+            return candidate_indices[0]
         backend_labels = ", ".join(_backend_label(config, index) for index, config in enumerate(self._configs))
         raise LLMProviderError(
             f"Model {model!r} is not loaded or available on any configured llm-run backend"
             f" ({backend_labels or 'none'})."
         )
 
-    def _first_provider_with_model(self, model: str, *, loaded: bool, gpu_affinity: str) -> int | None:
+    def _candidate_provider_indices(self, request: ProviderStreamRequest) -> tuple[int, ...]:
+        model = str(request.model or "").strip()
+        if not model:
+            raise LLMProviderError("A model name is required.")
+        gpu_affinity = str(getattr(request, "gpu_affinity", "") or "").strip()
+        candidate_indices = self._candidate_provider_indices_for_model(model, gpu_affinity=gpu_affinity)
+        if candidate_indices:
+            return candidate_indices
+        backend_labels = ", ".join(_backend_label(config, index) for index, config in enumerate(self._configs))
+        raise LLMProviderError(
+            f"Model {model!r} is not loaded or available on any configured llm-run backend"
+            f" ({backend_labels or 'none'})."
+        )
+
+    def _candidate_provider_indices_for_model(self, model: str, *, gpu_affinity: str) -> tuple[int, ...]:
+        loaded_indices = self._provider_indices_with_model(model, loaded=True, gpu_affinity=gpu_affinity)
+        if loaded_indices:
+            return loaded_indices
+        return self._provider_indices_with_model(model, loaded=False, gpu_affinity=gpu_affinity)
+
+    def _available_provider_indices(self, request: ProviderStreamRequest, *, exclude: set[int]) -> tuple[int, ...]:
+        model = str(request.model or "").strip()
+        if not model:
+            return ()
+        gpu_affinity = str(getattr(request, "gpu_affinity", "") or "").strip()
+        return tuple(
+            index
+            for index in self._provider_indices_with_model(model, loaded=False, gpu_affinity=gpu_affinity)
+            if index not in exclude
+        )
+
+    def _provider_indices_with_model(self, model: str, *, loaded: bool, gpu_affinity: str) -> tuple[int, ...]:
         method_name = "loaded_model_details" if loaded else "available_model_details"
+        indices: list[int] = []
         for index, provider in enumerate(self._providers):
             getter = getattr(provider, method_name)
             try:
@@ -189,8 +295,8 @@ class LLMRunPoolProvider:
             except Exception:
                 continue
             if any(_model_item_matches(item, model=model, gpu_affinity=gpu_affinity, loaded=loaded) for item in model_items):
-                return index
-        return None
+                indices.append(index)
+        return tuple(indices)
 
     def _provider_index_for_response_id(self, response_id: str) -> int | None:
         normalized = str(response_id or "").strip()
@@ -240,6 +346,37 @@ def _model_ids(items: list[dict[str, object]]) -> list[str]:
         if name and name not in names:
             names.append(name)
     return names
+
+
+def _normalize_model_id(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _model_item_matches_id(item: dict[str, object], model: str) -> bool:
+    normalized_model = _normalize_model_id(model)
+    return any(_normalize_model_id(item.get(key)) == normalized_model for key in ("id", "name", "label"))
+
+
+def _model_item_tool_format(item: dict[str, object] | None) -> str:
+    if not item:
+        return DEFAULT_EXTERNAL_TOOL_FORMAT
+    tool_info = item.get("tool_info")
+    candidates: list[object] = []
+    if isinstance(tool_info, dict):
+        candidates.extend([tool_info.get("tool_format"), tool_info.get("tool_protocol")])
+    candidates.extend([item.get("tool_format"), item.get("tool_protocol")])
+    for candidate in candidates:
+        normalized = _normalize_external_tool_format(candidate)
+        if normalized != DEFAULT_EXTERNAL_TOOL_FORMAT:
+            return normalized
+    return DEFAULT_EXTERNAL_TOOL_FORMAT
+
+
+def _request_may_use_tools(request: ProviderStreamRequest) -> bool:
+    return bool(
+        (request.backend_tools and request.backend_tool_callback is not None)
+        or (request.allow_remote_file_tools and request.remote_tool_callback is not None)
+    )
 
 
 def _unique_model_ids(models: list[str]) -> list[str]:
@@ -337,6 +474,26 @@ def _backend_label(config: LLMRunProviderConfig, index: int) -> str:
     if name and base_url:
         return f"{name}={base_url}"
     return name or base_url or f"backend_{index + 1}"
+
+
+def _looks_like_backend_connection_failure(error: Exception) -> bool:
+    lowered = str(error or "").strip().lower()
+    if not lowered:
+        return False
+    return any(
+        marker in lowered
+        for marker in (
+            "connection refused",
+            "connection reset",
+            "connection aborted",
+            "connection timed out",
+            "timed out",
+            "no route to host",
+            "network is unreachable",
+            "temporary failure in name resolution",
+            "name or service not known",
+        )
+    )
 
 
 __all__ = [

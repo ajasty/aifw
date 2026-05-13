@@ -184,6 +184,21 @@ class RemoteConversationServiceTests(unittest.TestCase):
 
         self.assertEqual(payload["visual_role"], "assistant")
         self.assertEqual(payload["display_role"], "Agent")
+        self.assertEqual(payload["copy_text"], "hello")
+
+    def test_build_message_payload_includes_raw_copy_text(self) -> None:
+        markdown = "Answer\n\n```python\nprint('ok')\n```"
+        message = Message(
+            id=11,
+            conversation_id=1,
+            role="assistant",
+            content_markdown=markdown,
+        )
+
+        payload = self.service.build_message_payload(message)
+
+        self.assertEqual(payload["copy_text"], markdown)
+        self.assertIn("copy-code-button", str(payload["html"]))
 
     def test_build_tool_message_payload_includes_request_arguments(self) -> None:
         message = Message(

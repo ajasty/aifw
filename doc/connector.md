@@ -150,6 +150,9 @@ Role-agent connectors may stream diagnostic thinking/tool trace back with
 messages with `content_structured_json.kind = "thinking_feedback"` linked to the
 response request and includes the serialized tool message in the
 `conversation.changed` event so UIs can update directly.
+Connectors may also send transient status phases with `agent.response.status`;
+the backend relays those as `chat.progress` updates so UIs can show
+thinking/tool/finalizing/idle state without adding transcript messages.
 
 For unsolicited room turns, connectors should call `agent.raise_hand` whenever
 the agent wants to speak. The connector should include its estimated `score` and

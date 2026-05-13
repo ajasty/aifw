@@ -11,6 +11,10 @@ client. The implementation sources are:
 - `llm-run/src/llm_run/service.py`: response lifecycle, storage, continuation
 - `llm-run/src/llm_run/protocol.py`: payload parsing and response records
 - `llm-run/src/llm_run/runtime.py`: model contract enforcement and output parsing
+- `llm-run/src/llm_run/model.py`: model loading, inference, diagnostics
+- `llm-run/src/llm_run/device.py`: device resolution, memory, capabilities, placement helpers
+- `llm-run/src/llm_run/tokenizer.py`: tokenizer loading, tool-format detection, special-token helpers
+- `llm-run/src/llm_run/quantizer.py`: quantization dependency checks and load configuration
 - `llm-run/src/llm_run/workspace_adapter.py`: reference workspace-style client
 - `llm-run/src/llm_run/cli.py`: reference command-line client
 
@@ -40,6 +44,7 @@ The current service supports:
 - Automatic oldest-idle model eviction before CUDA loads when local model size
   can be estimated.
 - Configured model inventory and loaded-model inventory with memory details.
+- Device inventory with CPU/CUDA/MPS capabilities, memory, and runtime placement policy.
 - Backend-executed tool calling through a `requires_tool_outputs` round trip.
 - Text, JSON object, and shallow JSON schema response controls for text models.
 - Reasoning effort prompt guidance and optional visible reasoning fields.
@@ -81,6 +86,7 @@ The built-in client is useful for manual validation:
 ```bash
 PYTHONPATH=src python3 -m llm_run.cli --url http://127.0.0.1:8080 --capabilities
 PYTHONPATH=src python3 -m llm_run.cli --url http://127.0.0.1:8080 --models
+PYTHONPATH=src python3 -m llm_run.cli --url http://127.0.0.1:8080 --devices
 PYTHONPATH=src python3 -m llm_run.cli --url http://127.0.0.1:8080 \
   --body '{"model":"example","messages":[{"role":"user","content":"Say hi"}],"latest_user_text":"Say hi"}'
 ```
@@ -116,6 +122,7 @@ auth returns:
 | `GET` | `/v1/models` | none | JSON model list |
 | `GET` | `/v1/models/available` | none | explicit alias for JSON model list |
 | `GET` | `/v1/models/loaded` | none | loaded model list with memory/details |
+| `GET` | `/v1/devices` | none | device list with memory, capabilities, and runtime placement policy |
 | `POST` | `/v1/responses` | provider request JSON | JSON response record |
 | `POST` | `/v1/responses/stream` | provider request JSON | chunked NDJSON stream |
 | `GET` | `/v1/responses/{response_id}` | none | JSON response record |
@@ -140,7 +147,8 @@ Unknown endpoints return a JSON error with code `not_found`.
   "supports_reasoning_effort": true,
   "supports_web_search": false,
   "supports_model_unload": true,
-  "supports_model_inventory": true
+  "supports_model_inventory": true,
+  "supports_device_inventory": true
 }
 ```
 
@@ -161,6 +169,18 @@ features on them.
       "architecture": "causal_lm",
       "input_format": "text",
       "output_format": "text",
+      "tool_format": "harmony",
+      "llm_flavor": "gpt",
+      "tool_info": {
+        "supports_tools": true,
+        "tool_format": "harmony",
+        "llm_flavor": "gpt",
+        "native_tool_calls": true,
+        "tool_call_stop_tokens": ["<|call|>"],
+        "tool_call_transport": "requires_tool_outputs",
+        "tool_output_transport": "previous_response_id+tool_outputs"
+      },
+      "autoload": true,
       "supports_reasoning_effort": true,
       "supports_tools": true,
       "configured_device": "auto",
@@ -179,6 +199,10 @@ emitted by the current code. Other fields are present when meaningful:
 - `context_window`, after a model has been loaded
 - `supports_reasoning_effort`, true for `output_format: text`
 - `supports_tools`, true for `output_format: text`
+- `tool_format`, currently `harmony` or `json` when detected or configured
+- `llm_flavor`, currently `generic` or `gpt` when configured or detected
+- `tool_info`, explicit per-model tool protocol metadata
+- `autoload`, true when the model is configured to load during server startup
 - `loaded`, explicit boolean; true after lazy loading and false after unload
 - `configured_device`
 - `resolved_device`
@@ -187,6 +211,36 @@ emitted by the current code. Other fields are present when meaningful:
 - `dtype`, after a model has been loaded
 
 Client code should tolerate missing optional fields.
+
+`tool_format` is a per-model hint for clients that own tool serialization or
+validation upstream of `llm-run`. It may be configured explicitly in YAML, or
+auto-detected from local GPT-OSS/Harmony model configs and tokenizer chat
+templates. Clients should treat a missing value as the default JSON-style
+structured envelope used by this protocol.
+
+`tool_info` is the preferred machine-readable field for clients that need to
+format or validate tools before sending a response request. It is emitted on
+model cards even when the legacy top-level `tool_format` is absent. For generic
+text models with tools, `tool_info.tool_format` is `json`; for GPT-OSS/Harmony
+models it is `harmony`, `llm_flavor` is `gpt`, `native_tool_calls` is true, and
+the model may emit native Harmony tool-call tokens ending with `<|call|>`. In
+that case the client should still use the normal llm-run transport: return the
+model's `requires_tool_outputs` response to the backend executor, then continue
+with `previous_response_id` and `tool_outputs`.
+
+`autoload: true` is a per-model startup setting. The reference server loads
+autoload models before binding the HTTP listener, using the same load path as a
+normal request. If startup autoload fails, startup fails instead of deferring
+the failure to the first request.
+
+When the server config has `runtime.verbose: true` (or `runtime.debug: true`),
+the runtime prints a `llm-run model_load_diagnostics` JSON record immediately
+after each lazy model load. This is a server log, not an HTTP response. It
+summarizes resolved load settings, selected Hugging Face model config fields,
+actual device map/module placement, layer counts by device, CPU/disk offload
+counts, tensor and CUDA allocator memory, and first-layer implementation
+details. Client validators can use it to confirm whether a model was placed on
+one GPU, split across devices, or offloaded.
 
 `GET /v1/models/available` returns the same payload as `/v1/models`. It exists
 for clients that want the protocol path to say explicitly that this is the list
@@ -212,6 +266,18 @@ of configured models available for lazy loading.
       "input_format": "text",
       "output_format": "text",
       "prompt_style": "auto",
+      "tool_format": "harmony",
+      "llm_flavor": "gpt",
+      "tool_info": {
+        "supports_tools": true,
+        "tool_format": "harmony",
+        "llm_flavor": "gpt",
+        "native_tool_calls": true,
+        "tool_call_stop_tokens": ["<|call|>"],
+        "tool_call_transport": "requires_tool_outputs",
+        "tool_output_transport": "previous_response_id+tool_outputs"
+      },
+      "autoload": true,
       "device": "cuda:0",
       "device_map": "auto",
       "quantization": "none",
@@ -249,6 +315,87 @@ process allocator memory when quantization, tied weights, offload, allocator
 fragmentation, or framework caches are involved. When CUDA is available,
 `memory.cuda.devices` reports allocator `allocated` and `reserved` memory per
 visible CUDA device.
+
+## Device Inventory
+
+`GET /v1/devices` returns the runtime's view of available compute devices and
+the placement policy that future model loads will use:
+
+```json
+{
+  "devices": [
+    {
+      "id": "cpu",
+      "type": "cpu",
+      "available": true,
+      "torch_device": "cpu",
+      "capabilities": {
+        "threads": 16,
+        "interop_threads": 16
+      }
+    },
+    {
+      "id": "cuda:0",
+      "type": "cuda",
+      "index": 0,
+      "available": true,
+      "torch_device": "cuda:0",
+      "current": true,
+      "capabilities": {
+        "cuda_version": "12.4",
+        "bf16": true,
+        "fp16": true,
+        "fp8": false,
+        "compute_capability": {"major": 8, "minor": 9, "label": "8.9"},
+        "name": "NVIDIA GeForce RTX 4090",
+        "multiprocessor_count": 128,
+        "total_memory_bytes": 25393963008,
+        "total_memory": "23.65 GiB"
+      },
+      "memory": {
+        "free_bytes": 24739069952,
+        "free": "23.04 GiB",
+        "total_bytes": 25393963008,
+        "total": "23.65 GiB",
+        "allocated_bytes": 0,
+        "allocated": "0 B",
+        "reserved_bytes": 0,
+        "reserved": "0 B"
+      }
+    }
+  ],
+  "count": 2,
+  "cuda": {
+    "available": true,
+    "device_count": 1,
+    "version": "12.4"
+  },
+  "mps": {
+    "available": false,
+    "built": false
+  },
+  "runtime": {
+    "configured_device": "auto",
+    "gpu_affinity": null,
+    "configured_device_map": null,
+    "max_memory": null,
+    "offload_folder": "offload",
+    "offload_buffers": true,
+    "max_gpu_memory": null,
+    "max_cpu_memory": null,
+    "partitioned_or_limited_device_placement": false,
+    "resolved_device": "cuda:0"
+  }
+}
+```
+
+Clients can use this endpoint before loading a model to validate whether CUDA,
+MPS, BF16, or FP8 are available, whether a specific GPU is visible, and how much
+free/reserved allocator memory is currently reported. The `runtime` object
+describes configured placement, offload, max-memory limits, and the resolved
+default device. If a device setting is invalid, the runtime payload includes an
+error object such as `resolution_error` or `device_map_error` rather than hiding
+the relevant configuration values.
 
 ## Model Contracts
 
@@ -319,7 +466,6 @@ Full request shape:
   "max_output_tokens": 512,
   "reasoning_effort": "medium",
   "reasoning_visibility": "summary",
-  "gpu_affinity": "cuda:0",
   "previous_response_id": "resp_000001_deadbeef",
   "conversation_id": 42,
   "assistant_message_id": 999,
@@ -354,7 +500,6 @@ Validation rules:
 - `messages`, `tools`, and `tool_outputs` must be arrays when present.
 - `metadata` must be an object when present.
 - `temperature` must be numeric when present.
-- `gpu_affinity`, when present, must identify a valid local GPU/device target.
 - `max_output_tokens`, `conversation_id`, and `assistant_message_id` must be integers when present.
 - Unknown top-level fields are ignored by the current parser.
 
@@ -391,23 +536,6 @@ Tool outputs:
 
 `tool_call_id` is required. `tool_outputs` require `previous_response_id`; using
 tool outputs without a prior response returns `422 invalid_tool_state`.
-
-## GPU Affinity
-
-Clients can optionally request a model on a specific local GPU/device by sending
-top-level `gpu_affinity`:
-
-```json
-{"model": "example", "latest_user_text": "Say hi", "gpu_affinity": "cuda:1"}
-```
-
-Accepted spellings are normalized by the service. Clients may use values such
-as `cuda:0`, `cuda0`, `gpu0`, or `0`; invalid targets return
-`422 invalid_gpu_affinity`. When affinity is supplied, clients should prefer a
-backend whose loaded-model inventory already reports that model on the matching
-`device`, `resolved_device`, `configured_device`, `device_map`, or memory
-device fields. If the model is only available, sending the request with
-`gpu_affinity` lets `llm-run` load it on the requested device before inference.
 
 ## Response Formats
 
@@ -1041,18 +1169,19 @@ A minimal client implementation should pass these checks:
 2. Fetch `/v1/models`; record `id`, `input_format`, and `output_format`, and tolerate missing optional metadata.
 3. Fetch `/v1/models/available`; verify it has the same configured model list semantics as `/v1/models`.
 4. Fetch `/v1/models/loaded`; verify it returns only loaded models and memory/context details when a model has been loaded.
-5. Send a sync text request with `messages` and `latest_user_text`; expect `status: completed`, `text`, and optional `usage`.
-6. Send the same request to `/v1/responses/stream`; parse NDJSON lines, concatenate `response.delta`, and accept exactly one terminal event.
-7. Retrieve the sync response by `response_id`; verify the public response fields match.
-8. Send malformed JSON; verify a non-2xx JSON error with `error.code`.
-9. Send an unknown model; expect `404 model_not_found`.
-10. If auth is configured, verify missing auth returns `401 unauthorized`.
-11. If using tools, handle `requires_tool_outputs`, execute tools outside `llm-run`, and continue with `previous_response_id` plus `tool_outputs`.
-12. If using JSON output, verify `output_json` is parsed JSON and `text` is serialized JSON.
-13. If using non-text model contracts, avoid tools, tool outputs, visible reasoning, and non-text `response_format`.
-14. If using tensor models, send `metadata.input_tensors` and validate symbolic tensor payloads in `output_json`.
-15. If supporting cancellation, store the `response_id` from `response.started`, call `/cancel`, and handle `incomplete_reason: cancelled`.
-16. If supporting model unload, call `/v1/models/{model_id}/unload`, verify `loaded: false` in `/v1/models`, and verify the next request reloads lazily.
+5. Fetch `/v1/devices`; verify CPU is present and use runtime/device capability fields to decide whether to run CUDA-specific checks.
+6. Send a sync text request with `messages` and `latest_user_text`; expect `status: completed`, `text`, and optional `usage`.
+7. Send the same request to `/v1/responses/stream`; parse NDJSON lines, concatenate `response.delta`, and accept exactly one terminal event.
+8. Retrieve the sync response by `response_id`; verify the public response fields match.
+9. Send malformed JSON; verify a non-2xx JSON error with `error.code`.
+10. Send an unknown model; expect `404 model_not_found`.
+11. If auth is configured, verify missing auth returns `401 unauthorized`.
+12. If using tools, handle `requires_tool_outputs`, execute tools outside `llm-run`, and continue with `previous_response_id` plus `tool_outputs`.
+13. If using JSON output, verify `output_json` is parsed JSON and `text` is serialized JSON.
+14. If using non-text model contracts, avoid tools, tool outputs, visible reasoning, and non-text `response_format`.
+15. If using tensor models, send `metadata.input_tensors` and validate symbolic tensor payloads in `output_json`.
+16. If supporting cancellation, store the `response_id` from `response.started`, call `/cancel`, and handle `incomplete_reason: cancelled`.
+17. If supporting model unload, call `/v1/models/{model_id}/unload`, verify `loaded: false` in `/v1/models`, and verify the next request reloads lazily.
 
 ## Reference Client Behavior
 
@@ -1063,6 +1192,7 @@ PYTHONPATH=src python3 -m llm_run.cli --capabilities
 PYTHONPATH=src python3 -m llm_run.cli --models
 PYTHONPATH=src python3 -m llm_run.cli --available-models
 PYTHONPATH=src python3 -m llm_run.cli --loaded-models
+PYTHONPATH=src python3 -m llm_run.cli --devices
 PYTHONPATH=src python3 -m llm_run.cli --stream --request-file request.json
 PYTHONPATH=src python3 -m llm_run.cli --retrieve resp_000001_deadbeef1234
 PYTHONPATH=src python3 -m llm_run.cli --cancel resp_000001_deadbeef1234
@@ -1081,8 +1211,8 @@ The workspace adapter maps protocol stream events to workspace-style events:
 | `response.error` | `error` |
 | `response.requires_tool_outputs` | executes `backend_tool_callback`, then continues |
 
-It also exposes `available_models()`, `loaded_models()`, and
-`unload_model(model_id)` as thin wrappers around the model inventory and unload
+It also exposes `available_models()`, `loaded_models()`, `devices()`, and
+`unload_model(model_id)` as thin wrappers around the inventory and unload
 endpoints.
 
 Use `llm-run/tests/test_service_http.py` and

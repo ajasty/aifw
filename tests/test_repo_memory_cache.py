@@ -202,6 +202,52 @@ class RepoMemoryCacheTests(unittest.TestCase):
 
             self.assertIn("Use read_span", str(exc_info.exception))
 
+    def test_read_file_falls_back_when_tree_sitter_parser_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            alpha_path = root / "alpha.py"
+            alpha_path.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(TreeSitterRepoIndexer, "watch_root", autospec=True),
+                mock.patch.object(TreeSitterRepoIndexer, "_parser_for_language", autospec=True, return_value=None),
+            ):
+                toolbox = RepositoryMemoryToolbox(roots=[root], resolve_path=lambda value: Path(value).resolve(strict=False))
+                try:
+                    result = toolbox.execute("read_file", {"path": str(alpha_path)})
+                    reindexed = toolbox.execute("reindex_file", {"path": str(alpha_path)})
+                finally:
+                    toolbox.close()
+
+            self.assertEqual(result["content"], "def alpha():\n    return 1\n")
+            self.assertEqual(result["path"], str(alpha_path.resolve(strict=False)))
+            self.assertEqual(reindexed["indexed"], True)
+            self.assertEqual(reindexed["parser_available"], False)
+            self.assertEqual(reindexed["symbol_count"], 0)
+
+    def test_read_file_falls_back_when_tree_sitter_parser_has_no_parse_method(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            alpha_path = root / "alpha.py"
+            alpha_path.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(TreeSitterRepoIndexer, "watch_root", autospec=True),
+                mock.patch.object(TreeSitterRepoIndexer, "_parser_for_language", autospec=True, return_value=object()),
+            ):
+                toolbox = RepositoryMemoryToolbox(roots=[root], resolve_path=lambda value: Path(value).resolve(strict=False))
+                try:
+                    result = toolbox.execute("read_file", {"path": str(alpha_path)})
+                    reindexed = toolbox.execute("reindex_file", {"path": str(alpha_path)})
+                finally:
+                    toolbox.close()
+
+            self.assertEqual(result["content"], "def alpha():\n    return 1\n")
+            self.assertEqual(reindexed["indexed"], True)
+            self.assertEqual(reindexed["parser_available"], False)
+            self.assertEqual(reindexed["reason"], "parser_missing_parse")
+            self.assertEqual(reindexed["symbol_count"], 0)
+
     def test_repo_memory_read_file_suggests_repo_rooted_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_root = Path(temp_dir)

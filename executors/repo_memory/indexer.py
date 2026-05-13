@@ -11,10 +11,16 @@ from .memory import RepoMemoryStore
 from .types import Edge, FileRecord, SymbolRecord
 
 try:
-    from tree_sitter import Node
-    from tree_sitter_language_pack import get_parser
+    from tree_sitter import Language, Node, Parser
 except Exception:  # pragma: no cover - dependency import
+    Language = Any  # type: ignore[assignment]
     Node = Any  # type: ignore[assignment]
+    Parser = None  # type: ignore[assignment]
+
+try:
+    from tree_sitter_language_pack import get_language, get_parser
+except Exception:  # pragma: no cover - dependency import
+    get_language = None
     get_parser = None
 
 try:
@@ -240,12 +246,33 @@ class TreeSitterRepoIndexer:
         if language is None:
             removed = self._store.remove_file(str(resolved))
             return {"path": str(resolved), "indexed": False, "reason": "unsupported_language", **removed}
-        parser = self._parser_for_language(language)
-        if parser is None:
-            raise RuntimeError(f"No tree-sitter parser is available for language '{language}'.")
         source = resolved.read_bytes()
         sha256 = compute_sha256_bytes(source)
-        tree = parser.parse(source)
+        parser = self._parser_for_language(language)
+        if parser is None:
+            return self._replace_file_without_symbols(
+                resolved,
+                language=language,
+                sha256=sha256,
+                reason="parser_unavailable",
+            )
+        parse = getattr(parser, "parse", None)
+        if not callable(parse):
+            return self._replace_file_without_symbols(
+                resolved,
+                language=language,
+                sha256=sha256,
+                reason="parser_missing_parse",
+            )
+        try:
+            tree = parse(source)
+        except Exception:
+            return self._replace_file_without_symbols(
+                resolved,
+                language=language,
+                sha256=sha256,
+                reason="parser_failed",
+            )
         symbols, edges = self._extract_symbols_and_edges(
             path=resolved,
             language=language,
@@ -300,15 +327,46 @@ class TreeSitterRepoIndexer:
         parser = self._parser_by_language.get(language)
         if parser is not None or language in self._parser_by_language:
             return parser
-        if get_parser is None:
-            self._parser_by_language[language] = None
-            return None
-        try:
-            parser = get_parser(language)
-        except Exception:
-            parser = None
+        parser = None
+        if get_parser is not None:
+            try:
+                parser = _coerce_tree_sitter_parser(get_parser(language))
+            except Exception:
+                parser = None
+        if parser is None:
+            parser = _parser_from_language_pack(language)
+        if parser is None and language == "python":
+            parser = _parser_from_tree_sitter_python()
         self._parser_by_language[language] = parser
         return parser
+
+    def _replace_file_without_symbols(
+        self,
+        resolved: Path,
+        *,
+        language: str,
+        sha256: str,
+        reason: str,
+    ) -> dict[str, object]:
+        file_record = FileRecord(
+            path=str(resolved),
+            language=language,
+            sha256=sha256,
+            mtime=float(resolved.stat().st_mtime),
+            summary=_build_file_summary(language, []),
+        )
+        replacement = self._store.replace_file_index(file_record=file_record, symbols=[], edges=[])
+        if not self._is_under_watched_root(resolved):
+            self.watch_root(resolved.parent)
+        return {
+            "path": str(resolved),
+            "indexed": True,
+            "language": language,
+            "sha256": sha256,
+            "parser_available": False,
+            "reason": reason,
+            **replacement,
+        }
 
     def _is_under_watched_root(self, path: Path) -> bool:
         resolved = path.resolve(strict=False)
@@ -843,3 +901,59 @@ def _build_file_summary(language: str, symbols: list[SymbolRecord]) -> str:
         counts[symbol.kind] = counts.get(symbol.kind, 0) + 1
     parts = [f"{kind}={counts[kind]}" for kind in sorted(counts)]
     return f"{language} file with {len(symbols)} symbols ({', '.join(parts)})"
+
+
+def _coerce_tree_sitter_parser(candidate: object) -> object | None:
+    parse = getattr(candidate, "parse", None)
+    return candidate if callable(parse) else None
+
+
+def _parser_from_language_pack(language: str) -> object | None:
+    if get_language is None:
+        return None
+    try:
+        language_object = get_language(language)
+    except Exception:
+        return None
+    return _parser_from_language_object(language_object)
+
+
+def _parser_from_tree_sitter_python() -> object | None:
+    try:
+        import tree_sitter_python  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        raw_language = tree_sitter_python.language()
+    except Exception:
+        return None
+    language_object = _coerce_tree_sitter_language(raw_language)
+    return _parser_from_language_object(language_object)
+
+
+def _coerce_tree_sitter_language(language_object: object) -> object:
+    if Language is Any:
+        return language_object
+    try:
+        return Language(language_object)  # type: ignore[call-arg]
+    except Exception:
+        return language_object
+
+
+def _parser_from_language_object(language_object: object) -> object | None:
+    if Parser is None:
+        return None
+    try:
+        return _coerce_tree_sitter_parser(Parser(language_object))  # type: ignore[misc]
+    except Exception:
+        pass
+    try:
+        parser = Parser()  # type: ignore[operator]
+        set_language = getattr(parser, "set_language", None)
+        if callable(set_language):
+            set_language(language_object)
+        else:
+            setattr(parser, "language", language_object)
+        return _coerce_tree_sitter_parser(parser)
+    except Exception:
+        return None

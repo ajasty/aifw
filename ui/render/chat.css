@@ -194,6 +194,27 @@ body {
   letter-spacing: 0;
 }
 
+.copy-message-button {
+  flex: 0 0 auto;
+  min-width: 48px;
+  height: 24px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: var(--panel-elevated);
+  color: var(--text);
+  padding: 0 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.copy-message-button:hover {
+  border-color: var(--accent);
+}
+
+.copy-message-button[hidden] {
+  display: none;
+}
+
 .message-body {
   padding: 14px 16px 18px;
   font-size: 14px;

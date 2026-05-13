@@ -10,6 +10,9 @@ Change log for backend and client communication protocols to help migrate extern
   `chat.append_message`. The backend removes the target role=`agent`
   conversation membership, unsubscribes the bot account, and returns a private
   command result instead of persisting the command as a chat message.
+- Added `agent.response.status` so role=`agent` connectors can send transient
+  thinking/tool/finalizing/idle phase updates through the backend's
+  `chat.progress` event path.
 
 ## 22
 

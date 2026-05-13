@@ -8,6 +8,7 @@ from ui.render.tool_message import tool_message_markdown
 
 
 def build_message_payload(message: Message) -> dict[str, object]:
+    markdown = message_markdown_for_payload(message)
     return {
         "id": message.id,
         "role": message.role,
@@ -17,7 +18,8 @@ def build_message_payload(message: Message) -> dict[str, object]:
         "created_at": message.created_at,
         "updated_at": message.updated_at,
         "meta_text": build_message_meta_text(message),
-        "html": render_markdown(message_markdown_for_payload(message)),
+        "copy_text": markdown,
+        "html": render_markdown(markdown),
     }
 
 

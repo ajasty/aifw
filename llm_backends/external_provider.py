@@ -79,6 +79,7 @@ class _ExternalRoundResult:
     completed: bool = False
     incomplete_reason: str | None = None
     error_message: str | None = None
+    requires_tool_outputs: bool = False
     tool_calls: list[_ExternalToolCall] | None = None
 
 
@@ -323,7 +324,7 @@ class ExternalProvider:
         response_id = result.response_id
         if response_id:
             yield ProviderStreamEvent(type="response.created", response_id=response_id, phase="thinking")
-        if result.tool_calls:
+        if result.requires_tool_outputs:
             if result.reasoning:
                 yield ProviderStreamEvent(type="response.thinking.done", response_id=response_id, text=result.reasoning, phase="thinking")
             raise LLMProviderError("External provider requested tool outputs, but no tool handling path was available.")
@@ -434,6 +435,7 @@ class ExternalProvider:
                         result.response_id = parsed.response_id or result.response_id
                         result.reasoning = parsed.reasoning or result.reasoning
                         result.usage = parsed.usage or result.usage
+                        result.requires_tool_outputs = True
                         result.tool_calls = parsed.tool_calls or []
                     elif parsed.type == "response.failed":
                         raise LLMProviderError(parsed.error_message or "Response failed")
@@ -468,6 +470,8 @@ class ExternalProvider:
                 xml_calls = _extract_xml_tool_calls(result.text, tools)
                 if xml_calls:
                     result.tool_calls = xml_calls
+            if result.requires_tool_outputs and not result.tool_calls:
+                raise LLMProviderError("External provider requested tool outputs but returned no tool_calls.")
             if result.tool_calls:
                 previous_response_id = result.response_id or previous_response_id
                 yield ProviderStreamEvent(
@@ -516,7 +520,6 @@ class ExternalProvider:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": request.model,
-            "messages": list(request.messages),
             "latest_user_text": request.latest_user_text,
             "instructions": request.instructions,
             "metadata": {
@@ -525,6 +528,12 @@ class ExternalProvider:
                 "assistant_message_id": request.assistant_message_id,
             },
         }
+        if not _should_omit_messages_for_llm_run_tool_continuation(
+            provider_name=self._config.provider_name,
+            previous_response_id=previous_response_id,
+            tool_outputs=tool_outputs,
+        ):
+            payload["messages"] = list(request.messages)
         if request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.reasoning_effort:
@@ -568,13 +577,16 @@ class ExternalProvider:
     ) -> list[dict[str, str]]:
         outputs: list[dict[str, str]] = []
         harmony_name_by_tool_name = _harmony_name_by_tool_name(tools)
+        backend_tool_names = {tool.name for tool in request.backend_tools}
         for call in tool_calls:
             if stop_requested and stop_requested():
                 break
             LOGGER.info("tool_call_requested name=%s arguments=%s", call.name, json.dumps(call.arguments, ensure_ascii=False))
             result = ""
             try:
-                if call.name in _REMOTE_FILE_TOOL_NAMES:
+                if request.backend_tool_callback is not None and call.name in backend_tool_names:
+                    result = str(request.backend_tool_callback(call.name, dict(call.arguments), stop_requested))
+                elif call.name in _REMOTE_FILE_TOOL_NAMES:
                     if request.remote_tool_callback is None:
                         result = format_tool_error_result(call.name, f"Tool {call.name} is not available.", status="tool_unavailable")
                     else:
@@ -750,6 +762,7 @@ def _round_result_from_sync_payload(payload: dict[str, Any]) -> _ExternalRoundRe
             usage=_usage_payload(payload.get("usage")),
         )
     status = str(payload.get("status") or "").strip().lower()
+    requires_tool_outputs = status == "requires_tool_outputs"
     return _ExternalRoundResult(
         response_id=_clean_optional_text(payload.get("response_id")),
         text=str(payload.get("text") or ""),
@@ -758,7 +771,8 @@ def _round_result_from_sync_payload(payload: dict[str, Any]) -> _ExternalRoundRe
         completed=status == "completed",
         incomplete_reason=_clean_optional_text(payload.get("incomplete_reason")) if status == "incomplete" else None,
         error_message=_clean_optional_text(payload.get("error_message")) if status in {"failed", "error"} else None,
-        tool_calls=_tool_calls_from_payload(payload.get("tool_calls")) if status == "requires_tool_outputs" else None,
+        requires_tool_outputs=requires_tool_outputs,
+        tool_calls=_tool_calls_from_payload(payload.get("tool_calls")) if requires_tool_outputs else None,
     )
 
 
@@ -767,7 +781,7 @@ def _parsed_event_from_payload(payload: dict[str, Any]) -> _ExternalParsedEvent 
         result = _round_result_from_sync_payload(payload)
         if result.error_message:
             return _ExternalParsedEvent(type="error", response_id=result.response_id, error_message=result.error_message)
-        if result.tool_calls:
+        if result.requires_tool_outputs:
             return _ExternalParsedEvent(
                 type="response.requires_tool_outputs",
                 response_id=result.response_id,
@@ -884,7 +898,7 @@ def _tool_calls_from_payload(value: object) -> list[_ExternalToolCall]:
         if isinstance(function, dict):
             function_name = function.get("name")
             function_arguments = function.get("arguments")
-        name = _clean_optional_text(item.get("name") or function_name)
+        name = _clean_optional_text(item.get("name") or item.get("tool_name") or function_name)
         if not name:
             continue
         call_id = _clean_optional_text(item.get("id")) or _clean_optional_text(item.get("call_id")) or uuid.uuid4().hex
@@ -971,6 +985,19 @@ def _prefer_longer_text(current_text: str, candidate_text: str) -> str:
     current = current_text or ""
     candidate = candidate_text or ""
     return candidate if len(candidate) >= len(current) else current
+
+
+def _should_omit_messages_for_llm_run_tool_continuation(
+    *,
+    provider_name: str,
+    previous_response_id: str | None,
+    tool_outputs: list[dict[str, str]],
+) -> bool:
+    return (
+        str(provider_name or "").strip().lower().replace("-", "_") == "llm_run"
+        and bool(str(previous_response_id or "").strip())
+        and bool(tool_outputs)
+    )
 
 
 def _as_bool(value: object, *, default: bool) -> bool:

@@ -25,8 +25,8 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "file.mkdir": "Create directory.",
     "file.move": "Move or rename path.",
     "file.patch": "Apply patch text to file.",
-    "file.list": "List directory.",
-    "file.find": "Find paths by name/glob.",
+    "file.list": "List directory entries.",
+    "file.find": "Find paths by query/glob.",
     "file.classify": "Classify path type.",
     "file.stat": "Get path metadata.",
     "file.search_text": "Search text in files.",
@@ -35,8 +35,8 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "create_directory": "Create directory.",
     "move_file": "Move or rename path.",
     "apply_patch": "Apply patch text to file.",
-    "list_files": "List directory.",
-    "find_files": "Find paths by name/glob.",
+    "list_files": "List directory entries.",
+    "find_files": "Find paths by query/glob.",
     "classify_file": "Classify path type.",
     "stat_file": "Get path metadata.",
     "search_text": "Search text in files.",
@@ -209,8 +209,8 @@ _GPT_EXECUTOR_TOOL_DESCRIPTION_OVERRIDES = {
         "Apply a patch to one or more text files. Prefer the standard apply_patch format with "
         "*** Begin Patch and explicit Update/Add/Delete File sections."
     ),
-    "list_files": "List the immediate entries in a directory.",
-    "find_files": "Find files by name substring or glob from a base directory.",
+    "list_files": "List the immediate entries in a directory. Use this, not find_files, to list a directory.",
+    "find_files": "Find files by name substring or glob from a base directory; requires query or glob.",
     "classify_file": "Identify a file or directory type, MIME type, size, and basic metadata.",
     "stat_file": "Return basic file or directory metadata.",
     "search_text": "Search for a literal text string under a file or directory.",
@@ -312,11 +312,20 @@ _GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
     "find_files": {
         "type": "object",
         "required": ["path"],
+        "anyOf": [{"required": ["query"]}, {"required": ["glob"]}],
         "additionalProperties": False,
         "properties": {
             "path": {"type": "string", "description": "Base directory or file path."},
-            "query": {"type": "string", "description": "Case-insensitive substring to match in names or paths."},
-            "glob": {"type": "string", "description": "Optional glob pattern such as '*.py' or 'src/*test*'."},
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Case-insensitive substring to match in names or paths. Required unless glob is set.",
+            },
+            "glob": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Glob pattern such as '*.py' or 'src/*test*'. Required unless query is set.",
+            },
             "limit": {"type": "integer", "description": "Maximum matches to return."},
             "include_directories": {"type": "boolean", "description": "Include matching directories when true."},
         },
@@ -787,10 +796,14 @@ FILE_TOOL_DEFINITIONS = (
     ),
     ProviderFunctionTool(
         name="file.list",
-        description="List files or directories under a path on a connected executor.",
+        description=(
+            "List immediate files or directories under a path on a connected executor. "
+            "Use this, not file.find, to list a directory."
+        ),
         parameters_json_schema={
             "type": "object",
             "required": ["path"],
+            "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "Directory or file path to inspect."},
             },
@@ -798,19 +811,26 @@ FILE_TOOL_DEFINITIONS = (
     ),
     ProviderFunctionTool(
         name="file.find",
-        description="Find files or directories by name under a path on a connected executor.",
+        description=(
+            "Find files or directories by name substring or glob under a path on a connected executor. "
+            "Requires query or glob; use file.list to list a directory."
+        ),
         parameters_json_schema={
             "type": "object",
             "required": ["path"],
+            "anyOf": [{"required": ["query"]}, {"required": ["glob"]}],
+            "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "Directory or file path to search under."},
                 "query": {
                     "type": "string",
-                    "description": "Optional case-insensitive substring to match in names or relative paths.",
+                    "minLength": 1,
+                    "description": "Case-insensitive substring to match in names or relative paths. Required unless glob is set.",
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Optional glob pattern such as '*.pdf' or 'drivers/*hwmon*'.",
+                    "minLength": 1,
+                    "description": "Glob pattern such as '*.pdf' or 'drivers/*hwmon*'. Required unless query is set.",
                 },
                 "limit": {"type": "integer", "description": "Maximum number of matches to return."},
                 "include_directories": {

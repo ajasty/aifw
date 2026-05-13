@@ -130,6 +130,21 @@ AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS = frozenset(
         "agent.response_request.updated",
     }
 )
+AGENT_RESPONSE_PROGRESS_PHASES = frozenset(
+    {
+        "starting",
+        "thinking",
+        "searching_web",
+        "consulting_agent",
+        "running_tools",
+        "streaming",
+        "finalizing",
+        "idle",
+        "stopping",
+        "stopped",
+        "error",
+    }
+)
 CONNECTOR_NODE_PREFIX = "connector:"
 CONNECTOR_REQUEST_TIMEOUT_SECONDS = 30.0
 CONNECTOR_MOUNT_PARENT_PARAM_KEYS = (
@@ -1771,6 +1786,8 @@ class WorkspaceJSONServer:
                 return self._agent_raise_hand(client_id, params)
             if method == "agent.response.submit":
                 return self._agent_response_submit(client_id, params)
+            if method == "agent.response.status":
+                return self._agent_response_status(client_id, params)
             if method == "agent.response.thinking":
                 return self._agent_response_thinking(client_id, params)
             if method == "agent.address":
@@ -3818,6 +3835,13 @@ class WorkspaceJSONServer:
                         continue
                     self.send_event(target_client_id, "chat.private_response", event_payload)
                     delivered_to.add(target_client_id)
+            self._emit_agent_response_progress(
+                response_request=completed,
+                conversation=conversation,
+                user=user,
+                phase="idle",
+                event_type="agent.response.completed",
+            )
             return {
                 "private": True,
                 "response_request": serialize_agent_response_request(completed),
@@ -3871,6 +3895,13 @@ class WorkspaceJSONServer:
                 "message": serialize_message(message),
             },
         )
+        self._emit_agent_response_progress(
+            response_request=completed,
+            conversation=conversation,
+            user=user,
+            phase="idle",
+            event_type="agent.response.completed",
+        )
         self._notify_agent_chat_message(
             conversation_id=response_request.conversation_id,
             message=message,
@@ -3881,6 +3912,33 @@ class WorkspaceJSONServer:
             "response_request": serialize_agent_response_request(completed),
             "message": serialize_message(message),
         }
+
+    def _agent_response_status(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can update agent response status.")
+        response_request = self._require_agent_response_request(params)
+        if response_request.target_user_id is not None and response_request.target_user_id != user.id:
+            raise PermissionError("This response request belongs to a different agent.")
+        if response_request.status not in {"accepted", "completed"}:
+            raise PermissionError(f"Response request {response_request.id} is not accepted.")
+        if not _response_request_is_conversation_summary(response_request):
+            self._require_session_can_access_conversation(client_id, response_request.conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {response_request.conversation_id} was not found")
+        phase = _normalize_agent_response_progress_phase(params.get("phase"))
+        payload = self._emit_agent_response_progress(
+            response_request=response_request,
+            conversation=conversation,
+            user=user,
+            phase=phase,
+            event_type=_optional_str(params.get("event_type")) or "",
+            tool_name=_optional_str(params.get("tool_name")) or "",
+        )
+        return payload
 
     def _agent_response_thinking(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         self._require_agent_registration(client_id)
@@ -3953,6 +4011,46 @@ class WorkspaceJSONServer:
             if str(structured.get("response_request_id") or "") == response_request.id:
                 return message
         return None
+
+    def _emit_agent_response_progress(
+        self,
+        *,
+        response_request: AgentResponseRequest,
+        conversation: object,
+        user: User,
+        phase: str,
+        event_type: str = "",
+        tool_name: str = "",
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "conversation_id": response_request.conversation_id,
+            "node_id": getattr(conversation, "tree_node_id", None),
+            "response_request_id": response_request.id,
+            "agent_user_id": user.id,
+            "agent_login_name": user.login_name,
+            "agent_display_name": user.display_name or user.login_name,
+            "phase": _normalize_agent_response_progress_phase(phase),
+        }
+        if event_type:
+            payload["last_event_type"] = event_type
+        if tool_name:
+            payload["tool_name"] = tool_name
+
+        if _response_request_is_private_agent_command(response_request):
+            delivered_to: set[str] = set()
+            if response_request.requested_by_client_id:
+                self.send_event(response_request.requested_by_client_id, "chat.progress", payload)
+                delivered_to.add(response_request.requested_by_client_id)
+            if response_request.requested_by_user_id is not None:
+                for target_client_id in self._client_ids_for_user(response_request.requested_by_user_id):
+                    if target_client_id in delivered_to:
+                        continue
+                    self.send_event(target_client_id, "chat.progress", payload)
+                    delivered_to.add(target_client_id)
+            return payload
+
+        self.broadcast_event("chat.progress", payload, persist=False)
+        return payload
 
     def _agent_address(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         registration = self._require_agent_registration(client_id)
@@ -9106,6 +9204,23 @@ def _coerce_bool(value: object) -> bool:
     if normalized in {"false", "0", "no", "off"}:
         return False
     raise ValueError(f"Expected a boolean-compatible value, got {value!r}")
+
+
+def _normalize_agent_response_progress_phase(value: object) -> str:
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    if not normalized:
+        return "thinking"
+    if normalized == "tool":
+        normalized = "running_tools"
+    if normalized == "tools":
+        normalized = "running_tools"
+    if normalized == "web":
+        normalized = "searching_web"
+    if normalized == "agent":
+        normalized = "consulting_agent"
+    if normalized in AGENT_RESPONSE_PROGRESS_PHASES:
+        return normalized
+    return "thinking"
 
 
 if __name__ == "__main__":

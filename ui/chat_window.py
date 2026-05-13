@@ -126,6 +126,7 @@ class ChatWindow(QMainWindow):
         self._bridge = ChatBridge()
         self._bridge.page_ready.connect(self._on_page_ready)
         self._bridge.copy_code_requested.connect(self._copy_code)
+        self._bridge.copy_text_requested.connect(self._copy_response_text)
         self._bridge.open_link_requested.connect(self._open_link)
 
         self._channel = QWebChannel(self)
@@ -539,6 +540,11 @@ class ChatWindow(QMainWindow):
         clipboard = QApplication.clipboard()
         clipboard.setText(code)
         self._set_status("Code copied")
+
+    def _copy_response_text(self, text: str) -> None:
+        clipboard = QApplication.clipboard()
+        clipboard.setText(text)
+        self._set_status("Response copied")
 
     def _open_link(self, url: str) -> None:
         QDesktopServices.openUrl(QUrl(url))

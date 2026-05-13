@@ -202,6 +202,20 @@ class ToolSupportTests(unittest.TestCase):
             "Full file read only. No line args; use read_span for line ranges.",
         )
 
+    def test_file_find_schema_requires_query_or_glob(self) -> None:
+        alias_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["find_files"].parameters_json_schema
+        canonical_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.find")
+        canonical_schema = canonical_tool.parameters_json_schema
+
+        for schema in (alias_schema, canonical_schema):
+            self.assertEqual(schema["required"], ["path"])
+            self.assertEqual(schema["anyOf"], [{"required": ["query"]}, {"required": ["glob"]}])
+            self.assertEqual(schema["properties"]["query"]["minLength"], 1)
+            self.assertEqual(schema["properties"]["glob"]["minLength"], 1)
+
+        self.assertIn("Requires query or glob", canonical_tool.description)
+        self.assertIn("Use this, not find_files", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["list_files"].description)
+
     def test_prefers_xml_tool_format_for_nemotron_models(self) -> None:
         self.assertEqual(preferred_tool_format_for_model("nemotron-3-super"), XML_TOOL_FORMAT)
 

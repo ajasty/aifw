@@ -211,6 +211,25 @@
     timestamp.className = "message-timestamp";
     meta.appendChild(status);
     meta.appendChild(timestamp);
+
+    const copyButton = document.createElement("button");
+    copyButton.className = "copy-message-button";
+    copyButton.type = "button";
+    copyButton.textContent = "Copy";
+    copyButton.title = "Copy response text";
+    copyButton.setAttribute("aria-label", "Copy response text");
+    copyButton.hidden = true;
+    copyButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const text = copyButton.dataset.copyText || "";
+      if (!text) {
+        return;
+      }
+      copyPlainText(text)
+        .then(() => showTemporaryButtonLabel(copyButton, "Copied"))
+        .catch(() => showTemporaryButtonLabel(copyButton, "Failed"));
+    });
+    meta.appendChild(copyButton);
     header.appendChild(meta);
 
     const body = document.createElement("div");
@@ -319,6 +338,67 @@
         button.dataset.bound = "true";
       }
     });
+  }
+
+  function isResponseMessage(message) {
+    const visualRole = String(message.visual_role || message.visualRole || "")
+      .trim()
+      .toLowerCase();
+    const role = String(message.role || "").trim().toLowerCase();
+    return visualRole === "assistant" || role === "assistant" ||
+      role === "agent";
+  }
+
+  function messageCopyText(message) {
+    if (typeof message.copy_text === "string") {
+      return message.copy_text;
+    }
+    if (typeof message.copyText === "string") {
+      return message.copyText;
+    }
+    return "";
+  }
+
+  function copyPlainText(text) {
+    try {
+      if (state.bridge && typeof state.bridge.copyText === "function") {
+        state.bridge.copyText(text);
+        return Promise.resolve();
+      }
+      if (
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        return navigator.clipboard.writeText(text).catch(() => {
+          fallbackCopyPlainText(text);
+        });
+      }
+      fallbackCopyPlainText(text);
+      return Promise.resolve();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  function fallbackCopyPlainText(text) {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand("copy");
+    document.body.removeChild(textarea);
+  }
+
+  function showTemporaryButtonLabel(button, label) {
+    const original = button.dataset.originalLabel || button.textContent || "Copy";
+    button.dataset.originalLabel = original;
+    button.textContent = label;
+    setTimeout(() => {
+      button.textContent = original;
+    }, 1200);
   }
 
   function isDirectMediaUrl(source) {
@@ -432,12 +512,18 @@
     const role = article.querySelector(".message-role");
     const status = article.querySelector(".message-status");
     const timestamp = article.querySelector(".message-timestamp");
+    const copyButton = article.querySelector(".copy-message-button");
     const body = article.querySelector(".message-body");
+    const copyText = messageCopyText(message);
+    const canCopy = isResponseMessage(message) && copyText.trim().length > 0;
 
     role.textContent = (message.display_role || "").trim() ||
       formatRole(message.role);
     status.textContent = message.status || "complete";
     timestamp.textContent = formatMetaLine(message);
+    copyButton.hidden = !canCopy;
+    copyButton.disabled = !canCopy;
+    copyButton.dataset.copyText = canCopy ? copyText : "";
     body.innerHTML = message.html || "";
     decodeVisibleTextEntities(body);
     decorateImages(body);
