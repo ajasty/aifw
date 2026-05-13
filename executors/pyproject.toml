@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aifw-executors"
+version = "0.1.0"
+description = "Executor and connector tools for the OpenAI Workspace Client."
+requires-python = ">=3.11"
+dependencies = [
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+repo-memory = [
+  "tree-sitter>=0.24",
+  "tree-sitter-language-pack>=0.7",
+  "tree-sitter-python>=0.23",
+  "watchdog>=4.0",
+]
+documents = [
+  "Pillow>=10.0",
+  "pypdf>=4.0",
+  "xlrd>=2.0",
+]
+providers = [
+  "anthropic>=0.34",
+  "openai>=1.0",
+]
+mysql = [
+  "PyMySQL>=1.1",
+]
+dev = [
+  "pytest>=8.0",
+]
+all = [
+  "anthropic>=0.34",
+  "openai>=1.0",
+  "Pillow>=10.0",
+  "pypdf>=4.0",
+  "PyMySQL>=1.1",
+  "pytest>=8.0",
+  "tree-sitter>=0.24",
+  "tree-sitter-language-pack>=0.7",
+  "tree-sitter-python>=0.23",
+  "watchdog>=4.0",
+  "xlrd>=2.0",
+]
+
+[project.scripts]
+aifw-admin-executor = "executors.admin_executor:main"
+aifw-agent-connector = "executors.agent_connector:main"
+aifw-document-executor = "executors.document_executor:main"
+aifw-email-executor = "executors.email_executor:main"
+aifw-file-executor = "executors.file_executor:main"
+aifw-image-cache-executor = "executors.image_cache_executor:main"
+aifw-memory-executor = "executors.memory_executor:main"
+aifw-python-executor = "executors.python_executor:main"
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = [
+  "backend*",
+  "cli*",
+  "executors*",
+  "lib*",
+  "llm_backends*",
+]
