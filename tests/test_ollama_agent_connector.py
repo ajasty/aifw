@@ -1770,6 +1770,29 @@ agents:
                         },
                     },
                     {
+                        "role": "agent",
+                        "content_markdown": "I could not complete that response: Response incomplete: repetition_loop",
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": json.dumps(
+                            {
+                                "content": "RAW FILE RESULT SHOULD STAY OUT",
+                                "path": "/repo/example.py",
+                                "sha256": "abc123",
+                                "size": 31,
+                            }
+                        ),
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
                         "role": "tool",
                         "content_markdown": (
                             "**Tool call: `read_file`**\n\n"
@@ -1816,6 +1839,8 @@ agents:
         self.assertIn("requires a non-empty query or glob", combined)
         self.assertIn("404: Not Found", combined)
         self.assertIn("status: tool_failed", combined)
+        self.assertNotIn("repetition_loop", combined)
+        self.assertNotIn("RAW FILE RESULT SHOULD STAY OUT", combined)
         self.assertNotIn("RAW TOOL ARTIFACT SHOULD STAY OUT", combined)
         self.assertNotIn("assistantmessage_or_tool_calls", combined)
 

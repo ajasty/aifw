@@ -76,6 +76,8 @@ DEFAULT_AGENT_SQUELCH = 0.5
 HEARTBEAT_INTERVAL_SECONDS = 10.0
 AGENT_CONNECTOR_MAX_TOOL_ROUNDS = 6
 AGENT_CONNECTOR_TOOL_TIMEOUT_SECONDS = 90.0
+AGENT_CONNECTOR_TOOL_POLL_INITIAL_SECONDS = 0.5
+AGENT_CONNECTOR_TOOL_POLL_MAX_SECONDS = 2.0
 AGENT_CONNECTOR_TRACE_VALUE_LIMIT = 6000
 CONNECTOR_MANAGEMENT_NOOP_TEXT = (
     "I did not modify the connector. I could not extract a supported connector "
@@ -1812,6 +1814,7 @@ class AgentWorker:
             ),
         )
         last_status = str(tool_request.get("status") or "").strip()
+        poll_delay = AGENT_CONNECTOR_TOOL_POLL_INITIAL_SECONDS
         while time.monotonic() < deadline and not self._stop_event.is_set():
             refreshed_payload = _backend_request(
                 connection,
@@ -1833,7 +1836,8 @@ class AgentWorker:
             if status in {"error", "timed_out", "cancelled"}:
                 error_text = str(refreshed.get("error_text") or f"Backend tool request {tool_request_id} ended as {status}.")
                 return format_tool_error_result(tool_name, error_text, status=f"tool_{status}")
-            time.sleep(0.25)
+            time.sleep(max(0.0, min(poll_delay, deadline - time.monotonic())))
+            poll_delay = min(AGENT_CONNECTOR_TOOL_POLL_MAX_SECONDS, poll_delay * 1.5)
         return format_tool_error_result(
             tool_name,
             f"Timed out waiting for backend tool request {tool_request_id}; last status was {last_status or 'unknown'}.",
@@ -4178,9 +4182,32 @@ def _looks_like_leaked_internal_model_payload(content: str) -> bool:
     if not normalized:
         return False
     lowered = normalized.casefold()
+    if lowered.startswith("i could not complete that response:"):
+        return True
     if lowered.startswith("we need to respond to user:"):
         return True
     if "assistantmessage_or_tool_calls" in lowered:
+        return True
+    if _looks_like_raw_tool_result_payload(content):
+        return True
+    return False
+
+
+def _looks_like_raw_tool_result_payload(content: str) -> bool:
+    try:
+        payload = json.loads(str(content or "").strip())
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    keys = set(payload)
+    if {"status", "tool"} <= keys and str(payload.get("status") or "").startswith("tool_"):
+        return True
+    if {"content", "path"} <= keys and ({"sha256", "size"} & keys):
+        return True
+    if {"entries", "path"} <= keys:
+        return True
+    if {"matches", "query"} <= keys:
         return True
     return False
 
@@ -4789,7 +4816,11 @@ def _debug_dump(label: str, payload: object) -> None:
 
 
 def _should_debug_backend_method(method: str) -> bool:
-    return str(method or "").strip() not in {"agent.heartbeat", "agent_connector.heartbeat"}
+    return str(method or "").strip() not in {
+        "agent.heartbeat",
+        "agent_connector.heartbeat",
+        "tool.get_request",
+    }
 
 
 def _configure_line_buffered_stdio() -> None:
