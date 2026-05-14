@@ -20,7 +20,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "agent.address": "Send task to an agent or @all in another conversation.",
     "identity.create": "Create a child identity/persona for the current human user.",
     "identity.alter": "Alter non-name identity aspects and exposure handles.",
-    "file.read": "Full file read only. No line args; use read_span for line ranges.",
+    "file.read": "Read text file; use line_start=1 and line_end=200 for initial reads.",
     "file.write": "Write full file content.",
     "file.mkdir": "Create directory.",
     "file.move": "Move or rename path.",
@@ -30,7 +30,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "file.classify": "Classify path type.",
     "file.stat": "Get path metadata.",
     "file.search_text": "Search text in files.",
-    "read_text_file": "Full text file read only. No line args; use read_span for ranges.",
+    "read_text_file": "Read text file; use line_start=1 and line_end=200 for initial reads.",
     "write_file": "Write full file content.",
     "create_directory": "Create directory.",
     "move_file": "Move or rename path.",
@@ -127,16 +127,20 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "expand_neighbors": "Expand symbol graph neighbors.",
     "memory_lookup": "Search repository memory notes.",
     "read_span": "Read path lines start_line through end_line.",
-    "read_file": "Full file read only. No line args; use read_span for line ranges.",
+    "read_file": "Read file; use line_start=1 and line_end=200 for initial reads.",
     "write_memory_note": "Write repository memory note.",
     "get_file_hash": "Hash file for staleness.",
     "reindex_file": "Reindex one file.",
     "reindex_repo": "Reindex repository root.",
 }
-FILE_READ_RANGE_ARGUMENT_KEYS = frozenset({"start_line", "end_line", "line_start", "line_end"})
+FILE_READ_DEFAULT_LINE_START = 1
+FILE_READ_DEFAULT_LINE_END = 200
+FILE_READ_LINE_START_KEYS = ("line_start", "start_line")
+FILE_READ_LINE_END_KEYS = ("line_end", "end_line")
+FILE_READ_RANGE_ARGUMENT_KEYS = frozenset((*FILE_READ_LINE_START_KEYS, *FILE_READ_LINE_END_KEYS))
 FILE_READ_RANGE_REJECTION = (
-    "Rejected file.read call: file.read does not support line-range arguments. "
-    "Use read_span with start_line and end_line for bounded reads."
+    "Rejected file.read call: invalid line range. "
+    "Use positive line_start and line_end values with line_end >= line_start."
 )
 GPT_EXECUTOR_TOOL_ALIASES = {
     "file.read": "read_text_file",
@@ -196,8 +200,8 @@ EXECUTOR_TOOL_ALIAS_TO_CANONICAL = {
 }
 _GPT_EXECUTOR_TOOL_DESCRIPTION_OVERRIDES = {
     "read_text_file": (
-        "Read a UTF-8 text file in full. Do not pass line ranges; use read_span with start_line and end_line "
-        "when you only need part of a source file."
+        "Read a UTF-8 text file. For initial inspection, pass line_start=1 and line_end=200; "
+        "expand the range only when needed."
     ),
     "write_file": (
         "Write a complete file. Use for new files or full-file replacement; use apply_patch for focused edits "
@@ -245,7 +249,19 @@ _GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
         "required": ["path"],
         "additionalProperties": False,
         "properties": {
-            "path": {"type": "string", "description": "File path to read in full."},
+            "path": {"type": "string", "description": "File path to read."},
+            "line_start": {
+                "type": "integer",
+                "description": "1-based first line to read. Defaults to 1 when line_end is provided.",
+                "minimum": 1,
+                "default": FILE_READ_DEFAULT_LINE_START,
+            },
+            "line_end": {
+                "type": "integer",
+                "description": "1-based last line to read. Defaults to 200 when line_start is provided.",
+                "minimum": 1,
+                "default": FILE_READ_DEFAULT_LINE_END,
+            },
         },
     },
     "write_file": {
@@ -422,6 +438,43 @@ def executor_tool_equivalent_names(tool_name: str) -> tuple[str, ...]:
     if normalized not in names:
         names.append(normalized)
     return tuple(dict.fromkeys(name for name in names if name))
+
+
+def coerce_file_read_line_range(arguments: Mapping[str, Any]) -> tuple[int, int] | None:
+    if not any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
+        return None
+    start = _coerce_file_read_line_number(
+        _first_present_value(arguments, FILE_READ_LINE_START_KEYS),
+        default=FILE_READ_DEFAULT_LINE_START,
+        label="line_start",
+    )
+    end = _coerce_file_read_line_number(
+        _first_present_value(arguments, FILE_READ_LINE_END_KEYS),
+        default=FILE_READ_DEFAULT_LINE_END,
+        label="line_end",
+    )
+    if end < start:
+        raise RuntimeError("file.read requires line_end >= line_start.")
+    return start, end
+
+
+def _first_present_value(arguments: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in arguments:
+            return arguments.get(key)
+    return None
+
+
+def _coerce_file_read_line_number(value: Any, *, default: int, label: str) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"file.read {label} must be an integer.") from exc
+    if number <= 0:
+        raise RuntimeError(f"file.read {label} must be positive.")
+    return number
 
 
 def tool_to_canonical_payload(tool: ProviderFunctionTool) -> dict[str, Any]:
@@ -705,8 +758,8 @@ FILE_TOOL_DEFINITIONS = (
     ProviderFunctionTool(
         name="file.read",
         description=(
-            "Read a UTF-8 text file from a connected executor as a full-file fallback. "
-            "Do not pass line-range arguments. Use read_span with start_line and end_line for bounded reads."
+            "Read a UTF-8 text file from a connected executor. For initial inspection, pass line_start=1 "
+            "and line_end=200; expand the range only when needed."
         ),
         parameters_json_schema={
             "type": "object",
@@ -714,6 +767,18 @@ FILE_TOOL_DEFINITIONS = (
             "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "File path to read."},
+                "line_start": {
+                    "type": "integer",
+                    "description": "1-based first line to read. Defaults to 1 when line_end is provided.",
+                    "minimum": 1,
+                    "default": FILE_READ_DEFAULT_LINE_START,
+                },
+                "line_end": {
+                    "type": "integer",
+                    "description": "1-based last line to read. Defaults to 200 when line_start is provided.",
+                    "minimum": 1,
+                    "default": FILE_READ_DEFAULT_LINE_END,
+                },
             },
         },
     ),
@@ -1776,7 +1841,10 @@ def _render_xml_tool_summary(tool: Mapping[str, Any]) -> str:
                     continue
                 parameter_type = _json_schema_type_summary(parameter_schema) or "any"
                 mode = "required" if parameter_name in required else "optional"
-                parameter_summaries.append(f"{parameter_name}:{parameter_type} {mode}")
+                default_note = ""
+                if "default" in parameter_schema:
+                    default_note = f" default={json.dumps(parameter_schema.get('default'), ensure_ascii=False)}"
+                parameter_summaries.append(f"{parameter_name}:{parameter_type} {mode}{default_note}")
         requirement_note = _json_schema_requirement_note(schema)
     detail_parts: list[str] = []
     if description:
@@ -1840,6 +1908,9 @@ __all__ = [
     "GPT_EXECUTOR_TOOL_DEFINITIONS",
     "IMAGE_CACHE_TOOL_DEFINITIONS",
     "EXECUTOR_TOOL_ALIAS_TO_CANONICAL",
+    "FILE_READ_DEFAULT_LINE_END",
+    "FILE_READ_DEFAULT_LINE_START",
+    "FILE_READ_RANGE_ARGUMENT_KEYS",
     "MEMORY_TOOL_DEFINITIONS",
     "OPENAI_HARMONY_TOOL_FORMAT",
     "ProviderFunctionTool",
@@ -1853,6 +1924,7 @@ __all__ = [
     "WEB_SEARCH_TOOL",
     "WEB_TOOL_DEFINITIONS",
     "canonical_executor_tool_name",
+    "coerce_file_read_line_range",
     "compact_json_schema",
     "compact_tool_description",
     "decorate_tools_for_transport",

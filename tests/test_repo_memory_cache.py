@@ -180,27 +180,28 @@ class RepoMemoryCacheTests(unittest.TestCase):
             self.assertEqual(len(memory_lookup["notes"]), 1)
             self.assertEqual(memory_lookup["notes"][0]["summary"], "Alpha note")
 
-    def test_read_file_rejects_line_range_arguments(self) -> None:
+    def test_read_file_accepts_line_range_arguments(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             alpha_path = root / "alpha.py"
-            alpha_path.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+            alpha_path.write_text("def alpha():\n    return 1\n\nprint(alpha())\n", encoding="utf-8")
 
             toolbox = RepositoryMemoryToolbox(roots=[root], resolve_path=lambda value: Path(value).resolve(strict=False))
             try:
-                with self.assertRaises(RuntimeError) as exc_info:
-                    toolbox.execute(
-                        "read_file",
-                        {
-                            "path": str(alpha_path),
-                            "line_start": 1,
-                            "line_end": 2,
-                        },
-                    )
+                result = toolbox.execute(
+                    "read_file",
+                    {
+                        "path": str(alpha_path),
+                        "line_start": 1,
+                        "line_end": 2,
+                    },
+                )
             finally:
                 toolbox.close()
 
-            self.assertIn("Use read_span", str(exc_info.exception))
+            self.assertEqual(result["content"], "def alpha():\n    return 1\n")
+            self.assertEqual(result["line_start"], 1)
+            self.assertEqual(result["line_end"], 2)
 
     def test_read_file_falls_back_when_tree_sitter_parser_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -376,8 +377,9 @@ class RepoMemoryCacheTests(unittest.TestCase):
         search_code = REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME["search_code_lexical"]
 
         self.assertTrue(read_file.parameters_json_schema.get("additionalProperties") is False)
-        self.assertIn("Prefer read_span", read_file.description)
-        self.assertIn("Use read_span with start_line and end_line for bounded reads.", read_file.description)
+        self.assertIn("line_start=1 and line_end=200", read_file.description)
+        self.assertIn("line_start", read_file.parameters_json_schema.get("properties", {}))
+        self.assertIn("line_end", read_file.parameters_json_schema.get("properties", {}))
         self.assertIn("Preferred source read tool", read_span.description)
         self.assertIn("limit", symbol_lookup.parameters_json_schema.get("properties", {}))
         self.assertIn("Cheap lexical search", search_code.description)

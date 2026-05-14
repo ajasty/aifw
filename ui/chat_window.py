@@ -104,6 +104,7 @@ class ChatWindow(QMainWindow):
         self._services = services
         self._page_ready = False
         self._active_stream_id: str | None = None
+        self._active_progress_id: str | None = None
         self._stream_phase: str | None = None
         self._finished_stream_ids: set[str] = set()
         self._finished_stream_id_order: list[str] = []
@@ -347,7 +348,7 @@ class ChatWindow(QMainWindow):
         return True
 
     def _request_response(self) -> None:
-        if self._active_stream_id is not None:
+        if self._has_active_response():
             return
         text = self._composer.toPlainText().strip()
         if text:
@@ -375,6 +376,7 @@ class ChatWindow(QMainWindow):
             self._update_composer_actions()
             return
         self._active_stream_id = prepared.stream_id
+        self._active_progress_id = prepared.stream_id
         self.refresh_from_database(force_full=False)
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.user_message))
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
@@ -396,6 +398,7 @@ class ChatWindow(QMainWindow):
             return
 
         self._active_stream_id = prepared.stream_id
+        self._active_progress_id = prepared.stream_id
         self.refresh_from_database(force_full=False)
         self._queue_message_payload(self._services.conversation_service.build_message_payload(prepared.assistant_message))
         self._set_stream_phase("starting", elapsed_seconds=0.0, thinking_seconds=0.0, response_seconds=0.0)
@@ -515,7 +518,7 @@ class ChatWindow(QMainWindow):
             f"Agent: {effective.active_agent_name or 'None'}"
         )
         self._update_summary_button(snapshot)
-        if self._active_stream_id is None:
+        if not self._has_active_response():
             self._set_status("Idle")
         self._update_composer_actions()
 
@@ -648,7 +651,7 @@ class ChatWindow(QMainWindow):
             agent_registrations=snapshot.agent_registrations,
             agent_response_requests=snapshot.agent_response_requests,
             can_manage_speaking=snapshot.can_moderate,
-            busy=self._active_stream_id is not None,
+            busy=self._has_active_response(),
         )
 
     def _allow_agent_speaking_in_conversation(self, response_request_id: str) -> None:
@@ -698,7 +701,7 @@ class ChatWindow(QMainWindow):
         snapshot = self._require_snapshot_for_participants()
         if snapshot is None:
             return
-        if self._active_stream_id is not None:
+        if self._has_active_response():
             QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
             return
         key = str(executor_key or "").strip()
@@ -747,7 +750,7 @@ class ChatWindow(QMainWindow):
     def _start_conversation_summary(self, *, agent_id: int | None, automatic: bool) -> bool:
         if self._summary_running:
             return False
-        if self._active_stream_id is not None:
+        if self._has_active_response():
             if not automatic:
                 QMessageBox.information(self, "Conversation Busy", "Wait for the current response to finish or stop it first.")
             return False
@@ -770,7 +773,7 @@ class ChatWindow(QMainWindow):
         conversation = snapshot.conversation
         if not conversation.auto_compress_enabled:
             return
-        if self._summary_running or self._active_stream_id is not None:
+        if self._summary_running or self._has_active_response():
             return
         threshold = max(1, int(conversation.auto_compress_threshold_chars or 65536))
         unsummarized_chars = self._unsummarized_tail_chars(snapshot)
@@ -1378,7 +1381,7 @@ class ChatWindow(QMainWindow):
                 "chat_cancelled",
             }:
                 self.refresh_from_database(force_full=False)
-                if reason == "chat_prepared" and conversation_id == self._conversation_id and self._active_stream_id is None:
+                if reason == "chat_prepared" and conversation_id == self._conversation_id and not self._has_active_response():
                     self._set_stream_phase("thinking")
             return
         if event_name == "conversation.changed" and conversation_id == self._conversation_id:
@@ -1445,6 +1448,7 @@ class ChatWindow(QMainWindow):
         if stream_id:
             self._forget_finished_stream(stream_id)
             self._active_stream_id = stream_id
+            self._active_progress_id = stream_id
         self._update_composer_actions()
         self._set_stream_phase(
             str(data.get("phase") or "thinking"),
@@ -1455,9 +1459,19 @@ class ChatWindow(QMainWindow):
 
     def _handle_chat_progress(self, data: dict[str, object]) -> None:
         stream_id = str(data.get("stream_id") or "")
-        if self._active_stream_id is None and stream_id:
-            self._active_stream_id = stream_id
+        progress_id = _progress_id_from_event(data)
         phase = str(data.get("phase") or "").strip().lower() or "thinking"
+        terminal = phase in {"idle", "completed", "cancelled", "failed", "error", "stopped"}
+        if terminal:
+            if progress_id and progress_id == self._active_stream_id:
+                self._active_stream_id = None
+            if not progress_id or progress_id == self._active_progress_id:
+                self._active_progress_id = None
+        else:
+            if self._active_stream_id is None and stream_id:
+                self._active_stream_id = stream_id
+            if progress_id:
+                self._active_progress_id = progress_id
         elapsed_seconds = _coerce_float(data.get("elapsed_seconds"))
         idle_seconds = _coerce_float(data.get("idle_seconds"))
         thinking_seconds = _coerce_float(data.get("thinking_seconds"))
@@ -1511,12 +1525,15 @@ class ChatWindow(QMainWindow):
         if finished:
             if stream_id and stream_id == self._active_stream_id:
                 self._active_stream_id = None
+            if stream_id and stream_id == self._active_progress_id:
+                self._active_progress_id = None
             self._stream_phase = None
             self._update_composer_actions()
             self.refresh_from_database(force_full=False)
             return
         if stream_id and self._active_stream_id is None:
             self._active_stream_id = stream_id
+            self._active_progress_id = stream_id
             self._update_composer_actions()
 
     def _queue_backend_event_message(self, data: dict[str, object]) -> None:
@@ -1537,9 +1554,14 @@ class ChatWindow(QMainWindow):
             return
 
         if self._active_stream_id is None:
+            if self._active_progress_id is not None:
+                self._update_composer_actions()
             return
 
+        finished_stream_id = self._active_stream_id
         self._active_stream_id = None
+        if self._active_progress_id == finished_stream_id:
+            self._active_progress_id = None
         self._stream_phase = None
         self._update_composer_actions()
 
@@ -1576,7 +1598,10 @@ class ChatWindow(QMainWindow):
         return None
 
     def _should_default_submit_to_request(self) -> bool:
-        return self._active_stream_id is None and self._active_agent_id_for_request() is not None
+        return not self._has_active_response() and self._active_agent_id_for_request() is not None
+
+    def _has_active_response(self) -> bool:
+        return self._active_stream_id is not None or self._active_progress_id is not None
 
     @staticmethod
     def _agent_is_builtin_default(snapshot, agent_id: int) -> bool:
@@ -1588,13 +1613,14 @@ class ChatWindow(QMainWindow):
 
     def _update_composer_actions(self) -> None:
         has_text = bool(self._composer.toPlainText().strip())
+        busy = self._has_active_response()
         can_request_without_text = (
             self._active_agent_id_for_request(load_if_missing=False) is not None
-            if self._active_stream_id is None
+            if not busy
             else False
         )
         self._send_button.setEnabled(has_text)
-        self._request_button.setEnabled(self._active_stream_id is None and can_request_without_text)
+        self._request_button.setEnabled(not busy and can_request_without_text)
         self._stop_button.setEnabled(self._active_stream_id is not None)
         self._update_summary_button(self._latest_snapshot)
 
@@ -1604,6 +1630,14 @@ def _coerce_float(value: object) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _progress_id_from_event(data: dict[str, object]) -> str | None:
+    for key in ("response_request_id", "stream_id"):
+        value = str(data.get(key) or "").strip()
+        if value:
+            return value
+    return None
 
 
 def _coerce_local_node_id(value: object) -> int | None:

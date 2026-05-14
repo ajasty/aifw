@@ -35,7 +35,7 @@ from lib.conversation_locator import ResolvedWorkspaceTarget, resolve_workspace_
 from executors.patch_tools import apply_apply_patch, extract_patch_paths, is_apply_patch_format
 from backend.config import load_workspace_backend_config
 from lib.workspace_transport.headless import ExecutorJSONConnection
-from executors.tool_support import FILE_READ_RANGE_ARGUMENT_KEYS, FILE_READ_RANGE_REJECTION
+from executors.tool_support import coerce_file_read_line_range
 
 
 VERBOSE = False
@@ -147,11 +147,20 @@ class BaseExecutorToolRunner:
         return [path for path, _score in ranked[:3]]
 
     def _read_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        if any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
-            raise RuntimeError(FILE_READ_RANGE_REJECTION)
         path = self._resolve_existing_path(arguments.get("path"))
-        content = path.read_text(encoding="utf-8", errors="replace")
-        return {"path": str(path), "content": content, "size": len(content)}
+        line_range = coerce_file_read_line_range(arguments)
+        if line_range is None:
+            content = path.read_text(encoding="utf-8", errors="replace")
+            return {"path": str(path), "content": content, "size": len(content)}
+        line_start, line_end = line_range
+        content = _read_text_line_range(path, line_start=line_start, line_end=line_end)
+        return {
+            "path": str(path),
+            "content": content,
+            "size": len(content),
+            "line_start": line_start,
+            "line_end": line_end,
+        }
 
     def _write_file(self, arguments: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve_path(arguments.get("path"))
@@ -1097,6 +1106,18 @@ def _read_text_snapshot(path: Path) -> str | None:
     if not path.exists() or not path.is_file():
         return None
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _read_text_line_range(path: Path, *, line_start: int, line_end: int) -> str:
+    lines: list[str] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_number, line_text in enumerate(handle, start=1):
+            if line_number < line_start:
+                continue
+            if line_number > line_end:
+                break
+            lines.append(line_text)
+    return "".join(lines)
 
 
 def _summarize_changed_ranges(before_text: str | None, after_text: str | None) -> list[dict[str, Any]]:

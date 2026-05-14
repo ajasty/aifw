@@ -38,8 +38,6 @@ from executors.repo_memory.tools import REPO_MEMORY_TOOL_DEFINITIONS, REPO_MEMOR
 from executors.tool_support import (
     BUILTIN_EXECUTOR_TOOL_DEFINITIONS,
     EMAIL_TOOL_NAMES,
-    FILE_READ_RANGE_ARGUMENT_KEYS,
-    FILE_READ_RANGE_REJECTION,
     WEB_IMAGE_SEARCH_TOOL,
     canonical_executor_tool_name,
     executor_tool_equivalent_names,
@@ -3988,7 +3986,7 @@ class WorkspaceJSONServer:
             )
         else:
             message = self.backend.message_repository.update_content(existing.id, content, status="complete")
-            self.backend.message_repository.update_structured_json(message.id, structured_json)
+            message = self.backend.message_repository.update_structured_json(message.id, structured_json)
         self.backend.conversation_repository.touch(response_request.conversation_id)
         self.broadcast_event(
             "conversation.changed",
@@ -4076,7 +4074,7 @@ class WorkspaceJSONServer:
             )
         else:
             message = self.backend.message_repository.update_content(existing.id, content, status="complete")
-            self.backend.message_repository.update_structured_json(message.id, structured_json)
+            message = self.backend.message_repository.update_structured_json(message.id, structured_json)
         self.backend.conversation_repository.touch(response_request.conversation_id)
         self.broadcast_event(
             "conversation.changed",
@@ -6598,17 +6596,6 @@ class WorkspaceJSONServer:
                 stop_requested=stop_requested,
             )
         remote_tool_name = canonical_executor_tool_name(tool_name)
-        if remote_tool_name == "file.read" and any(key in arguments for key in FILE_READ_RANGE_ARGUMENT_KEYS):
-            self._persist_inline_tool_message(
-                conversation_id=conversation_id,
-                tool_name=tool_name,
-                assistant_message_id=assistant_message_id,
-                requested_by_client_id=requested_by_client_id,
-                content=FILE_READ_RANGE_REJECTION,
-                arguments=arguments,
-                structured_json={"rejected": True, "arguments": dict(arguments)},
-            )
-            return FILE_READ_RANGE_REJECTION
         if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME or remote_tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME:
             request_tool_name = tool_name if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME else remote_tool_name
             return self._execute_remote_tool_request(

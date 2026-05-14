@@ -55,7 +55,10 @@ class ToolSupportTests(unittest.TestCase):
 
         payload = tool_to_compact_function_call_payload(tool)
 
-        self.assertEqual(payload["function"]["description"], "Full file read only. No line args; use read_span for line ranges.")
+        self.assertEqual(
+            payload["function"]["description"],
+            "Read file; use line_start=1 and line_end=200 for initial reads.",
+        )
         self.assertEqual(payload["function"]["parameters"]["properties"]["path"], {"type": "string"})
 
     def test_compact_json_schema_preserves_constraints(self) -> None:
@@ -191,15 +194,17 @@ class ToolSupportTests(unittest.TestCase):
         create_user_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["admin.create_user"].parameters_json_schema
         self.assertIn("connector", create_user_schema["properties"]["role"]["enum"])
 
-    def test_remote_file_read_schema_discourages_line_ranges(self) -> None:
+    def test_remote_file_read_schema_accepts_initial_line_range(self) -> None:
         read_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.read")
 
         self.assertTrue(read_tool.parameters_json_schema.get("additionalProperties") is False)
-        self.assertIn("Do not pass line-range arguments", read_tool.description)
+        self.assertIn("line_start=1", read_tool.description)
+        self.assertEqual(read_tool.parameters_json_schema["properties"]["line_start"]["default"], 1)
+        self.assertEqual(read_tool.parameters_json_schema["properties"]["line_end"]["default"], 200)
         payload = tool_to_compact_function_call_payload(read_tool)
         self.assertEqual(
             payload["function"]["description"],
-            "Full file read only. No line args; use read_span for line ranges.",
+            "Read text file; use line_start=1 and line_end=200 for initial reads.",
         )
 
     def test_file_find_schema_requires_query_or_glob(self) -> None:

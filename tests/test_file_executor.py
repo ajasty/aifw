@@ -57,9 +57,9 @@ class FileExecutorTests(unittest.TestCase):
 
         self.assertIn("whitelisted build tools", str(exc_info.exception))
 
-    def test_file_read_rejects_line_range_arguments(self) -> None:
+    def test_file_read_accepts_line_range_arguments(self) -> None:
         source_path = self.root / "demo.py"
-        source_path.write_text("def demo():\n    return 1\n", encoding="utf-8")
+        source_path.write_text("def demo():\n    return 1\n\nprint(demo())\n", encoding="utf-8")
         runner = FileExecutorToolRunner(
             roots=[str(self.root)],
             unsafe_full_access=False,
@@ -67,18 +67,18 @@ class FileExecutorTests(unittest.TestCase):
         )
         self.addCleanup(runner.close)
 
-        with self.assertRaises(RuntimeError) as exc_info:
-            runner.execute(
-                "file.read",
-                {
-                    "path": str(source_path),
-                    "line_start": 1,
-                    "line_end": 2,
-                },
-            )
+        result = runner.execute(
+            "file.read",
+            {
+                "path": str(source_path),
+                "line_start": 1,
+                "line_end": 2,
+            },
+        )
 
-        self.assertIn("Rejected file.read call", str(exc_info.exception))
-        self.assertIn("Use read_span", str(exc_info.exception))
+        self.assertEqual(result["content"], "def demo():\n    return 1\n")
+        self.assertEqual(result["line_start"], 1)
+        self.assertEqual(result["line_end"], 2)
 
     def test_file_patch_reports_changed_ranges(self) -> None:
         source_path = self.root / "demo.txt"

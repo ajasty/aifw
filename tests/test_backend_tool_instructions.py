@@ -283,18 +283,20 @@ class BackendToolInstructionTests(unittest.TestCase):
         finally:
             reset_current_user(token)
 
-    def test_file_read_line_range_is_rejected_before_remote_executor(self) -> None:
+    def test_file_read_line_range_routes_to_remote_executor(self) -> None:
         server = WorkspaceJSONServer.__new__(WorkspaceJSONServer)
         persisted_messages: list[dict[str, object]] = []
+        remote_calls: list[dict[str, object]] = []
 
         def fake_persist_inline_tool_message(**kwargs: object) -> None:
             persisted_messages.append(dict(kwargs))
 
-        def fail_remote_call(**_kwargs: object) -> str:
-            raise AssertionError("file.read line-range calls should be rejected before executor dispatch")
+        def fake_remote_call(**kwargs: object) -> str:
+            remote_calls.append(dict(kwargs))
+            return "ok"
 
         server._persist_inline_tool_message = fake_persist_inline_tool_message  # type: ignore[method-assign]
-        server._execute_remote_tool_request = fail_remote_call  # type: ignore[method-assign]
+        server._execute_remote_tool_request = fake_remote_call  # type: ignore[method-assign]
 
         result = server._execute_backend_function_tool(
             requested_by_client_id="client-1",
@@ -306,10 +308,14 @@ class BackendToolInstructionTests(unittest.TestCase):
             stop_requested=None,
         )
 
-        self.assertIn("Rejected file.read call", result)
-        self.assertEqual(len(persisted_messages), 1)
-        self.assertEqual(persisted_messages[0]["tool_name"], "read_text_file")
-        self.assertTrue(persisted_messages[0]["structured_json"]["rejected"])  # type: ignore[index]
+        self.assertEqual(result, "ok")
+        self.assertEqual(persisted_messages, [])
+        self.assertEqual(len(remote_calls), 1)
+        self.assertEqual(remote_calls[0]["tool_name"], "read_text_file")
+        self.assertEqual(
+            remote_calls[0]["arguments"],
+            {"path": "include/HTTPServer.hpp", "line_start": 1, "line_end": 20},
+        )
 
     def test_gpt_file_tool_alias_routes_to_canonical_executor_tool(self) -> None:
         server = WorkspaceJSONServer.__new__(WorkspaceJSONServer)

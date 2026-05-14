@@ -184,18 +184,30 @@ class RepoSearchService:
             "sha256": sha256,
         }
 
-    def read_file(self, path: Path) -> dict[str, Any]:
+    def read_file(self, path: Path, *, line_start: int | None = None, line_end: int | None = None) -> dict[str, Any]:
         resolved = path.expanduser().resolve(strict=False)
         self._indexer.ensure_current(resolved)
         sha256 = self.peek_file_hash(resolved)
         if sha256 is None:
             raise RuntimeError(f"Path does not exist: {resolved}")
-        content = resolved.read_text(encoding="utf-8", errors="replace")
+        if line_start is None and line_end is None:
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+            return {
+                "path": str(resolved),
+                "content": content,
+                "size": len(content),
+                "sha256": sha256,
+            }
+        if line_start is None or line_end is None:
+            raise RuntimeError("read_file requires both line_start and line_end when using a line range.")
+        content = _read_text_line_range(resolved, line_start=line_start, line_end=line_end)
         return {
             "path": str(resolved),
             "content": content,
             "size": len(content),
             "sha256": sha256,
+            "line_start": line_start,
+            "line_end": line_end,
         }
 
     def get_file_hash(self, path: Path) -> dict[str, Any]:
@@ -262,6 +274,18 @@ class RepoSearchService:
 
 def _tokens(text: str) -> list[str]:
     return [token for token in text.replace("/", " ").replace(":", " ").split() if token]
+
+
+def _read_text_line_range(path: Path, *, line_start: int, line_end: int) -> str:
+    lines: list[str] = []
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_number, line_text in enumerate(handle, start=1):
+            if line_number < line_start:
+                continue
+            if line_number > line_end:
+                break
+            lines.append(line_text)
+    return "".join(lines)
 
 
 def _unique_edges(edges: list[Edge]) -> list[Edge]:

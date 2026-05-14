@@ -5,7 +5,12 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
-from executors.tool_support import ProviderFunctionTool
+from executors.tool_support import (
+    FILE_READ_DEFAULT_LINE_END,
+    FILE_READ_DEFAULT_LINE_START,
+    ProviderFunctionTool,
+    coerce_file_read_line_range,
+)
 
 from .indexer import TreeSitterRepoIndexer
 from .memory import RepoMemoryStore
@@ -167,9 +172,8 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
     RepoMemoryToolDefinition(
         name="read_file",
         description=(
-            "Expensive full-file fallback. Use only when the whole file structure matters or the file is small. "
-            "Prefer read_span for targeted inspection. "
-            "Use read_span with start_line and end_line for bounded reads. Line ranges are invalid for read_file."
+            "Read a known repository file. For initial inspection, pass line_start=1 and line_end=200; "
+            "expand the range only when needed. Prefer read_span when you already know a tight symbol range."
         ),
         parameters_json_schema={
             "type": "object",
@@ -178,7 +182,19 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Exact repository file path to read in full. Prefer a path discovered from repo_map, symbol_lookup, or search_code_lexical first.",
+                    "description": "Exact repository file path to read. Prefer a path discovered from repo_map, symbol_lookup, or search_code_lexical first.",
+                },
+                "line_start": {
+                    "type": "integer",
+                    "description": "1-based first line to read. Defaults to 1 when line_end is provided.",
+                    "minimum": 1,
+                    "default": FILE_READ_DEFAULT_LINE_START,
+                },
+                "line_end": {
+                    "type": "integer",
+                    "description": "1-based last line to read. Defaults to 200 when line_start is provided.",
+                    "minimum": 1,
+                    "default": FILE_READ_DEFAULT_LINE_END,
                 },
             },
         },
@@ -331,12 +347,12 @@ class RepositoryMemoryToolbox:
                 int(arguments.get("end_line") or 0),
             )
         if tool_name == "read_file":
-            if any(key in arguments for key in ("start_line", "end_line", "line_start", "line_end")):
-                raise RuntimeError(
-                    "read_file does not support line-range arguments. "
-                    "Use read_span with start_line and end_line for bounded reads."
-                )
-            return self._search.read_file(self._resolve_path(arguments.get("path")))
+            line_range = coerce_file_read_line_range(arguments)
+            return self._search.read_file(
+                self._resolve_path(arguments.get("path")),
+                line_start=line_range[0] if line_range is not None else None,
+                line_end=line_range[1] if line_range is not None else None,
+            )
         if tool_name == "write_memory_note":
             payload = arguments.get("note")
             if payload is None:

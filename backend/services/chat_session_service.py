@@ -805,6 +805,7 @@ class ChatSessionService:
                 "- Produce only a concise durable summary for future context.",
                 "- Do not continue the main task, ask follow-up questions, or call tools.",
                 "- Preserve concrete facts, decisions, constraints, files or paths, completed actions, current state, open tasks, blockers, and cautions.",
+                "- Treat agent claims about completed file/code changes as unverified unless supported by a tool result, a backend receipt, or later human confirmation; preserve contradictions as open issues.",
                 "- The latest four model-visible messages are preserved outside this summary as raw transcript; do not infer or recreate omitted tail turns.",
                 "- If an existing summary is present, replace it with an updated summary that incorporates the newer transcript.",
             ]

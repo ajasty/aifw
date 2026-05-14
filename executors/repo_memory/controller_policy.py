@@ -8,8 +8,8 @@ Use the cheapest tool that can answer the question.
 Preferred order for code exploration: memory_lookup -> repo_map or symbol_lookup or search_code_lexical -> read_span -> read_file.
 Use small limits for search/orientation tools unless broad exploration is truly necessary.
 Prefer symbol_lookup for known identifiers and search_code_lexical for distinctive literals.
-Prefer read_span before read_file, and keep spans tight when possible.
-Use read_file only when the whole file structure matters or the file is small.
+Prefer read_span before read_file when you already know the exact symbol range.
+For first-pass read_file calls, pass line_start=1 and line_end=200 and expand only when needed.
 After a meaningful read, write a structured memory note.
 Once enough evidence is available, stop using tools and answer."""
 

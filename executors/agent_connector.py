@@ -72,6 +72,7 @@ from lib.workspace_transport.headless import ExecutorJSONConnection
 DEFAULT_CONFIG_FILENAME = "agent-connector.yaml"
 DEFAULT_DATABASE_FILENAME = "agent-connector.sqlite3"
 DEFAULT_AGENT_MAX_CONTEXT_MESSAGES = 24
+PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT = 4
 DEFAULT_AGENT_SQUELCH = 0.5
 HEARTBEAT_INTERVAL_SECONDS = 10.0
 AGENT_CONNECTOR_MAX_TOOL_ROUNDS = 6
@@ -1494,11 +1495,17 @@ class AgentWorker:
             phase="thinking",
             event_type="agent.response.started",
         )
-        trace_callback = lambda event: self._submit_agent_response_trace(
-            connection,
-            response_request_id=request_id,
-            event=event,
-        )
+        last_tool_result_event: dict[str, Any] = {}
+
+        def trace_callback(event: dict[str, Any]) -> None:
+            if str(event.get("type") or "").strip() == "tool_result":
+                last_tool_result_event.clear()
+                last_tool_result_event.update(event)
+            self._submit_agent_response_trace(
+                connection,
+                response_request_id=request_id,
+                event=event,
+            )
         try:
             management_result = self._maybe_handle_management_request(
                 snapshot=snapshot,
@@ -1583,13 +1590,31 @@ class AgentWorker:
             )
             return
         if _looks_like_raw_tool_result_payload(response_text):
-            exc = RuntimeError("Model returned raw tool output instead of a final chat answer.")
-            self._submit_agent_response_failure(
+            if response_text != _trace_text(last_tool_result_event.get("result")).strip():
+                raw_tool_event: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_name": str(
+                        last_tool_result_event.get("tool_name")
+                        or _raw_tool_result_payload_tool_name(response_text)
+                        or "tool"
+                    ),
+                    "result": response_text,
+                }
+                arguments = last_tool_result_event.get("arguments")
+                if isinstance(arguments, dict):
+                    raw_tool_event["arguments"] = arguments
+                self._submit_agent_response_tool_trace(
+                    connection,
+                    response_request_id=request_id,
+                    event=raw_tool_event,
+                )
+            self._submit_agent_response_status(
                 connection,
                 response_request_id=request_id,
-                exc=exc,
+                phase="idle",
+                event_type="agent.response.raw_tool_output",
             )
-            self._log(f"submitted raw-tool-output failure: {request_id}: {exc}")
+            self._log(f"response request {request_id} produced raw tool output; skipped agent text submit")
             return
         if not response_text:
             self._log(f"response request {request_id} produced empty text; skipping submit")
@@ -4208,8 +4233,87 @@ def _snapshot_transcript_messages(snapshot: dict[str, object], *, max_messages: 
     raw_messages = snapshot.get("messages")
     if not isinstance(raw_messages, list):
         return []
+
+    summary_message, summary_through_message_id = _snapshot_summary_context_message(snapshot)
+    if summary_message is not None and summary_through_message_id > 0:
+        preserved_tail_ids = _preserved_summary_tail_message_ids(raw_messages)
+        transcript = [summary_message]
+        transcript.extend(
+            _snapshot_raw_messages_to_transcript(
+                [
+                    raw_message
+                    for raw_message in raw_messages
+                    if _snapshot_message_is_after_summary_boundary(
+                        raw_message,
+                        through_message_id=summary_through_message_id,
+                        preserved_tail_ids=preserved_tail_ids,
+                    )
+                ]
+            )
+        )
+        return transcript
+
+    return _snapshot_raw_messages_to_transcript(raw_messages[-max(1, max_messages) :])
+
+
+def _snapshot_summary_context_message(snapshot: dict[str, object]) -> tuple[dict[str, str] | None, int]:
+    summary = _as_mapping(snapshot.get("summary"))
+    if not summary:
+        return None, 0
+    through_message_id = _optional_int(summary.get("through_message_id")) or 0
+    summary_text = str(summary.get("summary_markdown") or "").strip()
+    manual_append = str(summary.get("manual_append_markdown") or "").strip()
+    if through_message_id <= 0 or not (summary_text or manual_append):
+        return None, through_message_id
+    parts = [summary_text]
+    if manual_append:
+        parts.append(f"[Manual appended summary]\n{manual_append}")
+    return {
+        "role": "system",
+        "content": "\n".join(
+            [
+                f"[Conversation summary through message {through_message_id}]",
+                "\n\n".join(part for part in parts if part).strip(),
+            ]
+        ).strip(),
+    }, through_message_id
+
+
+def _preserved_summary_tail_message_ids(raw_messages: list[object]) -> set[int]:
+    visible_ids: list[int] = []
+    for raw_message in raw_messages:
+        message = _as_mapping(raw_message)
+        if not _snapshot_message_is_model_visible(message):
+            continue
+        message_id = _optional_int(message.get("id"))
+        if message_id is not None:
+            visible_ids.append(message_id)
+    return set(visible_ids[-PRESERVED_SUMMARY_TAIL_MESSAGE_COUNT:])
+
+
+def _snapshot_message_is_after_summary_boundary(
+    raw_message: object,
+    *,
+    through_message_id: int,
+    preserved_tail_ids: set[int],
+) -> bool:
+    message = _as_mapping(raw_message)
+    message_id = _optional_int(message.get("id"))
+    if message_id is None:
+        return False
+    return message_id > through_message_id or message_id in preserved_tail_ids
+
+
+def _snapshot_message_is_model_visible(message: dict[str, object]) -> bool:
+    content = str(message.get("content_markdown") or "").strip()
+    if not content:
+        return False
+    return _llm_role_for_message(message) is not None
+
+
+def _snapshot_raw_messages_to_transcript(raw_messages: list[object]) -> list[dict[str, str]]:
     transcript: list[dict[str, str]] = []
-    for raw_message in raw_messages[-max(1, max_messages) :]:
+    for raw_message in raw_messages:
         message = _as_mapping(raw_message)
         content = str(message.get("content_markdown") or "").strip()
         if not content:
@@ -4412,6 +4516,26 @@ def _looks_like_raw_tool_result_payload(content: str) -> bool:
     if {"matches", "query"} <= keys:
         return True
     return False
+
+
+def _raw_tool_result_payload_tool_name(content: str) -> str:
+    try:
+        payload = json.loads(str(content or "").strip())
+    except Exception:
+        return "tool"
+    if not isinstance(payload, dict):
+        return "tool"
+    tool_name = str(payload.get("tool") or "").strip()
+    if tool_name:
+        return tool_name
+    keys = set(payload)
+    if {"content", "path"} <= keys and ({"sha256", "size"} & keys):
+        return "read_file"
+    if {"entries", "path"} <= keys:
+        return "list_files"
+    if {"matches", "query"} <= keys:
+        return "search_text"
+    return "tool"
 
 
 def _llm_role_for_message(message: dict[str, object]) -> str | None:

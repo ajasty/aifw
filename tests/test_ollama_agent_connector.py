@@ -1706,6 +1706,106 @@ agents:
         self.assertIn("please answer", response_messages[-1]["content"])
         self.assertIn("req-1", response_messages[-1]["content"])
 
+    def test_response_prompt_uses_stored_conversation_summary(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="llm_run:gpt20",
+            instructions="Prefer concise answers.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=3,
+            respond_to_agent_messages=False,
+        )
+
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={
+                "summary": {
+                    "summary_markdown": "Durable state from earlier turns.",
+                    "manual_append_markdown": "Pinned manual appendix.",
+                    "through_message_id": 35,
+                },
+                "messages": [
+                    {
+                        "id": 10,
+                        "role": "user",
+                        "content_markdown": "Old detail that should be summarized away.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                    {
+                        "id": 11,
+                        "role": "agent",
+                        "content_markdown": "Old agent detail that should not replay.",
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Helper",
+                        },
+                    },
+                    {
+                        "id": 12,
+                        "role": "user",
+                        "content_markdown": "Another old detail that should stay compacted.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                    {
+                        "id": 31,
+                        "role": "user",
+                        "content_markdown": "Recent detail 1 after the summary.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                    {
+                        "id": 32,
+                        "role": "agent",
+                        "content_markdown": "Recent agent detail 2 after the summary.",
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Helper",
+                        },
+                    },
+                    {
+                        "id": 33,
+                        "role": "tool",
+                        "content_markdown": "Raw tool artifact should not be model-visible.",
+                    },
+                    {
+                        "id": 34,
+                        "role": "user",
+                        "content_markdown": "Recent detail 3 after the summary.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                    {
+                        "id": 35,
+                        "role": "user",
+                        "content_markdown": "Recent detail 4 after the summary.",
+                        "content_structured_json": {"participant_kind": "human", "participant_name": "Bill"},
+                    },
+                ],
+            },
+            event_payload={},
+            response_request={"reason": "please answer with context"},
+        )
+
+        combined = "\n".join(item["content"] for item in messages)
+        summary_messages = [
+            item
+            for item in messages
+            if item["role"] == "system"
+            and item["content"].startswith("[Conversation summary through message 35]")
+        ]
+        self.assertEqual(1, len(summary_messages))
+        self.assertIn("Durable state from earlier turns.", combined)
+        self.assertIn("Pinned manual appendix.", combined)
+        self.assertIn("Recent detail 1 after the summary.", combined)
+        self.assertIn("Recent agent detail 2 after the summary.", combined)
+        self.assertIn("Recent detail 4 after the summary.", combined)
+        self.assertNotIn("Old detail that should be summarized away.", combined)
+        self.assertNotIn("Old agent detail that should not replay.", combined)
+        self.assertNotIn("Raw tool artifact should not be model-visible.", combined)
+
     def test_response_prompt_keeps_agent_failure_messages_but_omits_tool_artifacts(self) -> None:
         agent = ConnectorAgentRecord(
             id=1,
@@ -1859,7 +1959,7 @@ agents:
         self.assertIn("Clean prior answer should stay.", combined)
         self.assertIn("Clean assistant envelope answer should stay.", combined)
 
-    def test_worker_submits_failure_when_model_returns_raw_tool_payload(self) -> None:
+    def test_worker_routes_raw_tool_payload_away_from_agent_submit(self) -> None:
         class FakeOllama:
             def __init__(self) -> None:
                 self.allow_local_web_tools: bool | None = None
@@ -1884,7 +1984,7 @@ agents:
                             }
                         ]
                     }
-                if method in {"agent.response.status", "agent.response.submit"}:
+                if method in {"agent.response.status", "agent.response.tool", "agent.response.submit"}:
                     return {"message": {}, "response_request": {}}
                 raise AssertionError(f"unexpected backend method {method}")
 
@@ -1925,9 +2025,19 @@ agents:
         )
 
         submit_calls = [call for call in connection.calls if call[0] == "agent.response.submit"]
-        self.assertEqual(len(submit_calls), 1)
-        self.assertEqual(submit_calls[0][1]["error"], True)
-        self.assertIn("raw tool output", str(submit_calls[0][1]["text"]))
+        tool_calls = [call for call in connection.calls if call[0] == "agent.response.tool"]
+        raw_status_calls = [
+            call
+            for call in connection.calls
+            if call[0] == "agent.response.status" and call[1].get("event_type") == "agent.response.raw_tool_output"
+        ]
+        self.assertEqual(submit_calls, [])
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0][1]["event_type"], "tool_result")
+        self.assertEqual(tool_calls[0][1]["tool_name"], "list_files")
+        self.assertIn('"entries"', str(tool_calls[0][1]["result"]))
+        self.assertEqual(len(raw_status_calls), 1)
+        self.assertEqual(raw_status_calls[0][1]["phase"], "idle")
         self.assertTrue(fake_ollama.allow_local_web_tools)
 
     def test_worker_routes_leaked_structured_message_prefix_as_thinking(self) -> None:

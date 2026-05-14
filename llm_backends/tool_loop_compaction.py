@@ -150,6 +150,10 @@ def _read_list_target_key(call: dict[str, Any]) -> str:
         for key in ("start_line", "end_line"):
             if key in arguments:
                 target_parts.append((key, arguments.get(key)))
+    if tool_name in {"file.read", "read_file"}:
+        for key in ("line_start", "line_end", "start_line", "end_line"):
+            if key in arguments:
+                target_parts.append((key, arguments.get(key)))
     payload = {
         "bucket": bucket,
         "target": target_parts,

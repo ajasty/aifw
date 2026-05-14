@@ -506,6 +506,8 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(trace["message"]["content_structured_json"]["kind"], "agent_response_tool_trace")
             self.assertEqual(trace["message"]["content_structured_json"]["response_request_id"], response_request_id)
             self.assertEqual(trace["message"]["id"], trace_more["message"]["id"])
+            self.assertEqual(trace_more["message"]["content_structured_json"]["event_type"], "tool_result")
+            self.assertEqual(trace_more["message"]["content_structured_json"]["result"], "hello")
             self.assertIn("Tool call", trace_more["message"]["content_markdown"])
             self.assertIn("Tool result", trace_more["message"]["content_markdown"])
             tool_events = [
@@ -515,6 +517,10 @@ class AgentConnectorTests(unittest.TestCase):
             ]
             self.assertTrue(tool_events)
             self.assertEqual(tool_events[-1]["data"]["message"]["id"], trace_more["message"]["id"])
+            self.assertEqual(
+                tool_events[-1]["data"]["message"]["content_structured_json"]["event_type"],
+                "tool_result",
+            )
 
     def test_registered_role_agent_receives_address_tool_when_other_room_exists(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
