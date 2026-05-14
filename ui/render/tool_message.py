@@ -10,6 +10,9 @@ def tool_message_markdown(content_markdown: str, structured_json: dict[str, Any]
     if kind == "thinking_feedback":
         response = str(content_markdown or "").strip() or "(empty thinking feedback)"
         return "\n\n".join(["**Thinking feedback**", response])
+    if kind == "agent_response_tool_trace":
+        response = str(content_markdown or "").strip() or "(empty tool trace)"
+        return "\n\n".join(["**Tool trace**", response])
 
     tool_name = str(structured.get("tool_name") or "").strip()
     arguments = structured.get("arguments")

@@ -91,6 +91,12 @@ class ConnectorBackendSettings:
     port: int = BACKEND_DEFAULT_PORT
 
 
+@dataclass(slots=True, frozen=True)
+class AgentResponseTextParts:
+    response_text: str
+    thinking_text: str = ""
+
+
 @dataclass(slots=True)
 class OllamaConnectorSettings:
     base_url: str = DEFAULT_OLLAMA_BASE_URL
@@ -1534,7 +1540,7 @@ class AgentWorker:
             response_request=response_request,
         )
         try:
-            response_text = self._ollama.chat(
+            raw_response_text = self._ollama.chat(
                 model=self.agent.model,
                 messages=response_messages,
                 temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
@@ -1549,7 +1555,16 @@ class AgentWorker:
                 ),
                 allow_local_web_tools=True,
                 trace_callback=trace_callback,
-            ).strip()
+            )
+            response_parts = _split_final_agent_response_text(raw_response_text)
+            if response_parts.thinking_text:
+                self._submit_agent_response_thinking(
+                    connection,
+                    response_request_id=request_id,
+                    text=response_parts.thinking_text,
+                    replace=False,
+                )
+            response_text = response_parts.response_text.strip()
         except Exception as exc:
             self._submit_agent_response_failure(
                 connection,
@@ -1566,6 +1581,15 @@ class AgentWorker:
                 phase="idle",
                 event_type="agent.response.skipped",
             )
+            return
+        if _looks_like_raw_tool_result_payload(response_text):
+            exc = RuntimeError("Model returned raw tool output instead of a final chat answer.")
+            self._submit_agent_response_failure(
+                connection,
+                response_request_id=request_id,
+                exc=exc,
+            )
+            self._log(f"submitted raw-tool-output failure: {request_id}: {exc}")
             return
         if not response_text:
             self._log(f"response request {request_id} produced empty text; skipping submit")
@@ -1700,8 +1724,34 @@ class AgentWorker:
             event_type=str(event.get("type") or ""),
             tool_name=str(event.get("tool_name") or ""),
         )
-        delta = _format_agent_response_trace_event(event)
-        if not delta:
+        event_type = str(event.get("type") or "").strip()
+        if event_type == "thinking":
+            text = _trace_text(event.get("text"))
+            if text:
+                self._submit_agent_response_thinking(
+                    connection,
+                    response_request_id=response_request_id,
+                    text=text,
+                    replace=False,
+                )
+            return
+        if event_type in {"tool_call", "tool_result"}:
+            self._submit_agent_response_tool_trace(
+                connection,
+                response_request_id=response_request_id,
+                event=event,
+            )
+            return
+
+    def _submit_agent_response_thinking(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        text: str,
+        replace: bool,
+    ) -> None:
+        if not str(text or "").strip():
             return
         try:
             _backend_request(
@@ -1709,8 +1759,8 @@ class AgentWorker:
                 "agent.response.thinking",
                 {
                     "response_request_id": response_request_id,
-                    "delta": delta,
-                    "replace": False,
+                    "delta": text,
+                    "replace": replace,
                 },
                 timeout=10.0,
                 debug=self._config.debug,
@@ -1718,6 +1768,38 @@ class AgentWorker:
         except Exception as exc:
             if self._config.verbose:
                 self._log(f"thinking trace skipped: {exc}")
+
+    def _submit_agent_response_tool_trace(
+        self,
+        connection: ExecutorJSONConnection,
+        *,
+        response_request_id: str,
+        event: dict[str, Any],
+    ) -> None:
+        event_type = str(event.get("type") or "").strip()
+        tool_name = str(event.get("tool_name") or "tool").strip() or "tool"
+        params: dict[str, object] = {
+            "response_request_id": response_request_id,
+            "event_type": event_type,
+            "tool_name": tool_name,
+        }
+        arguments = event.get("arguments")
+        if isinstance(arguments, dict):
+            redacted_arguments = _redact_trace_value(arguments)
+            params["arguments"] = redacted_arguments if isinstance(redacted_arguments, dict) else {}
+        if event_type == "tool_result":
+            params["result"] = _trace_text(event.get("result"))
+        try:
+            _backend_request(
+                connection,
+                "agent.response.tool",
+                params,
+                timeout=10.0,
+                debug=self._config.debug,
+            )
+        except Exception as exc:
+            if self._config.verbose:
+                self._log(f"tool trace skipped: {exc}")
 
     def _submit_agent_response_status(
         self,
@@ -2329,6 +2411,10 @@ def build_response_messages(
                 "for current capability, and do not simply repeat a prior failure when a new action can be attempted."
             ),
             (
+                "Do not make raw tool output, raw JSON payloads, search result lists, or tool error strings your final "
+                "chat answer. Use tool results to continue the task or write a concise human-readable result."
+            ),
+            (
                 "If the user asks you to create, update, list, or verify connector agents, do not claim the action happened "
                 "unless this connector has already returned a persisted management receipt in this same response path."
             ),
@@ -2502,27 +2588,6 @@ def _agent_tool_calling_guidance(*, model: str, tools: list[ProviderFunctionTool
     )
 
 
-def _format_agent_response_trace_event(event: dict[str, Any]) -> str:
-    event_type = str(event.get("type") or "").strip()
-    if event_type == "thinking":
-        text = _trace_text(event.get("text"))
-        if not text:
-            return ""
-        return f"\n\n**Thinking**\n\n{text}"
-    if event_type == "tool_call":
-        tool_name = str(event.get("tool_name") or "tool").strip() or "tool"
-        arguments = event.get("arguments")
-        arguments_text = _trace_json(arguments if isinstance(arguments, dict) else {})
-        return f"\n\n**Tool call: `{tool_name}`**\n\n```json\n{arguments_text}\n```"
-    if event_type == "tool_result":
-        tool_name = str(event.get("tool_name") or "tool").strip() or "tool"
-        result_text = _trace_text(event.get("result"))
-        if not result_text:
-            result_text = "(empty result)"
-        return f"\n\n**Tool result: `{tool_name}`**\n\n```text\n{result_text}\n```"
-    return ""
-
-
 def _agent_response_trace_phase(event: dict[str, Any]) -> str:
     event_type = str(event.get("type") or "").strip()
     tool_name = str(event.get("tool_name") or "").strip()
@@ -2555,14 +2620,6 @@ def _agent_response_failure_text(exc: BaseException) -> str:
     if "external provider" in lowered or "openai" in lowered or "anthropic" in lowered or "claude" in lowered or "vllm" in lowered:
         return f"I could not complete that response because the model provider request failed: {detail}"
     return f"I could not complete that response: {detail}"
-
-
-def _trace_json(value: object) -> str:
-    try:
-        text = json.dumps(_redact_trace_value(value), ensure_ascii=False, indent=2, sort_keys=True)
-    except Exception:
-        text = str(value or "")
-    return _trace_text(text)
 
 
 def _redact_trace_value(value: object) -> object:
@@ -4160,8 +4217,12 @@ def _snapshot_transcript_messages(snapshot: dict[str, object], *, max_messages: 
         role = _llm_role_for_message(message)
         if role is None:
             continue
-        if role == "assistant" and _looks_like_leaked_internal_model_payload(content):
-            continue
+        if role == "assistant":
+            response_parts = _split_final_agent_response_text(content)
+            if response_parts.response_text and response_parts.response_text != content:
+                content = response_parts.response_text
+            elif _looks_like_leaked_internal_model_payload(content):
+                continue
         speaker = _message_speaker(message)
         if speaker:
             content = f"{speaker}: {content}"
@@ -4188,9 +4249,150 @@ def _looks_like_leaked_internal_model_payload(content: str) -> bool:
         return True
     if "assistantmessage_or_tool_calls" in lowered:
         return True
+    if _extract_leaked_structured_message_text(content):
+        return True
     if _looks_like_raw_tool_result_payload(content):
         return True
     return False
+
+
+def _split_final_agent_response_text(content: object) -> AgentResponseTextParts:
+    text = str(content or "").strip()
+    if not text:
+        return AgentResponseTextParts(response_text="")
+    text, think_blocks = _extract_think_blocks(text)
+    thinking_parts = list(think_blocks)
+    structured = _extract_leaked_structured_message(text)
+    if structured is not None:
+        if structured.thinking_text:
+            thinking_parts.append(structured.thinking_text)
+        text = structured.response_text
+        text, nested_think_blocks = _extract_think_blocks(text)
+        thinking_parts.extend(nested_think_blocks)
+    return AgentResponseTextParts(
+        response_text=text.strip(),
+        thinking_text="\n\n".join(part.strip() for part in thinking_parts if part.strip()),
+    )
+
+
+def _extract_leaked_structured_message_text(content: str) -> str | None:
+    structured = _extract_leaked_structured_message(content)
+    return structured.response_text if structured is not None else None
+
+
+def _extract_leaked_structured_message(content: str) -> AgentResponseTextParts | None:
+    text = str(content or "").strip()
+    if not text:
+        return None
+    parsed = _parse_json_value(text)
+    visible_text = _message_text_from_structured_payload(parsed)
+    if visible_text:
+        return AgentResponseTextParts(
+            response_text=visible_text,
+            thinking_text=_message_thinking_from_structured_payload(parsed) or "",
+        )
+
+    lowered = text.casefold()
+    compact_lowered = re.sub(r"\s+", "", lowered)
+    if not (
+        "assistantmessage_or_tool_calls" in compact_lowered
+        or "message_or_tool_calls" in compact_lowered
+        or 'assistanttype":"message"' in compact_lowered
+        or '"type":"message"' in compact_lowered
+    ):
+        return None
+
+    start = 0
+    for marker in (
+        "assistantmessage_or_tool_calls",
+        "message_or_tool_calls",
+        'assistanttype":"message"',
+        '"type":"message"',
+    ):
+        marker_index = lowered.find(marker)
+        if marker_index >= 0:
+            start = marker_index
+            break
+    visible_text = _decode_json_string_field_after(text, "text", start=start)
+    if not visible_text:
+        return None
+    thinking_text = text[:start].strip()
+    return AgentResponseTextParts(response_text=visible_text, thinking_text=thinking_text)
+
+
+def _parse_json_value(text: str) -> object | None:
+    try:
+        return json.loads(str(text or "").strip())
+    except Exception:
+        return None
+
+
+def _message_text_from_structured_payload(payload: object) -> str | None:
+    if isinstance(payload, dict):
+        payload_type = str(payload.get("type") or payload.get("kind") or "").strip().lower()
+        text = payload.get("text")
+        if payload_type == "message" and isinstance(text, str) and text.strip():
+            return text.strip()
+        for key in ("message", "assistant", "assistant_message", "assistantmessage_or_tool_calls"):
+            nested_text = _message_text_from_structured_payload(payload.get(key))
+            if nested_text:
+                return nested_text
+    if isinstance(payload, list):
+        for item in reversed(payload):
+            nested_text = _message_text_from_structured_payload(item)
+            if nested_text:
+                return nested_text
+    return None
+
+
+def _message_thinking_from_structured_payload(payload: object) -> str | None:
+    if isinstance(payload, dict):
+        for key in ("thinking", "reasoning", "analysis"):
+            text = payload.get(key)
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        for key in ("message", "assistant", "assistant_message", "assistantmessage_or_tool_calls"):
+            nested_text = _message_thinking_from_structured_payload(payload.get(key))
+            if nested_text:
+                return nested_text
+    if isinstance(payload, list):
+        for item in reversed(payload):
+            nested_text = _message_thinking_from_structured_payload(item)
+            if nested_text:
+                return nested_text
+    return None
+
+
+def _decode_json_string_field_after(text: str, field_name: str, *, start: int = 0) -> str | None:
+    pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*"', re.IGNORECASE | re.DOTALL)
+    match = pattern.search(text, max(0, start))
+    if not match:
+        return None
+    quote_index = match.end() - 1
+    try:
+        value, _end = json.JSONDecoder().raw_decode(text[quote_index:])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _extract_think_blocks(text: str) -> tuple[str, list[str]]:
+    thinking_parts: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        thinking = str(match.group(1) or "").strip()
+        if thinking:
+            thinking_parts.append(thinking)
+        return ""
+
+    stripped = re.sub(
+        r"(?is)<think(?:ing)?\b[^>]*>(.*?)</think(?:ing)?>",
+        replace,
+        str(text or ""),
+    )
+    return stripped, thinking_parts
 
 
 def _looks_like_raw_tool_result_payload(content: str) -> bool:

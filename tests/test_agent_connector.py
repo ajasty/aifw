@@ -332,7 +332,7 @@ class AgentConnectorTests(unittest.TestCase):
                     "method": "agent.response.thinking",
                     "params": {
                         "response_request_id": high_score["response_request"]["id"],
-                        "delta": "\n\n**Tool result: `read_file`**\n\n```text\nhello\n```",
+                        "delta": "I should inspect the requested file before answering.",
                     },
                 },
             )
@@ -344,7 +344,7 @@ class AgentConnectorTests(unittest.TestCase):
             ]
             self.assertTrue(thinking_events)
             self.assertEqual(thinking_events[-1]["data"]["message"]["id"], thinking["message"]["id"])
-            self.assertIn("Tool result", thinking_events[-1]["data"]["message"]["content_markdown"])
+            self.assertIn("inspect the requested file", thinking_events[-1]["data"]["message"]["content_markdown"])
 
     def test_agent_response_status_uses_chat_progress_update_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -426,6 +426,95 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(progress_events[-1]["data"]["response_request_id"], response_request_id)
             self.assertEqual(progress_events[-1]["data"]["phase"], "idle")
             self.assertEqual(progress_events[-1]["data"]["agent_user_id"], agent.id)
+
+    def test_agent_response_tool_persists_tool_trace_via_separate_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            agent = backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            _drain(server, admin_client)
+            _drain(server, agent_client)
+
+            raised = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.raise_hand",
+                    "params": {"conversation_id": conversation_id, "reason": "I can answer"},
+                },
+            )
+            response_request_id = raised["response_request"]["id"]
+            _drain(server, admin_client)
+            _drain(server, agent_client)
+
+            trace = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.tool",
+                    "params": {
+                        "response_request_id": response_request_id,
+                        "event_type": "tool_call",
+                        "tool_name": "read_file",
+                        "arguments": {"path": "README.md"},
+                    },
+                },
+            )
+            trace_more = server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.response.tool",
+                    "params": {
+                        "response_request_id": response_request_id,
+                        "event_type": "tool_result",
+                        "tool_name": "read_file",
+                        "result": "hello",
+                    },
+                },
+            )
+
+            self.assertEqual(trace["message"]["role"], "tool")
+            self.assertEqual(trace["message"]["user_id"], agent.id)
+            self.assertEqual(trace["message"]["content_structured_json"]["kind"], "agent_response_tool_trace")
+            self.assertEqual(trace["message"]["content_structured_json"]["response_request_id"], response_request_id)
+            self.assertEqual(trace["message"]["id"], trace_more["message"]["id"])
+            self.assertIn("Tool call", trace_more["message"]["content_markdown"])
+            self.assertIn("Tool result", trace_more["message"]["content_markdown"])
+            tool_events = [
+                event
+                for event in _events_named(_drain(server, admin_client), "conversation.changed")
+                if event["data"].get("reason") == "agent_response_tool"
+            ]
+            self.assertTrue(tool_events)
+            self.assertEqual(tool_events[-1]["data"]["message"]["id"], trace_more["message"]["id"])
 
     def test_registered_role_agent_receives_address_tool_when_other_room_exists(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1060,10 +1149,12 @@ class AgentConnectorTests(unittest.TestCase):
             thinking_more = server.dispatch(
                 agent_client,
                 {
-                    "method": "agent.response.thinking",
+                    "method": "agent.response.tool",
                     "params": {
                         "response_request_id": response_request["id"],
-                        "delta": "\n\n**Tool call: `verify_agent`**",
+                        "event_type": "tool_call",
+                        "tool_name": "verify_agent",
+                        "arguments": {"login_name": "helper"},
                     },
                 },
             )
@@ -1073,7 +1164,8 @@ class AgentConnectorTests(unittest.TestCase):
                 thinking["message"]["content_structured_json"]["response_request_id"],
                 response_request["id"],
             )
-            self.assertEqual(thinking["message"]["id"], thinking_more["message"]["id"])
+            self.assertNotEqual(thinking["message"]["id"], thinking_more["message"]["id"])
+            self.assertEqual(thinking_more["message"]["content_structured_json"]["kind"], "agent_response_tool_trace")
             self.assertIn("verify_agent", thinking_more["message"]["content_markdown"])
 
             submitted = server.dispatch(

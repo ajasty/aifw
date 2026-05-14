@@ -8,24 +8,24 @@ embedded devices that dial in to the main AIFW backend.
 Connectors use the same backend protocol version as UI clients, executors, and
 agent connectors. There is no separate connector-only protocol version.
 
-- Current protocol version: `22`
+- Current protocol version: `24`
 - Canonical constant:
   [`WORKSPACE_PROTOCOL_VERSION`](/home/bill/src/aifw/lib/workspace_protocol/version.py)
 - Protocol field: `protocol_version`
-- WebSocket query/header: `protocol_version=22` or
-  `X-Workspace-Protocol-Version: 22`
+- WebSocket query/header: `protocol_version=24` or
+  `X-Workspace-Protocol-Version: 24`
 
 HTTP connectors open a backend session with the shared version:
 
 ```json
-{"protocol_version": 22}
+{"protocol_version": 24}
 ```
 
 Authenticated connectors also include the shared version in `auth.login`:
 
 ```json
 {
-  "protocol_version": 22,
+  "protocol_version": 24,
   "login_name": "lab-device",
   "password": "secret"
 }
@@ -145,11 +145,12 @@ messages for these requests, then submits the answer through
 `agent.response.submit`; the backend returns it to the requester as a transient
 `chat.private_response` instead of appending a public message.
 
-Role-agent connectors may stream diagnostic thinking/tool trace back with
-`agent.response.thinking`. The backend persists those records as `role = "tool"`
-messages with `content_structured_json.kind = "thinking_feedback"` linked to the
-response request and includes the serialized tool message in the
-`conversation.changed` event so UIs can update directly.
+Role-agent connectors may stream diagnostic thinking back with
+`agent.response.thinking`. They should send tool call/result traces through
+`agent.response.tool`. The backend persists both as `role = "tool"` messages
+linked to the response request, with `content_structured_json.kind` set to
+`thinking_feedback` or `agent_response_tool_trace`, and includes the serialized
+tool message in the `conversation.changed` event so UIs can update directly.
 Connectors may also send transient status phases with `agent.response.status`;
 the backend relays those as `chat.progress` updates so UIs can show
 thinking/tool/finalizing/idle state without adding transcript messages.

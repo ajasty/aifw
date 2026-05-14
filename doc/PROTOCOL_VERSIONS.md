@@ -1,5 +1,13 @@
 Change log for backend and client communication protocols to help migrate external clients.
 
+## 24
+
+- Added `agent.response.tool` so role=`agent` connectors can route tool call and
+  tool result traces separately from model thinking. The backend persists these
+  as `role = "tool"` messages with
+  `content_structured_json.kind = "agent_response_tool_trace"` and broadcasts
+  `conversation.changed` with `reason = "agent_response_tool"`.
+
 ## 23
 
 - `TreeNode` payloads now include `hidden`, a boolean view of

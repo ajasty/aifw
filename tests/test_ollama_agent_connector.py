@@ -1809,7 +1809,18 @@ agents:
                         "role": "agent",
                         "content_markdown": (
                             "We need to respond to user: \"read it\". "
-                            'assistantmessage_or_tool_calls","text":"stale internal payload"}'
+                            'assistantmessage_or_tool_calls","text":"Clean prior answer should stay."}'
+                        ),
+                        "content_structured_json": {
+                            "participant_kind": "agent",
+                            "participant_name": "Agent One",
+                        },
+                    },
+                    {
+                        "role": "agent",
+                        "content_markdown": (
+                            "We need to comment on the file. "
+                            'assistanttype":"message","text":"Clean assistant envelope answer should stay."}'
                         ),
                         "content_structured_json": {
                             "participant_kind": "agent",
@@ -1843,6 +1854,216 @@ agents:
         self.assertNotIn("RAW FILE RESULT SHOULD STAY OUT", combined)
         self.assertNotIn("RAW TOOL ARTIFACT SHOULD STAY OUT", combined)
         self.assertNotIn("assistantmessage_or_tool_calls", combined)
+        self.assertNotIn("assistanttype", combined)
+        self.assertNotIn("We need to comment on the file", combined)
+        self.assertIn("Clean prior answer should stay.", combined)
+        self.assertIn("Clean assistant envelope answer should stay.", combined)
+
+    def test_worker_submits_failure_when_model_returns_raw_tool_payload(self) -> None:
+        class FakeOllama:
+            def __init__(self) -> None:
+                self.allow_local_web_tools: bool | None = None
+
+            def chat(self, **kwargs: object) -> str:
+                self.allow_local_web_tools = bool(kwargs["allow_local_web_tools"])
+                return json.dumps({"entries": [], "path": "/home/bill/src/aifw"})
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {
+                        "messages": [
+                            {
+                                "id": 99,
+                                "role": "user",
+                                "content_markdown": "edit voice.py",
+                            }
+                        ]
+                    }
+                if method in {"agent.response.status", "agent.response.submit"}:
+                    return {"message": {}, "response_request": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agent-one",
+            display_name="Agent One",
+            password="",
+            password_env="",
+            model="llm_run:gpt20",
+            instructions="Use tools when needed.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=12,
+            respond_to_agent_messages=False,
+        )
+        fake_ollama = FakeOllama()
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=fake_ollama,
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": {
+                    "id": "agentreq_raw",
+                    "conversation_id": 73,
+                    "cause_message_id": 99,
+                    "reason": "edit voice.py",
+                },
+                "backend_tools": [],
+            },
+        )
+
+        submit_calls = [call for call in connection.calls if call[0] == "agent.response.submit"]
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(submit_calls[0][1]["error"], True)
+        self.assertIn("raw tool output", str(submit_calls[0][1]["text"]))
+        self.assertTrue(fake_ollama.allow_local_web_tools)
+
+    def test_worker_routes_leaked_structured_message_prefix_as_thinking(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                return (
+                    "We need to comment on the file. Provide explanation. "
+                    'assistanttype":"message","text":"Visible answer only."}'
+                )
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {
+                        "messages": [
+                            {
+                                "id": 99,
+                                "role": "user",
+                                "content_markdown": "comment voice.py",
+                            }
+                        ]
+                    }
+                if method in {"agent.response.status", "agent.response.thinking", "agent.response.submit"}:
+                    return {"message": {}, "response_request": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agent-one",
+            display_name="Agent One",
+            password="",
+            password_env="",
+            model="llm_run:gpt20",
+            instructions="Use tools when needed.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=12,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": {
+                    "id": "agentreq_structured",
+                    "conversation_id": 73,
+                    "cause_message_id": 99,
+                    "reason": "comment voice.py",
+                },
+                "backend_tools": [],
+            },
+        )
+
+        submit_calls = [call for call in connection.calls if call[0] == "agent.response.submit"]
+        thinking_calls = [call for call in connection.calls if call[0] == "agent.response.thinking"]
+        self.assertEqual(len(thinking_calls), 1)
+        self.assertIn("We need to comment on the file", thinking_calls[0][1]["delta"])
+        self.assertEqual(len(submit_calls), 1)
+        self.assertEqual(submit_calls[0][1]["text"], "Visible answer only.")
+
+    def test_worker_routes_trace_events_to_distinct_backend_methods(self) -> None:
+        class FakeOllama:
+            def chat(self, **kwargs: object) -> str:
+                trace_callback = kwargs["trace_callback"]
+                trace_callback({"type": "thinking", "text": "Need to inspect a file."})
+                trace_callback({"type": "tool_call", "tool_name": "read_file", "arguments": {"path": "README.md"}})
+                trace_callback({"type": "tool_result", "tool_name": "read_file", "result": "hello"})
+                return "Visible answer."
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "conversation.get_snapshot":
+                    return {"messages": [{"id": 99, "role": "user", "content_markdown": "read README"}]}
+                if method in {"agent.response.status", "agent.response.thinking", "agent.response.tool", "agent.response.submit"}:
+                    return {"message": {}, "response_request": {}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agent-one",
+            display_name="Agent One",
+            password="",
+            password_env="",
+            model="llm_run:gpt20",
+            instructions="Use tools when needed.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=12,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_response_requested(
+            connection,
+            {
+                "conversation_id": 73,
+                "response_request": {
+                    "id": "agentreq_trace",
+                    "conversation_id": 73,
+                    "cause_message_id": 99,
+                    "reason": "read README",
+                },
+                "backend_tools": [],
+            },
+        )
+
+        thinking_calls = [call for call in connection.calls if call[0] == "agent.response.thinking"]
+        tool_calls = [call for call in connection.calls if call[0] == "agent.response.tool"]
+        submit_calls = [call for call in connection.calls if call[0] == "agent.response.submit"]
+        self.assertEqual([call[1]["delta"] for call in thinking_calls], ["Need to inspect a file."])
+        self.assertEqual([call[1]["event_type"] for call in tool_calls], ["tool_call", "tool_result"])
+        self.assertEqual(tool_calls[0][1]["arguments"], {"path": "README.md"})
+        self.assertEqual(tool_calls[1][1]["result"], "hello")
+        self.assertEqual(submit_calls[0][1]["text"], "Visible answer.")
 
     def test_private_agent_command_prompt_omits_transcript_context(self) -> None:
         agent = ConnectorAgentRecord(

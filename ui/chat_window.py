@@ -1385,7 +1385,7 @@ class ChatWindow(QMainWindow):
             reason = str(data.get("reason") or "")
             if reason == "message_appended" and self._already_has_message(data.get("user_message_id")):
                 return
-            if reason in {"thinking_feedback", "tool_result"}:
+            if reason in {"thinking_feedback", "tool_result", "agent_response_tool"}:
                 self._queue_backend_event_message(data)
             if reason == "summary_started":
                 self._summary_job_id = str(data.get("summary_job_id") or "") or self._summary_job_id

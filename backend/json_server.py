@@ -1790,6 +1790,8 @@ class WorkspaceJSONServer:
                 return self._agent_response_status(client_id, params)
             if method == "agent.response.thinking":
                 return self._agent_response_thinking(client_id, params)
+            if method == "agent.response.tool":
+                return self._agent_response_tool(client_id, params)
             if method == "agent.address":
                 return self._agent_address(client_id, params)
             if method == "tool.create_request":
@@ -4007,6 +4009,96 @@ class WorkspaceJSONServer:
                 continue
             structured = dict(message.content_structured_json or {})
             if structured.get("kind") != "thinking_feedback":
+                continue
+            if str(structured.get("response_request_id") or "") == response_request.id:
+                return message
+        return None
+
+    def _agent_response_tool(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        self._require_agent_registration(client_id)
+        session = self._require_client_session(client_id)
+        user = self._refresh_session_user(session)
+        if user is None or user.role != "agent" or user.disabled:
+            raise PermissionError("Only registered agent accounts can submit agent tool trace feedback.")
+        response_request = self._require_agent_response_request(params)
+        if response_request.target_user_id is not None and response_request.target_user_id != user.id:
+            raise PermissionError("This response request belongs to a different agent.")
+        if response_request.status not in {"accepted", "completed"}:
+            raise PermissionError(f"Response request {response_request.id} is not accepted.")
+        self._require_session_can_access_conversation(client_id, response_request.conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(response_request.conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {response_request.conversation_id} was not found")
+        event_type = _normalize_agent_response_tool_event_type(params.get("event_type"))
+        tool_name = _optional_str(params.get("tool_name")) or "tool"
+        arguments = dict(params.get("arguments")) if isinstance(params.get("arguments"), dict) else {}
+        result_payload = params.get("result")
+        if isinstance(result_payload, (dict, list)):
+            result = json.dumps(result_payload, ensure_ascii=False, indent=2, sort_keys=True)
+        else:
+            result = str(result_payload or "")
+        content = _optional_str(params.get("content")) or _format_agent_response_tool_trace_content(
+            event_type=event_type,
+            tool_name=tool_name,
+            arguments=arguments,
+            result=result,
+        )
+        if not content.strip():
+            return {"message": None}
+        existing = self._find_agent_response_tool_trace_message(response_request)
+        previous = existing.content_markdown if existing is not None else ""
+        content = f"{previous}\n\n{content}".strip() if previous else content.strip()
+        structured_json = {
+            "kind": "agent_response_tool_trace",
+            "tool_name": tool_name,
+            "event_type": event_type,
+            "response_request_id": response_request.id,
+            "request_kind": response_request.request_kind,
+            "cause_request_id": response_request.cause_request_id,
+            "cause_message_id": response_request.cause_message_id,
+            "requested_by_client_id": response_request.requested_by_client_id,
+            "agent_user_id": user.id,
+            "agent_login_name": user.login_name,
+            "agent_display_name": user.display_name or user.login_name,
+        }
+        if arguments:
+            structured_json["arguments"] = arguments
+        if result:
+            structured_json["result"] = result
+        if existing is None:
+            message = self.backend.message_repository.create(
+                conversation_id=response_request.conversation_id,
+                role="tool",
+                content_markdown=content,
+                status="complete",
+                user_id=user.id,
+                content_structured_json=structured_json,
+            )
+        else:
+            message = self.backend.message_repository.update_content(existing.id, content, status="complete")
+            self.backend.message_repository.update_structured_json(message.id, structured_json)
+        self.backend.conversation_repository.touch(response_request.conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "agent_response_tool",
+                "conversation_id": response_request.conversation_id,
+                "node_id": conversation.tree_node_id,
+                "response_request_id": response_request.id,
+                "tool_name": tool_name,
+                "event_type": event_type,
+                "message_id": message.id,
+                "message": serialize_message(message),
+            },
+        )
+        return {"message": serialize_message(message)}
+
+    def _find_agent_response_tool_trace_message(self, response_request: AgentResponseRequest) -> Message | None:
+        for message in reversed(self.backend.message_repository.list_by_conversation(response_request.conversation_id)):
+            if message.role != "tool":
+                continue
+            structured = dict(message.content_structured_json or {})
+            if structured.get("kind") != "agent_response_tool_trace":
                 continue
             if str(structured.get("response_request_id") or "") == response_request.id:
                 return message
@@ -9221,6 +9313,28 @@ def _normalize_agent_response_progress_phase(value: object) -> str:
     if normalized in AGENT_RESPONSE_PROGRESS_PHASES:
         return normalized
     return "thinking"
+
+
+def _normalize_agent_response_tool_event_type(value: object) -> str:
+    normalized = str(value or "").strip().lower().replace("-", "_")
+    if normalized in {"tool_call", "tool_result"}:
+        return normalized
+    return "tool_result"
+
+
+def _format_agent_response_tool_trace_content(
+    *,
+    event_type: str,
+    tool_name: str,
+    arguments: dict[str, object],
+    result: str,
+) -> str:
+    name = str(tool_name or "tool").strip() or "tool"
+    if event_type == "tool_call":
+        arguments_text = json.dumps(arguments or {}, ensure_ascii=False, indent=2, sort_keys=True)
+        return f"**Tool call: `{name}`**\n\n```json\n{arguments_text}\n```"
+    result_text = str(result or "").strip() or "(empty result)"
+    return f"**Tool result: `{name}`**\n\n```text\n{result_text}\n```"
 
 
 if __name__ == "__main__":

@@ -127,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `22`
+- Current protocol version: `24`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -146,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=22`
+- `ws://127.0.0.1:8765/ws?protocol_version=24`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -193,7 +193,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 21,
+    "protocol_version": 24,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -214,7 +214,7 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=22` implicitly creates a client session, and the first text
+`/ws?protocol_version=24` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
@@ -261,13 +261,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `21`
+Current connector protocol version: `24`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 21}` or connect to
-   `/ws?protocol_version=22`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 21`.
+1. Open a session with `{"protocol_version": 24}` or connect to
+   `/ws?protocol_version=24`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 24`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -986,6 +986,22 @@ Clients should treat thinking feedback like latest tool output: hide it by
 default, and only reveal it for the current or most recently completed assistant
 turn when the user enables tool/diagnostic output.
 
+When `content_structured_json.kind = "agent_response_tool_trace"`, the message
+contains role-agent tool call/result trace for the linked response request:
+
+```json
+{
+  "role": "tool",
+  "content_markdown": "**Tool call: `read_file`**",
+  "content_structured_json": {
+    "kind": "agent_response_tool_trace",
+    "tool_name": "read_file",
+    "event_type": "tool_call",
+    "response_request_id": "agentreq_..."
+  }
+}
+```
+
 Identity notes:
 
 - `identity_id` and `identity` describe the presentation identity used for
@@ -1269,14 +1285,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":22}
+{"protocol_version":24}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 21,
+  "protocol_version": 24,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1315,7 +1331,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 21,
+  "protocol_version": 24,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1325,7 +1341,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 21,
+  "protocol_version": 24,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1947,8 +1963,8 @@ Result:
 
 ### `agent.response.thinking`
 
-Adds or replaces thinking/trace feedback for an accepted role-agent response
-request. Registered role=`agent` sessions may call this while processing
+Adds or replaces thinking feedback for an accepted role-agent response request.
+Registered role=`agent` sessions may call this while processing
 `agent.response_requested`.
 
 Params:
@@ -1956,7 +1972,7 @@ Params:
 ```json
 {
   "response_request_id": "agentreq_...",
-  "delta": "**Thinking**\n\n...",
+  "delta": "I should inspect the file before answering.",
   "replace": false
 }
 ```
@@ -1971,6 +1987,46 @@ The backend persists the trace as a `role = "tool"` message with
 `content_structured_json.kind = "thinking_feedback"` and
 `response_request_id` set to the linked request. It also broadcasts
 `conversation.changed` with `reason = "thinking_feedback"` and the serialized
+tool `message`.
+
+### `agent.response.tool`
+
+Adds or appends tool call/result trace feedback for an accepted role-agent
+response request. Registered role=`agent` sessions may call this while
+processing `agent.response_requested`.
+
+Params:
+
+```json
+{
+  "response_request_id": "agentreq_...",
+  "event_type": "tool_call",
+  "tool_name": "read_file",
+  "arguments": {"path": "README.md"}
+}
+```
+
+For tool results:
+
+```json
+{
+  "response_request_id": "agentreq_...",
+  "event_type": "tool_result",
+  "tool_name": "read_file",
+  "result": "{\"content\":\"...\"}"
+}
+```
+
+Result:
+
+```json
+{"message": Message}
+```
+
+The backend persists the trace as a `role = "tool"` message with
+`content_structured_json.kind = "agent_response_tool_trace"` and
+`response_request_id` set to the linked request. It broadcasts
+`conversation.changed` with `reason = "agent_response_tool"` and the serialized
 tool `message`.
 
 ### `agent.response.status`
@@ -3812,8 +3868,8 @@ Immediate result:
 
 Followed by async stream events: `chat.delta`, `chat.completed`,
 `chat.cancelled`, or `chat.failed`, plus corresponding `conversation.changed`
-reasons such as `chat_prepared`, `stream_delta`, `thinking_feedback`, and
-`chat_completed`.
+reasons such as `chat_prepared`, `stream_delta`, `thinking_feedback`,
+`agent_response_tool`, and `chat_completed`.
 
 ### `chat.summarize_agent`
 
@@ -4145,7 +4201,7 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=22`.
+server after connecting to `/ws?protocol_version=24`.
 
 Data:
 
@@ -4344,6 +4400,7 @@ Current reason:
 - `summary_failed`
 - `stream_delta`
 - `thinking_feedback`
+- `agent_response_tool`
 - `tool_result`
 
 Typical payload:
@@ -4875,7 +4932,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=22`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=24`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`
