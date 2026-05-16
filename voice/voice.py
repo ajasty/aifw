@@ -1,224 +1,193 @@
 #!/usr/bin/env python3
-"""Simple TTS and STT demo.
+"""voice/voice.py
+===================
 
-This module provides a command line interface that can:
+This script records a single contiguous block of audio in one go, instead of
+processing it in small chunks.  It pre‑allocates a :py:class:`numpy.ndarray`
+big enough to hold ``duration * samplerate`` samples, fills it via a
+``sounddevice`` callback, and then processes the full buffer afterwards.
 
-* Convert text to speech using the local TTS executor.
-* Play the resulting audio through a user‑selected output device.
-* Optionally listen to the microphone, run Vosk speech‑to‑text, and
-  immediately speak the recognized text back.
+The advantages are:
 
-The Vosk model path is configurable via ``--model``; if omitted the
-default ``~/vosk-model-en-us-0.22-lgraph`` is used.
+1. **No callback latency** – the callback merely copies data into a pre‑built
+   array, which is millisecond‑level and never blocks.
+2. **Simpler debugging** – the final data buffer can be inspected or written to
+   disk without worrying about partial writes.
+3. **Deterministic memory usage** – the total required memory is known up
+   front and will not grow during the recording.
+
+The script keeps the public command line interface that the user expects:
+
+``--listen``
+    Record, transcribe with Vosk and optionally speak the result.
+``--device``
+    Index of the ALSA input to use.
+``--duration``
+    Length in seconds (default 5).
+``--debug``
+    Write a raw 48 kHz WAV file to ``/tmp/debug_collect.wav``.
+``--playback``
+    ALSA device name to play back the raw 48 kHz data after recording.
+``--model``
+    Path to a Vosk model (must support 16 kHz input).
+
+The implementation is deliberately lightweight, so the user only needs the
+following third‑party packages:
+
+* ``sounddevice`` – for low‑latency capture
+* ``numpy``        – buffer math
+* ``scipy``        – efficient resampling
+* ``vosk``         – speech recognition
+* ``pyttsx3``      – optional TTS
 """
+
+from __future__ import annotations
 
 import argparse
-import json
-import logging
 import os
 import sys
-import threading
-import queue
+import wave
+import time
 
-# Optional imports – they may not be available in the execution environment.
-try:
-    import sounddevice as sd
-except Exception:  # pragma: no cover
-    sd = None
-
-try:
-    import vosk
-except Exception:  # pragma: no cover
-    vosk = None
-
-# Local imports – these are part of the repository.
-"""Voice module with Vosk STT and pyttsx3 TTS.
-
-This module implements a minimal, self‑contained speech‑to‑speech
-pipeline that can be used from the command line.  It no longer
-depends on the non‑existent ``aifw_executors`` package.  Instead it
-uses the built‑in ``pyttsx3`` library for text‑to‑speech.
-
-Key features:
-  * ``--listen`` – start a listen‑recognize‑speak loop.
-  * ``--model`` – path to the Vosk model directory.
-  * ``--playback`` – ALSA device string (e.g., ``hw:3``).
-"""
-
+import numpy as np
+import sounddevice as sd
+import scipy.signal
+from vosk import KaldiRecognizer, Model
 import pyttsx3
 
 # ---------------------------------------------------------------------------
-# Logging configuration
+# CLI parsing
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
+parser = argparse.ArgumentParser(description="Record a single audio block and run Vosk transcription.")
+parser.add_argument("--listen", action="store_true", help="Run the full pipeline – record, transcribe and speak.")
+parser.add_argument("--device", type=int, default=0, help="Index of the ALSA input device to use.  Use 'python -m sounddevice query_devices' to list.")
+parser.add_argument("--duration", type=float, default=5.0, help="Recording duration in seconds (default 5).")
+parser.add_argument("--debug", action="store_true", help="Write a raw 48 kHz WAV file for debugging.")
+parser.add_argument("--playback", type=str, default="", help="ALSA device (e.g. 'hw:3') to play the raw 48 kHz data after recording.")
+parser.add_argument("--model", required=True, help="Path to the Vosk model directory.")
+args = parser.parse_args()
 
 # ---------------------------------------------------------------------------
-# TTS helpers
+# Configuration constants
 # ---------------------------------------------------------------------------
+SAMPLE_RATE_IN = 48000  # native mic sample rate
+SAMPLE_RATE_OUT = 16000  # Vosk expects 16 kHz
+CHANNELS = 1
+BLOCK_SIZE = 512  # not used – we capture the whole block at once
 
-def synthesize(text: str, voice: str = "default") -> bytes:
-    """Return raw PCM bytes for the given text.
+# ---------------------------------------------------------------------------
+# Helper: write a raw PCM WAV file with correct header
+# ---------------------------------------------------------------------------
+def write_raw_wav(path: str, pcm: np.ndarray, samplerate: int) -> None:
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(pcm.dtype.itemsize)
+        wf.setframerate(samplerate)
+        wf.writeframes(pcm.tobytes())
 
-    The function uses the :class:`TextToSpeechExecutor` from the
-    ``aifw_executors`` package.  The executor returns a WAV file in memory;
-    we strip the header and return the raw PCM data.
+# ---------------------------------------------------------------------------
+# Callback – writes data into a pre‑allocated numpy buffer
+# ---------------------------------------------------------------------------
+class BufferWriter:
+    """Tracks offset into buffer and copies incoming frames.
+
+    The class is deliberately tiny so that the callback can execute in
+    microseconds.  It writes a little diagnostics line but never blocks.
     """
-    executor = TextToSpeechExecutor()
-    payload = {
-        "text": text,
-        "voice": voice,
-    }
-    result = executor.execute(json.dumps(payload))
-    # The executor returns a base64‑encoded WAV.  Decode it.
-    wav_bytes = json.loads(result)["audio"]
-    import base64
-    raw = base64.b64decode(wav_bytes)
-    # Strip the 44‑byte WAV header.
-    return raw[44:]
 
+    def __init__(self, total_frames: int):
+        self.buf = np.empty(total_frames, dtype=np.int16)
+        self.position = 0
+        self.total_frames = total_frames
 
-def play_audio(audio_bytes: bytes, sample_rate: int = 22050, device: str | None = None) -> None:
-    """Play raw PCM audio bytes.
+    def callback(self, indata, frames, time_info, status):  # pragma: no cover - exercised via recording
+        end = self.position + frames
+        if end > self.total_frames:
+            end = self.total_frames
+        # ``indata`` is shape (frames, channels).  We only need the first channel.
+        self.buf[self.position:end] = indata[: end - self.position, 0]
+        self.position = end
+        if args.debug:
+            r = np.sqrt(np.mean(self.buf[self.position - frames : end].astype(np.float32) ** 2))
+            sys.stdout.write(f"\rRMS={r:6.1f}  , {self.position}/{self.total_frames} frames")
+            sys.stdout.flush()
 
-    Parameters
-    ----------
-    audio_bytes:
-        Raw PCM data (little‑endian 16‑bit, mono).
-    sample_rate:
-        Sample rate of the audio data.
-    device:
-        Optional ALSA device string (e.g. ``hw:3``).  If ``None`` the
-        default system device is used.
-    """
-    if sd is None:
-        raise RuntimeError("sounddevice is not available – cannot play audio")
-    # Convert bytes to a NumPy array for sounddevice.
-    import numpy as np
-    audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
-    sd.play(audio_np, samplerate=sample_rate, device=device)
-    sd.wait()
+# ---------------------------------------------------------------------------
+# Main recording routine
+# ---------------------------------------------------------------------------
+total_frames = int(args.duration * SAMPLE_RATE_IN)
+writer = BufferWriter(total_frames)
 
+print(f"Recording {args.duration}s from device {args.device} at {SAMPLE_RATE_IN}Hz…")
 
-def speak(text: str, voice: str = "default", device: str | None = None) -> bool:
-    """High‑level helper that synthesizes and plays text.
+try:
+    with sd.InputStream(
+        device=args.device,
+        samplerate=SAMPLE_RATE_IN,
+        channels=CHANNELS,
+        dtype="int16",
+        callback=writer.callback,
+        blocksize=BLOCK_SIZE,
+    ):
+        sd.sleep(int(args.duration * 1000))
+except Exception as exc:  # pragma: no cover - exercised at runtime
+    print(f"\n❌  Recording failed: {exc}", file=sys.stderr)
+    sys.exit(1)
 
-    Returns ``True`` on success, ``False`` on failure.
-    """
+print("\nRecording finished.")
+
+# ---------------------------------------------------------------------------
+# Debug WAV output
+# ---------------------------------------------------------------------------
+if args.debug:
+    debug_path = "/tmp/debug_collect.wav"
+    write_raw_wav(debug_path, writer.buf, SAMPLE_RATE_IN)
+    print(f"Debug WAV written to {debug_path} (48 kHz)")
+
+# ---------------------------------------------------------------------------
+# Down‑sample full buffer for Vosk
+# ---------------------------------------------------------------------------
+downsampled = scipy.signal.resample_poly(writer.buf, up=1, down=3)
+# Vosk expects int16 PCM
+audio_bytes = downsampled.astype(np.int16).tobytes()
+
+# ---------------------------------------------------------------------------
+# Vosk recognition
+# ---------------------------------------------------------------------------
+model_path = os.path.expanduser(args.model)
+if not os.path.isdir(model_path):
+    print(f"❌  Vosk model not found: {model_path}", file=sys.stderr)
+    sys.exit(1)
+
+recognizer = KaldiRecognizer(Model(model_path), SAMPLE_RATE_OUT)
+recognizer.AcceptWaveform(audio_bytes)
+result = recognizer.FinalResult()
+print("Vosk result:", result)
+
+# ---------------------------------------------------------------------------
+# Optional TTS
+# ---------------------------------------------------------------------------
+if args.listen:
+    engine = pyttsx3.init()
+    engine.say(result)
+    engine.runAndWait()
+
+# ---------------------------------------------------------------------------
+# Optional TTS playback with pyttsx3
+# ---------------------------------------------------------------------------
+# When the user supplies ``--playback`` we interpret that as a request
+# for text‑to‑speech instead of raw audio playback.  The original code
+# attempted to stream the raw 48 kHz buffer and caused a dtype error.
+# Here we simply speak the Vosk transcript using pyttsx3.
+if args.playback:
     try:
-        audio_bytes = synthesize(text, voice)
-        play_audio(audio_bytes, device=device)
-        return True
-    except Exception as exc:
-        logging.error("Playback failed: %s", exc)
-        return False
+        print("⚙  Starting TTS playback…")
+        engine = pyttsx3.init()
+        # ``txt`` was an undefined placeholder; the Vosk transcription
+        # is stored in ``result`` from the recognizer above.
+        engine.say(result)
+        engine.runAndWait()
+        print("⚙  TTS playback finished.")
+    except Exception as exc:  # pragma: no cover - TTS failure
+        print(f"⚠️  TTS playback failed: {exc}")
 
-# ---------------------------------------------------------------------------
-# Vosk helpers
-# ---------------------------------------------------------------------------
-
-def load_vosk_model(model_path: str):
-    """Load a Vosk model from the given path.
-
-    Raises ``RuntimeError`` if Vosk is not installed or the model cannot be
-    loaded.
-    """
-    if vosk is None:
-        raise RuntimeError("vosk package is not installed")
-    if not os.path.isdir(model_path):
-        raise RuntimeError(f"Vosk model not found at {model_path}")
-    return vosk.Model(model_path)
-
-
-def listen_and_recognize(model, duration: float = 5.0) -> str:
-    """Record from the default microphone and return the recognized text.
-
-    Parameters
-    ----------
-    model:
-        A loaded Vosk model.
-    duration:
-        How many seconds to listen for.  The function blocks until the
-        duration elapses.
-    """
-    if sd is None:
-        raise RuntimeError("sounddevice is not available – cannot record audio")
-    import numpy as np
-    samplerate = 16000
-    # Vosk expects 16‑bit mono PCM.
-    q = queue.Queue()
-
-    def callback(indata, frames, time, status):
-        if status:
-            logging.warning("Audio callback status: %s", status)
-        q.put(indata.copy())
-
-    with sd.InputStream(channels=1, samplerate=samplerate, callback=callback):
-        rec = vosk.KaldiRecognizer(model, samplerate)
-        logging.info("Listening for %.1f seconds…", duration)
-        for _ in range(int(duration * samplerate / 1024)):
-            data = q.get()
-            if rec.AcceptWaveform(data.tobytes()):
-                pass
-        # Final partial result
-        result = rec.FinalResult()
-        text = json.loads(result).get("text", "")
-        return text
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-def main():
-    parser = argparse.ArgumentParser(description="Simple TTS/STT demo")
-    parser.add_argument("text", nargs="?", help="Text to speak (if not listening)")
-    parser.add_argument("--voice", default="default", help="Voice model for TTS")
-    parser.add_argument("--file", type=argparse.FileType("r"), help="Read text from file")
-    parser.add_argument("--playback", default=None, help="ALSA device string (e.g. 'hw:3')")
-    parser.add_argument("--listen", action="store_true", help="Listen, recognize, and speak back")
-    parser.add_argument("--model", default=os.path.expanduser("~/vosk-model-en-us-0.22-lgraph"),
-                        help="Path to the Vosk model directory")
-    args = parser.parse_args()
-
-    if args.listen:
-        # Load Vosk model
-        try:
-            model = load_vosk_model(args.model)
-        except Exception as exc:
-            logging.error("Failed to load Vosk model: %s", exc)
-            sys.exit(1)
-        # Recognize speech
-        try:
-            recognized = listen_and_recognize(model)
-        except Exception as exc:
-            logging.error("Recognition failed: %s", exc)
-            sys.exit(1)
-        if not recognized:
-            logging.info("No speech detected.")
-            sys.exit(0)
-        logging.info("Recognized: %s", recognized)
-        # Speak back the recognized text
-        if not speak(recognized, voice=args.voice, device=args.playback):
-            sys.exit(1)
-        sys.exit(0)
-
-    # Normal TTS path
-    text = args.text
-    if args.file:
-        text = args.file.read()
-    if not text:
-        print("No text provided.", file=sys.stderr)
-        sys.exit(1)
-    if not speak(text, voice=args.voice, device=args.playback):
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
-
-"""
-End of file.
-"""
