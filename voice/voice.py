@@ -48,12 +48,22 @@ import os
 import sys
 import wave
 import time
+from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
 import scipy.signal
 from vosk import KaldiRecognizer, Model
 import pyttsx3
+
+# Import shared constants and utilities
+from .common import (
+    SAMPLE_RATE_IN,
+    SAMPLE_RATE_OUT,
+    CHANNELS,
+    BLOCK_SIZE,
+    write_raw_wav,
+)
 
 # ---------------------------------------------------------------------------
 # CLI parsing
@@ -169,7 +179,11 @@ print("Vosk result:", result)
 # ---------------------------------------------------------------------------
 if args.listen:
     engine = pyttsx3.init()
-    engine.say(result)
+    try:
+        transcript = json.loads(result).get("text", "")
+    except Exception:
+        transcript = result
+    engine.say(transcript)
     engine.runAndWait()
 
 # ---------------------------------------------------------------------------
@@ -183,9 +197,11 @@ if args.playback:
     try:
         print("⚙  Starting TTS playback…")
         engine = pyttsx3.init()
-        # ``txt`` was an undefined placeholder; the Vosk transcription
-        # is stored in ``result`` from the recognizer above.
-        engine.say(result)
+        try:
+            transcript = json.loads(result).get("text", "")
+        except Exception:
+            transcript = result
+        engine.say(transcript)
         engine.runAndWait()
         print("⚙  TTS playback finished.")
     except Exception as exc:  # pragma: no cover - TTS failure
