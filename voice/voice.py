@@ -53,6 +53,11 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import scipy.signal
+import onnxruntime as ort
+# Vosk can automatically pick up the ONNX runtime when it is available.
+# The environment variable is set for clarity, but no additional runtime API
+# calls are required.
+os.environ["VOSK_BACKEND"] = "onnxruntime"
 from vosk import KaldiRecognizer, Model
 import pyttsx3
 
