@@ -1375,7 +1375,6 @@ class AgentWorker:
         squelch = _event_squelch(payload)
         message_id = _optional_int(message.get("id"))
         addressed_reason = _addressed_agent_reason(message, agent=self.agent)
-        snapshot: dict[str, object] | None = None
         is_management_request = False
         if self._config.verbose:
             self._log(
@@ -1398,31 +1397,11 @@ class AgentWorker:
         elif addressed_reason:
             decision = RaiseHandDecision(speak=True, score=1.0, reason=addressed_reason)
         else:
-            if snapshot is None:
-                snapshot = _backend_request(
-                    connection,
-                    "conversation.get_snapshot",
-                    {"conversation_id": conversation_id},
-                    timeout=30.0,
-                    debug=self._config.debug,
-                )
-            decision_messages = build_raise_hand_decision_messages(
-                agent=self.agent,
-                snapshot=snapshot,
-                event_payload=payload,
-                latest_message=message,
+            decision = RaiseHandDecision(
+                speak=True,
+                score=1.0,
+                reason="latest user message",
             )
-            try:
-                raw_decision = self._ollama.chat(
-                    model=self.agent.model,
-                    messages=decision_messages,
-                    temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
-                    gpu_affinity=self.agent.gpu_affinity,
-                )
-            except Exception as exc:
-                self._log(f"raise-hand decision skipped: {exc}")
-                return
-            decision = parse_raise_hand_decision(raw_decision, threshold=squelch)
         if not decision.speak:
             if self._config.verbose:
                 self._log(f"staying quiet, score={decision.score:.2f}, squelch={squelch:.2f}")
@@ -2455,13 +2434,27 @@ def build_response_messages(
     reason = str(response_request.get("reason") or "").strip()
     cause_request_id = str(response_request.get("cause_request_id") or "").strip()
     details = []
-    if reason:
+    if reason and _should_include_response_request_reason(reason):
         details.append(f"Request note (non-authoritative): {reason}")
     if cause_request_id:
         details.append(f"Cause/request id: {cause_request_id}")
     details_text = "\n".join(details) if details else "No extra request details were provided."
-    messages.append({"role": "user", "content": f"Now respond to the accepted agent request.\n{details_text}"})
+    messages.append(
+        {
+            "role": "user",
+            "content": f"Respond to the latest user message in the transcript.\n{details_text}",
+        }
+    )
     return messages
+
+
+def _should_include_response_request_reason(reason: str) -> bool:
+    normalized = _single_line(reason).casefold()
+    if normalized == "latest user message":
+        return False
+    if "classifier" in normalized and "bypass" in normalized:
+        return False
+    return True
 
 
 def _is_agent_address_response_request(response_request: dict[str, object]) -> bool:

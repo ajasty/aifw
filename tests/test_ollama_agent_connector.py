@@ -587,10 +587,10 @@ agents:
         self.assertTrue(clamped.speak)
         self.assertEqual(clamped.score, 1.0)
 
-    def test_worker_raises_hand_when_score_is_below_squelch(self) -> None:
+    def test_worker_skips_raise_hand_model_for_unsolicited_chat(self) -> None:
         class FakeOllama:
             def chat(self, **_kwargs: object) -> str:
-                return '{"speak": true, "score": 0.3, "reason": "Maybe useful."}'
+                raise AssertionError("raise-hand model should not be called")
 
         class FakeConnection:
             def __init__(self) -> None:
@@ -598,8 +598,6 @@ agents:
 
             def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
                 self.calls.append((method, params, timeout))
-                if method == "conversation.get_snapshot":
-                    return {"messages": []}
                 if method == "agent.raise_hand":
                     return {"response_request": {"id": "agentreq_low_score", "status": "pending"}}
                 raise AssertionError(f"unexpected backend method {method}")
@@ -640,14 +638,14 @@ agents:
 
         method, params, _timeout = connection.calls[-1]
         self.assertEqual(method, "agent.raise_hand")
-        self.assertEqual(params["score"], 0.3)
+        self.assertEqual(params["score"], 1.0)
         self.assertEqual(params["squelch"], 0.8)
-        self.assertEqual(params["reason"], "Maybe useful.")
+        self.assertEqual(params["reason"], "latest user message")
 
-    def test_worker_ignores_raise_hand_decision_provider_error(self) -> None:
+    def test_worker_sends_acknowledgement_messages_directly_to_raise_hand_backend(self) -> None:
         class FakeOllama:
             def chat(self, **_kwargs: object) -> str:
-                raise RuntimeError("llm-run request timed out")
+                raise AssertionError("raise-hand model should not be called")
 
         class FakeConnection:
             def __init__(self) -> None:
@@ -655,8 +653,114 @@ agents:
 
             def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
                 self.calls.append((method, params, timeout))
-                if method == "conversation.get_snapshot":
-                    return {"messages": []}
+                if method == "agent.raise_hand":
+                    return {"response_request": {"id": "agentreq_ack", "status": "pending"}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+
+        for text in ("ok,", "ok", "okay, thanks", "?"):
+            with self.subTest(text=text):
+                connection = FakeConnection()
+                worker = AgentWorker(
+                    agent=agent,
+                    config=AgentConnectorConfig(),
+                    ollama=FakeOllama(),
+                    stop_event=threading.Event(),
+                )
+
+                worker._handle_chat_message(
+                    connection,
+                    {
+                        "conversation_id": 73,
+                        "agent_speaking": {"squelch": 0.0},
+                        "message": {
+                            "id": 9,
+                            "role": "user",
+                            "content_markdown": text,
+                        },
+                    },
+                )
+
+                self.assertEqual([call[0] for call in connection.calls], ["agent.raise_hand"])
+                self.assertEqual(connection.calls[0][1]["reason"], "latest user message")
+
+    def test_worker_does_not_call_raise_hand_model_when_provider_would_return_empty(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise AssertionError("raise-hand model should not be called")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "agent.raise_hand":
+                    return {"response_request": {"id": "agentreq_open_squelch", "status": "pending"}}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=FakeOllama(),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        worker._handle_chat_message(
+            connection,
+            {
+                "conversation_id": 73,
+                "agent_speaking": {"squelch": 0.0},
+                "message": {"id": 9, "role": "user", "content_markdown": "make the changes"},
+            },
+        )
+
+        self.assertEqual([call[0] for call in connection.calls], ["agent.raise_hand"])
+        raise_hand_params = connection.calls[-1][1]
+        self.assertEqual(raise_hand_params["score"], 1.0)
+        self.assertEqual(raise_hand_params["squelch"], 0.0)
+        self.assertEqual(raise_hand_params["reason"], "latest user message")
+
+    def test_worker_bypasses_raise_hand_decision_provider_error(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                raise AssertionError("raise-hand model should not be called")
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "agent.raise_hand":
+                    return {"response_request": {"id": "agentreq_provider_bypass", "status": "pending"}}
                 raise AssertionError(f"unexpected backend method {method}")
 
         agent = ConnectorAgentRecord(
@@ -689,7 +793,7 @@ agents:
             },
         )
 
-        self.assertEqual([call[0] for call in connection.calls], ["conversation.get_snapshot"])
+        self.assertEqual([call[0] for call in connection.calls], ["agent.raise_hand"])
 
     def test_worker_processes_auto_accepted_raise_hand_once(self) -> None:
         response_request = {
@@ -706,8 +810,6 @@ agents:
 
             def chat(self, **kwargs: object) -> str:
                 self.calls.append(kwargs)
-                if len(self.calls) == 1:
-                    return '{"speak": true, "score": 0.9, "reason": "High-value answer."}'
                 return "Here is the answer."
 
         class FakeConnection:
@@ -776,7 +878,10 @@ agents:
 
         submit_calls = [item for item in connection.calls if item[0] == "agent.response.submit"]
         status_calls = [item for item in connection.calls if item[0] == "agent.response.status"]
-        self.assertEqual(len(fake_ollama.calls), 2)
+        raise_hand_calls = [item for item in connection.calls if item[0] == "agent.raise_hand"]
+        self.assertEqual(len(fake_ollama.calls), 1)
+        self.assertEqual(raise_hand_calls[0][1]["reason"], "latest user message")
+        self.assertEqual(raise_hand_calls[0][1]["score"], 1.0)
         self.assertEqual(len(submit_calls), 1)
         self.assertEqual([item[1]["phase"] for item in status_calls], ["thinking", "finalizing"])
         self.assertEqual(submit_calls[0][1]["response_request_id"], "agentreq_auto")
@@ -1692,6 +1797,7 @@ agents:
         self.assertIn("Tools available to this connector turn: web_search, web_fetch, read_file.", response_messages[0]["content"])
         self.assertIn("Backend-advertised tools: read_file.", response_messages[0]["content"])
         self.assertNotIn("no general tool access", response_messages[0]["content"])
+        self.assertIn("Respond to the latest user message in the transcript.", response_messages[-1]["content"])
         self.assertIn("Bill: What should we do next?", [item["content"] for item in decision_messages])
         self.assertIn("Agent One: Prior agent note.", [item["content"] for item in decision_messages])
         self.assertIn(
@@ -1705,6 +1811,41 @@ agents:
         )
         self.assertIn("please answer", response_messages[-1]["content"])
         self.assertIn("req-1", response_messages[-1]["content"])
+
+    def test_response_prompt_suppresses_internal_raise_hand_notes(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="helper",
+            display_name="Helper",
+            password="",
+            password_env="",
+            model="llama3.1:8b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content_markdown": "make the changes",
+                        "user_display_name": "Bill",
+                    }
+                ]
+            },
+            event_payload={},
+            response_request={"reason": "raise-hand classifier bypassed"},
+        )
+
+        self.assertIn("Respond to the latest user message in the transcript.", messages[-1]["content"])
+        self.assertNotIn("accepted agent request", messages[-1]["content"])
+        self.assertNotIn("raise-hand classifier bypassed", messages[-1]["content"])
+        self.assertNotIn("Request note", messages[-1]["content"])
 
     def test_response_prompt_uses_stored_conversation_summary(self) -> None:
         agent = ConnectorAgentRecord(

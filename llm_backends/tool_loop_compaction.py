@@ -147,7 +147,7 @@ def _read_list_target_key(call: dict[str, Any]) -> str:
     if not target_parts:
         return ""
     if tool_name == "read_span":
-        for key in ("start_line", "end_line"):
+        for key in ("start_line", "end_line", "line_start", "line_end"):
             if key in arguments:
                 target_parts.append((key, arguments.get(key)))
     if tool_name in {"file.read", "read_file"}:

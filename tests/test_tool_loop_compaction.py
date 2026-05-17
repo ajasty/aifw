@@ -120,6 +120,42 @@ class ToolLoopCompactionTests(unittest.TestCase):
 
         self.assertEqual(compacted, messages)
 
+    def test_preserves_different_read_span_alias_ranges_for_same_file(self) -> None:
+        messages = [
+            {"role": "system", "content": "Instructions"},
+            {"role": "user", "content": "Help me"},
+            {
+                "role": "assistant",
+                "content": "Read first span.",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "read_span",
+                            "arguments": {"path": "a.py", "line_start": 1, "line_end": 20},
+                        }
+                    },
+                ],
+            },
+            {"role": "tool", "tool_name": "read_span", "content": "span one"},
+            {
+                "role": "assistant",
+                "content": "Read second span.",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "read_span",
+                            "arguments": {"path": "a.py", "line_start": 80, "line_end": 120},
+                        }
+                    },
+                ],
+            },
+            {"role": "tool", "tool_name": "read_span", "content": "span two"},
+        ]
+
+        compacted = compact_tool_loop_messages(messages, base_message_count=2)
+
+        self.assertEqual(compacted, messages)
+
     def test_preserves_different_read_file_ranges_for_same_file(self) -> None:
         messages = [
             {"role": "system", "content": "Instructions"},

@@ -203,6 +203,29 @@ class RepoMemoryCacheTests(unittest.TestCase):
             self.assertEqual(result["line_start"], 1)
             self.assertEqual(result["line_end"], 2)
 
+    def test_read_span_accepts_line_range_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            alpha_path = root / "alpha.py"
+            alpha_path.write_text("def alpha():\n    return 1\n\nprint(alpha())\n", encoding="utf-8")
+
+            toolbox = RepositoryMemoryToolbox(roots=[root], resolve_path=lambda value: Path(value).resolve(strict=False))
+            try:
+                result = toolbox.execute(
+                    "read_span",
+                    {
+                        "path": str(alpha_path),
+                        "line_start": 2,
+                        "line_end": 4,
+                    },
+                )
+            finally:
+                toolbox.close()
+
+            self.assertEqual(result["content"], "    return 1\n\nprint(alpha())\n")
+            self.assertEqual(result["start_line"], 2)
+            self.assertEqual(result["end_line"], 4)
+
     def test_read_file_falls_back_when_tree_sitter_parser_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -381,6 +404,9 @@ class RepoMemoryCacheTests(unittest.TestCase):
         self.assertIn("line_start", read_file.parameters_json_schema.get("properties", {}))
         self.assertIn("line_end", read_file.parameters_json_schema.get("properties", {}))
         self.assertIn("Preferred source read tool", read_span.description)
+        self.assertIn({"required": ["line_start", "line_end"]}, read_span.parameters_json_schema.get("anyOf", []))
+        self.assertIn("line_start", read_span.parameters_json_schema.get("properties", {}))
+        self.assertIn("line_end", read_span.parameters_json_schema.get("properties", {}))
         self.assertIn("limit", symbol_lookup.parameters_json_schema.get("properties", {}))
         self.assertIn("Cheap lexical search", search_code.description)
 

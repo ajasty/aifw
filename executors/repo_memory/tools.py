@@ -149,7 +149,11 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
         ),
         parameters_json_schema={
             "type": "object",
-            "required": ["path", "start_line", "end_line"],
+            "required": ["path"],
+            "anyOf": [
+                {"required": ["start_line", "end_line"]},
+                {"required": ["line_start", "line_end"]},
+            ],
             "additionalProperties": False,
             "properties": {
                 "path": {
@@ -164,6 +168,16 @@ REPO_MEMORY_TOOL_DEFINITIONS = (
                 "end_line": {
                     "type": "integer",
                     "description": "1-based ending line number. Prefer narrow spans; usually under about 120 lines total.",
+                    "minimum": 1,
+                },
+                "line_start": {
+                    "type": "integer",
+                    "description": "Alias for start_line.",
+                    "minimum": 1,
+                },
+                "line_end": {
+                    "type": "integer",
+                    "description": "Alias for end_line.",
                     "minimum": 1,
                 },
             },
@@ -341,10 +355,11 @@ class RepositoryMemoryToolbox:
             )
             return {"query": str(arguments.get("query") or ""), "notes": [asdict(note) for note in notes]}
         if tool_name == "read_span":
+            start_line, end_line = _coerce_read_span_line_range(arguments)
             return self._search.read_span(
                 self._resolve_path(arguments.get("path")),
-                int(arguments.get("start_line") or 0),
-                int(arguments.get("end_line") or 0),
+                start_line,
+                end_line,
             )
         if tool_name == "read_file":
             line_range = coerce_file_read_line_range(arguments)
@@ -453,6 +468,37 @@ class RepositoryMemoryToolbox:
                 continue
             return root
         return None
+
+
+def _coerce_read_span_line_range(arguments: dict[str, Any]) -> tuple[int, int]:
+    start_line = _coerce_required_positive_int(
+        _first_present_argument(arguments, ("start_line", "line_start")),
+        label="start_line",
+    )
+    end_line = _coerce_required_positive_int(
+        _first_present_argument(arguments, ("end_line", "line_end")),
+        label="end_line",
+    )
+    if end_line < start_line:
+        raise RuntimeError("read_span requires positive line numbers with end_line >= start_line.")
+    return start_line, end_line
+
+
+def _first_present_argument(arguments: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in arguments:
+            return arguments.get(key)
+    return None
+
+
+def _coerce_required_positive_int(value: Any, *, label: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"read_span requires {label}.") from exc
+    if number <= 0:
+        raise RuntimeError("read_span requires positive line numbers with end_line >= start_line.")
+    return number
 
 
 __all__ = [
