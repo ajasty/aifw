@@ -65,6 +65,12 @@ from executors.tool_support import (
     render_tool_format_guidance,
     tool_to_function_call_payload,
 )
+from lib.workspace_defaults import (
+    REASONING_EFFORT_OPTIONS,
+    ollama_model_supports_thinking,
+    ollama_reasoning_requests_thinking,
+    ollama_think_argument_for_reasoning_effort,
+)
 from lib.workspace_paths import get_app_paths
 from lib.workspace_transport.headless import ExecutorJSONConnection
 
@@ -180,6 +186,7 @@ class ConnectorAgentSeed:
     password: str = ""
     password_env: str = ""
     model: str = ""
+    reasoning_effort: str = ""
     instructions: str = ""
     enabled: bool = True
     temperature: float | None = None
@@ -210,6 +217,7 @@ class ConnectorAgentRecord:
     modifier_user_ids: tuple[int, ...] = ()
     gpu_affinity: str = ""
     extra_tools: tuple[dict[str, object], ...] = ()
+    reasoning_effort: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -253,6 +261,7 @@ class ManagementCommand:
     password: str = ""
     password_env: str = ""
     model: str = ""
+    reasoning_effort: str | None = None
     instructions: str = ""
     enabled: bool = True
     temperature: float | None = None
@@ -303,6 +312,7 @@ class AgentConnectorStore:
                     password TEXT NOT NULL DEFAULT '',
                     password_env TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
+                    reasoning_effort TEXT NOT NULL DEFAULT '',
                     gpu_affinity TEXT NOT NULL DEFAULT '',
                     instructions TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -340,6 +350,7 @@ class AgentConnectorStore:
                     raise ValueError("Agent login_name is required.")
                 display_name = agent.display_name.strip() or login_name
                 model = agent.model.strip()
+                reasoning_effort = _normalize_agent_reasoning_effort(agent.reasoning_effort)
                 gpu_affinity = _as_gpu_affinity(agent.gpu_affinity)
                 if agent.enabled and not model:
                     raise ValueError(f"Agent {login_name!r} needs a model.")
@@ -349,12 +360,12 @@ class AgentConnectorStore:
                     conn.execute(
                         """
                         INSERT INTO agents (
-                            login_name, display_name, password, password_env, model, gpu_affinity, instructions,
+                            login_name, display_name, password, password_env, model, reasoning_effort, gpu_affinity, instructions,
                             enabled, temperature, max_context_messages, respond_to_agent_messages,
                             connector_admin, owner_user_ids_json, modifier_user_ids_json,
                             extra_tools_json, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             login_name,
@@ -362,6 +373,7 @@ class AgentConnectorStore:
                             agent.password,
                             agent.password_env,
                             model,
+                            reasoning_effort,
                             gpu_affinity,
                             agent.instructions,
                             1 if agent.enabled else 0,
@@ -395,6 +407,7 @@ class AgentConnectorStore:
                         password = ?,
                         password_env = ?,
                         model = ?,
+                        reasoning_effort = ?,
                         gpu_affinity = ?,
                         instructions = ?,
                         enabled = ?,
@@ -413,6 +426,7 @@ class AgentConnectorStore:
                         password,
                         password_env,
                         model,
+                        reasoning_effort,
                         gpu_affinity,
                         agent.instructions,
                         1 if agent.enabled else 0,
@@ -507,6 +521,7 @@ class AgentConnectorStore:
         login_name: str,
         respond_to_agent_messages: bool | None = None,
         gpu_affinity: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> ConnectorAgentRecord:
         normalized = str(login_name or "").strip()
         if not normalized:
@@ -516,6 +531,8 @@ class AgentConnectorStore:
             updates["respond_to_agent_messages"] = 1 if respond_to_agent_messages else 0
         if gpu_affinity is not None:
             updates["gpu_affinity"] = _as_gpu_affinity(gpu_affinity)
+        if reasoning_effort is not None:
+            updates["reasoning_effort"] = _normalize_agent_reasoning_effort(reasoning_effort)
         if not updates:
             raise ValueError("No agent flags were provided.")
         timestamp = _utc_timestamp()
@@ -559,6 +576,7 @@ class AgentConnectorStore:
             "password": "TEXT NOT NULL DEFAULT ''",
             "password_env": "TEXT NOT NULL DEFAULT ''",
             "model": "TEXT NOT NULL DEFAULT ''",
+            "reasoning_effort": "TEXT NOT NULL DEFAULT ''",
             "gpu_affinity": "TEXT NOT NULL DEFAULT ''",
             "instructions": "TEXT NOT NULL DEFAULT ''",
             "enabled": "INTEGER NOT NULL DEFAULT 1",
@@ -586,6 +604,7 @@ class AgentConnectorStore:
             password=str(row["password"] or ""),
             password_env=str(row["password_env"] or ""),
             model=str(row["model"] or ""),
+            reasoning_effort=_normalize_agent_reasoning_effort(row["reasoning_effort"]),
             gpu_affinity=str(row["gpu_affinity"] or ""),
             instructions=str(row["instructions"] or ""),
             enabled=bool(row["enabled"]),
@@ -614,6 +633,7 @@ class OllamaChatClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float | None,
+        reasoning_effort: str | None = None,
         gpu_affinity: str = "",
         backend_tools: list[ProviderFunctionTool] | None = None,
         backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
@@ -637,6 +657,7 @@ class OllamaChatClient:
                 model=model,
                 messages=working_messages,
                 temperature=temperature,
+                reasoning_effort=reasoning_effort,
                 tools=available_tools,
             )
             message = response.get("message")
@@ -696,6 +717,7 @@ class OllamaChatClient:
         model: str,
         messages: list[dict[str, Any]],
         temperature: float | None,
+        reasoning_effort: str | None,
         tools: list[ProviderFunctionTool],
     ) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -703,6 +725,14 @@ class OllamaChatClient:
             "messages": messages,
             "stream": False,
         }
+        if ollama_reasoning_requests_thinking(model, reasoning_effort) and not ollama_model_supports_thinking(model):
+            raise RuntimeError(
+                f"Model '{model}' does not advertise Ollama thinking support. "
+                "Use none/minimal/low thinking effort or switch to a thinking-capable Ollama model."
+            )
+        think_argument = ollama_think_argument_for_reasoning_effort(model, reasoning_effort)
+        if think_argument is not None:
+            payload["think"] = think_argument
         if temperature is not None:
             payload["options"] = {"temperature": float(temperature)}
         if tools:
@@ -801,6 +831,7 @@ class LLMRunChatClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float | None,
+        reasoning_effort: str | None = None,
         gpu_affinity: str = "",
         backend_tools: list[ProviderFunctionTool] | None = None,
         backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
@@ -827,6 +858,7 @@ class LLMRunChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
+            reasoning_effort=reasoning_effort,
             # Trace callbacks also record tool calls/results. Do not force
             # llm-run visible reasoning here: that switches text models into an
             # internal structured-envelope mode and can fail otherwise normal
@@ -952,6 +984,7 @@ class ProviderChatClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float | None,
+        reasoning_effort: str | None = None,
         gpu_affinity: str = "",
         backend_tools: list[ProviderFunctionTool] | None = None,
         backend_tool_callback: Callable[[str, dict[str, Any]], str] | None = None,
@@ -978,6 +1011,7 @@ class ProviderChatClient:
             messages=list(messages),
             latest_user_text=_latest_user_text(messages),
             temperature=temperature,
+            reasoning_effort=reasoning_effort,
             # Trace callbacks also record tool calls/results. Do not force
             # llm-run visible reasoning here: that switches text models into an
             # internal structured-envelope mode and can fail otherwise normal
@@ -1540,6 +1574,7 @@ class AgentWorker:
                 model=self.agent.model,
                 messages=response_messages,
                 temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                reasoning_effort=_agent_reasoning_effort(self.agent),
                 gpu_affinity=self.agent.gpu_affinity,
                 backend_tools=backend_tools,
                 backend_tool_callback=lambda tool_name, arguments: self._execute_backend_tool_request(
@@ -1655,6 +1690,7 @@ class AgentWorker:
                 model=self.agent.model,
                 messages=_conversation_summary_messages_from_payload(summary_payload),
                 temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+                reasoning_effort=_agent_reasoning_effort(self.agent),
                 gpu_affinity=self.agent.gpu_affinity,
                 backend_tools=[],
                 backend_tool_callback=None,
@@ -2038,6 +2074,7 @@ class AgentWorker:
                 response_request=management_response_request,
             ),
             temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
+            reasoning_effort=_agent_reasoning_effort(self.agent),
             gpu_affinity=self.agent.gpu_affinity,
             backend_tools=_connector_management_tools(),
             backend_tool_callback=_management_tool_callback,
@@ -2922,6 +2959,14 @@ def _connector_management_tools() -> list[ProviderFunctionTool]:
                     "login_name": {"type": "string", "description": "Normalized connector agent login, e.g. linux-dev."},
                     "display_name": {"type": "string", "description": "Human-readable display name."},
                     "model": {"type": "string", "description": "Model id to use for the connector agent."},
+                    "reasoning_effort": {
+                        "type": "string",
+                        "description": "Optional thinking/reasoning effort: none, minimal, low, medium, high, or xhigh.",
+                    },
+                    "thinking_effort": {
+                        "type": "string",
+                        "description": "Alias for reasoning_effort.",
+                    },
                     "instructions": {"type": "string", "description": "Initial full instructions for the connector agent."},
                     "password_env": {"type": "string", "description": "Environment variable containing the agent password."},
                     "password": {"type": "string", "description": "Raw password only when password_env is unavailable."},
@@ -2957,12 +3002,20 @@ def _connector_management_tools() -> list[ProviderFunctionTool]:
         ),
         ProviderFunctionTool(
             name="update_agent_settings",
-            description="Update supported connector agent flags such as respond_to_agent_messages or gpu_affinity.",
+            description="Update supported connector agent settings such as reasoning_effort, respond_to_agent_messages, or gpu_affinity.",
             parameters_json_schema={
                 "type": "object",
                 "required": ["login_name"],
                 "properties": {
                     "login_name": {"type": "string"},
+                    "reasoning_effort": {
+                        "type": "string",
+                        "description": "Optional thinking/reasoning effort: none, minimal, low, medium, high, or xhigh.",
+                    },
+                    "thinking_effort": {
+                        "type": "string",
+                        "description": "Alias for reasoning_effort.",
+                    },
                     "respond_to_agent_messages": {"type": "boolean"},
                     "gpu_affinity": {"type": "string"},
                 },
@@ -3040,9 +3093,9 @@ def build_management_command_messages(
         "Supported connector management actions are: "
         "none, create_agent, update_instructions, update_agent_settings, list_agents, verify_agent. "
         "create_agent accepts login_name, display_name, model, password_env or password, instructions, enabled, "
-        "temperature, max_context_messages, respond_to_agent_messages, gpu_affinity, owner_user_ids, "
+        "temperature, reasoning_effort or thinking_effort, max_context_messages, respond_to_agent_messages, gpu_affinity, owner_user_ids, "
         "modifier_user_ids, and extra_tools. update_instructions accepts login_name and instructions. "
-        "update_agent_settings accepts login_name and agent flags such as respond_to_agent_messages or gpu_affinity. "
+        "update_agent_settings accepts login_name and settings such as reasoning_effort, thinking_effort, respond_to_agent_messages, or gpu_affinity. "
         "list_agents takes no required fields. verify_agent accepts login_name. "
         "If the request is ordinary conversation, return {\"action\":\"none\"}."
     )
@@ -3175,6 +3228,7 @@ def _looks_like_management_request(text: str) -> bool:
     return (
         _looks_like_create_agent_request(lowered)
         or _looks_like_update_instructions_request(lowered)
+        or _looks_like_update_agent_settings_request(lowered)
         or _looks_like_agent_settings_request(lowered)
         or _looks_like_list_agents_request(lowered)
         or _looks_like_verify_agent_request(lowered)
@@ -3214,6 +3268,17 @@ def _looks_like_update_instructions_request(lowered: str) -> bool:
         _contains_any_word(lowered, ("instruction", "instructions"))
         and _contains_agent_word(lowered)
         and _contains_any_word(lowered, ("update", "change", "set", "replace"))
+    )
+
+
+def _looks_like_update_agent_settings_request(lowered: str) -> bool:
+    return (
+        _contains_agent_word(lowered)
+        and _contains_any_word(lowered, ("update", "change", "set", "replace"))
+        and _contains_any_word(
+            lowered,
+            ("reasoning", "effort", "thinking", "reasoning_effort", "thinking_effort", "respond_to_agent_messages", "gpu_affinity"),
+        )
     )
 
 
@@ -3297,6 +3362,11 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
         password=_as_text(values.get("password"), ""),
         password_env=_as_text(values.get("password_env"), ""),
         model=_as_text(values.get("model"), ""),
+        reasoning_effort=(
+            _as_text(_first_present(values, ("reasoning_effort", "thinking_effort", "effort")), "")
+            if any(key in values for key in ("reasoning_effort", "thinking_effort", "effort"))
+            else None
+        ),
         instructions=_as_text(
             values.get("instructions") or values.get("instruction") or values.get("new_instructions"),
             "",
@@ -3332,6 +3402,8 @@ def _management_command_host_payload(command: ManagementCommand) -> dict[str, ob
         arguments["password_env"] = command.password_env
     if command.model:
         arguments["model"] = command.model
+    if command.reasoning_effort is not None:
+        arguments["reasoning_effort"] = command.reasoning_effort
     if command.gpu_affinity:
         arguments["gpu_affinity"] = command.gpu_affinity
     if command.instructions:
@@ -3395,6 +3467,7 @@ def parse_management_command_from_request_text(text: str) -> ManagementCommand:
         )
         login_name = _extract_labeled_value(source, ("login_name", "login")) or _login_name_from_display_name(display_name)
         model = _extract_labeled_value(source, ("model",))
+        reasoning_effort = _extract_reasoning_effort_value(source)
         password_env = _extract_labeled_value(source, ("password_env", "password env", "env"))
         password = _extract_labeled_value(source, ("password",))
         instructions = _extract_labeled_text(source, ("instructions", "instruction", "system instructions", "system prompt"))
@@ -3406,6 +3479,7 @@ def parse_management_command_from_request_text(text: str) -> ManagementCommand:
                 password=password,
                 password_env=password_env,
                 model=model,
+                reasoning_effort=reasoning_effort if reasoning_effort else None,
                 instructions=instructions,
             )
     if _looks_like_update_instructions_request(lowered):
@@ -3423,6 +3497,16 @@ def parse_management_command_from_request_text(text: str) -> ManagementCommand:
                 login_name=login_name,
                 display_name=display_name,
                 instructions=instructions,
+            )
+    if _looks_like_update_agent_settings_request(lowered):
+        login_name, display_name = _extract_agent_settings_reference(source)
+        reasoning_effort = _extract_reasoning_effort_value(source)
+        if login_name or display_name or reasoning_effort:
+            return ManagementCommand(
+                action="update_agent_settings",
+                login_name=login_name,
+                display_name=display_name,
+                reasoning_effort=reasoning_effort if reasoning_effort else None,
             )
     if _looks_like_agent_settings_request(lowered):
         login_name, display_name = _extract_agent_settings_reference(source)
@@ -3520,6 +3604,22 @@ def _extract_labeled_value(text: str, labels: tuple[str, ...]) -> str:
             value = match.group(1).strip().strip("'\".,;")
             if value.lower() not in {"is", "as", "to", "the", "a", "an"}:
                 return value
+    return ""
+
+
+def _extract_reasoning_effort_value(text: str) -> str:
+    effort_values = "|".join(re.escape(item) for item in REASONING_EFFORT_OPTIONS)
+    label = r"(?:reasoning[_\s-]*effort|thinking[_\s-]*effort|effort|reasoning|thinking)"
+    patterns = [
+        rf"\b{label}\b\s*(?:is|=|:|to)?\s*['\"]?({effort_values})\b",
+        rf"\b(?:to|as)\s*['\"]?({effort_values})\b",
+    ]
+    source = str(text or "")
+    lowered = source.lower()
+    for pattern in patterns:
+        match = re.search(pattern, source, flags=re.IGNORECASE)
+        if match and ("reasoning" in lowered or "thinking" in lowered or "effort" in lowered):
+            return _normalize_agent_reasoning_effort(match.group(1))
     return ""
 
 
@@ -3699,6 +3799,16 @@ def _execute_create_agent_command(
             success=False,
             message="To create a connector agent I need at least login_name and model.",
         )
+    if command.reasoning_effort is not None and not _reasoning_effort_input_is_valid(command.reasoning_effort):
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message=(
+                "Unsupported reasoning_effort. Use one of: "
+                + ", ".join(REASONING_EFFORT_OPTIONS)
+                + "."
+            ),
+        )
     existing = store.get_agent_by_login(login_name)
     owner_user_ids = command.owner_user_ids
     if not owner_user_ids and requester_user_id is not None:
@@ -3727,6 +3837,7 @@ def _execute_create_agent_command(
         password=password,
         password_env=password_env,
         model=model,
+        reasoning_effort=_normalize_agent_reasoning_effort(command.reasoning_effort),
         instructions=command.instructions,
         enabled=command.enabled,
         temperature=command.temperature,
@@ -3830,11 +3941,25 @@ def _execute_update_agent_settings_command(
             success=False,
             message=f"Connector agent {target_login!r} was not found.",
         )
-    if command.respond_to_agent_messages is None and not command.gpu_affinity:
+    if (
+        command.respond_to_agent_messages is None
+        and not command.gpu_affinity
+        and command.reasoning_effort is None
+    ):
         return ManagementExecutionResult(
             handled=True,
             success=False,
-            message="I need an agent flag to update, such as respond_to_agent_messages or gpu_affinity.",
+            message="I need an agent setting to update, such as reasoning_effort, respond_to_agent_messages, or gpu_affinity.",
+        )
+    if command.reasoning_effort is not None and not _reasoning_effort_input_is_valid(command.reasoning_effort):
+        return ManagementExecutionResult(
+            handled=True,
+            success=False,
+            message=(
+                "Unsupported reasoning_effort. Use one of: "
+                + ", ".join(REASONING_EFFORT_OPTIONS)
+                + "."
+            ),
         )
     if not _can_modify_connector_agent(
         acting_agent=acting_agent,
@@ -3854,8 +3979,11 @@ def _execute_update_agent_settings_command(
         login_name=target.login_name,
         respond_to_agent_messages=command.respond_to_agent_messages,
         gpu_affinity=command.gpu_affinity if command.gpu_affinity else None,
+        reasoning_effort=command.reasoning_effort,
     )
     changed_fields: list[str] = []
+    if command.reasoning_effort is not None:
+        changed_fields.append(f"reasoning_effort={updated.reasoning_effort or 'default'}")
     if command.respond_to_agent_messages is not None:
         changed_fields.append(f"respond_to_agent_messages={str(updated.respond_to_agent_messages).lower()}")
     if command.gpu_affinity:
@@ -4016,7 +4144,8 @@ def _format_agent_record_summary(agent: ConnectorAgentRecord) -> str:
     extra_tools = ",".join(str(tool.get("name") or "") for tool in agent.extra_tools if str(tool.get("name") or "")) or "none"
     return (
         f"id={agent.id} login={agent.login_name} display={agent.display_name!r} "
-        f"model={agent.model or 'unset'} gpu_affinity={agent.gpu_affinity or 'default'} status={'+'.join(flags)} "
+        f"model={agent.model or 'unset'} reasoning_effort={agent.reasoning_effort or 'default'} "
+        f"gpu_affinity={agent.gpu_affinity or 'default'} status={'+'.join(flags)} "
         f"credential={credential} owners={owners} modifiers={modifiers} extra_tools={extra_tools}"
     )
 
@@ -4029,6 +4158,7 @@ def _format_agent_record_details(agent: ConnectorAgentRecord) -> str:
             f"- {_format_agent_record_summary(agent)}",
             f"- instructions: {instructions}",
             f"- temperature: {temperature}",
+            f"- reasoning/thinking/effort: {agent.reasoning_effort or 'default'}",
             f"- gpu_affinity: {agent.gpu_affinity or 'default'}",
             f"- max_context_messages: {agent.max_context_messages}",
             f"- respond_to_agent_messages: {str(agent.respond_to_agent_messages).lower()}",
@@ -4038,7 +4168,6 @@ def _format_agent_record_details(agent: ConnectorAgentRecord) -> str:
                 ", ".join(str(tool.get("name") or "") for tool in agent.extra_tools if str(tool.get("name") or ""))
                 or "none"
             ),
-            "- reasoning/thinking/effort: not configured per connector agent; the model/backend defaults apply.",
         ]
     )
 
@@ -4096,6 +4225,9 @@ def _parse_agent_seed(raw_agent: object, *, index: int) -> ConnectorAgentSeed:
         password=_as_text(payload.get("password"), ""),
         password_env=_as_text(payload.get("password_env"), ""),
         model=_as_text(payload.get("model"), ""),
+        reasoning_effort=_normalize_agent_reasoning_effort(
+            _first_present(payload, ("reasoning_effort", "thinking_effort", "effort"))
+        ),
         instructions=_as_text(payload.get("instructions") or payload.get("instruction"), ""),
         enabled=_as_bool(payload.get("enabled"), default=True),
         temperature=_optional_float(payload.get("temperature")),
@@ -4789,6 +4921,13 @@ def _merge_mappings(*mappings: dict[str, object]) -> dict[str, object]:
     return merged
 
 
+def _first_present(mapping: dict[str, object], keys: tuple[str, ...], default: object = None) -> object:
+    for key in keys:
+        if key in mapping:
+            return mapping.get(key)
+    return default
+
+
 def _infer_model_provider_from_payloads(
     *,
     openai: dict[str, object],
@@ -5039,6 +5178,27 @@ def _optional_float(value: object) -> float | None:
         return float(text)
     except ValueError:
         return None
+
+
+def _normalize_agent_reasoning_effort(value: object) -> str:
+    text = str(value or "").strip().lower()
+    if text in {"", "default", "inherit", "unset"}:
+        return ""
+    if text in REASONING_EFFORT_OPTIONS:
+        return text
+    return ""
+
+
+def _agent_reasoning_effort(agent: ConnectorAgentRecord | ConnectorAgentSeed) -> str | None:
+    value = _normalize_agent_reasoning_effort(getattr(agent, "reasoning_effort", ""))
+    if value in {"", "none"}:
+        return None
+    return value
+
+
+def _reasoning_effort_input_is_valid(value: object) -> bool:
+    text = str(value or "").strip().lower()
+    return text in {"", "default", "inherit", "unset"} or text in REASONING_EFFORT_OPTIONS
 
 
 def _as_gpu_affinity(value: object) -> str:

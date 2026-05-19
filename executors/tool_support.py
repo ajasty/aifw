@@ -18,6 +18,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "agent.consult": "Ask another participant privately; target_agent must match enum.",
     "agent.instruct": "Trigger another participant to reply in this chat; target_agent must match enum.",
     "agent.address": "Send task to an agent or @all in another conversation.",
+    "conversation.start": "Create a new conversation with a personal agent and optionally start its reply.",
     "identity.create": "Create a child identity/persona for the current human user.",
     "identity.alter": "Alter non-name identity aspects and exposure handles.",
     "get_credentials": "Admin-only lookup for account-level user credentials.",

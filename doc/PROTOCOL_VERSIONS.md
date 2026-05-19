@@ -1,5 +1,12 @@
 Change log for backend and client communication protocols to help migrate external clients.
 
+## 25
+
+- Added the personal-agent backend tool `conversation.start`. Backend-managed
+  agents can create a new conversation, seed it with an agent-authored opening
+  task, set the requested personal agent as active, and optionally start that
+  agent's reply through the normal chat stream path.
+
 ## 24
 
 - Added `agent.response.tool` so role=`agent` connectors can route tool call and

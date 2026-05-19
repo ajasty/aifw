@@ -3496,6 +3496,35 @@ Result:
 }
 ```
 
+### `conversation.start`
+
+Backend-advertised tool for personal agents. It creates a fresh conversation,
+places an agent-authored opening task in that conversation, sets the requested
+personal agent as active, and optionally starts that agent's reply.
+
+Tool params:
+
+```json
+{
+  "title": "Research Spike",
+  "target_agent": "Researcher",
+  "task": "Investigate the latency issue and propose the safest first experiment.",
+  "parent": "Linux / net",
+  "additional_agents": ["Critic"],
+  "include_self": true,
+  "start_response": true
+}
+```
+
+`parent` is optional. If omitted, the backend creates the conversation beside
+the source conversation. `target_agent` may be an exact personal agent name or a
+numeric agent id. `start_response` defaults to `true`.
+
+The tool returns text containing the new conversation id, path, opening message
+id, roster, and target response stream id when a response was started. It also
+persists a `role = "tool"` receipt in the source conversation with
+`content_structured_json.kind = "conversation_start"`.
+
 ### `agents.address`
 
 Deliver an agent-authored task message into another conversation for a specific

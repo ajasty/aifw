@@ -215,6 +215,98 @@ class BackendAgentInstructTests(unittest.TestCase):
             self.assertTrue(tool_messages)
             _wait_for_server_streams(server)
 
+    def test_conversation_start_tool_creates_room_and_triggers_target_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)
+            stub_provider = _StubProvider()
+            backend.llm_provider = stub_provider
+            backend.chat_session_service._llm_provider = stub_provider
+            backend.conversation_service._llm_provider = stub_provider
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, source_conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="orchestration",
+            )
+            default_agent = backend.agent_service.ensure_default_agent()
+            qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
+            backend.conversation_service.replace_agent_roster(
+                source_conversation.id,
+                ordered_agent_ids=[default_agent.id],
+                active_agent_id=default_agent.id,
+            )
+            source_snapshot = backend.conversation_service.get_snapshot(source_conversation.id)
+            caller_agent_instance = source_snapshot.agent_instances[0]
+            caller_assistant_message = backend.message_repository.create(
+                conversation_id=source_conversation.id,
+                role="assistant",
+                content_markdown="",
+                status="streaming",
+                agent_instance_id=caller_agent_instance.id,
+                agent_name_snapshot=default_agent.name,
+                content_structured_json={"participant_kind": "agent", "participant_name": default_agent.name},
+            )
+
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            server._llm_provider = stub_provider
+            client_id = server.open_client_session()
+
+            result_text = server._execute_conversation_start_tool(
+                requested_by_client_id=client_id,
+                conversation_id=source_conversation.id,
+                caller_agent_instance_id=caller_agent_instance.id,
+                assistant_message_id=caller_assistant_message.id,
+                arguments={
+                    "title": "Research Spike",
+                    "target_agent": "qwen-agent",
+                    "task": "Investigate latency and propose the safest first experiment.",
+                },
+                stop_requested=None,
+            )
+            _wait_for_server_streams(server)
+
+            self.assertIn("Created conversation 'Research Spike'.", result_text)
+            created_conversation = next(
+                item for item in backend.conversation_repository.list_all() if item.title == "Research Spike"
+            )
+            created_snapshot = backend.conversation_service.get_snapshot(created_conversation.id)
+            agents_by_id = {agent.id: agent for agent in created_snapshot.agents}
+            target_instance = next(
+                item for item in created_snapshot.agent_instances if item.agent_id == qwen_agent.id
+            )
+            self.assertTrue(target_instance.is_active)
+            self.assertEqual(
+                [agents_by_id[item.agent_id].name for item in created_snapshot.agent_instances],
+                ["Default", "qwen-agent"],
+            )
+
+            created_messages = backend.message_repository.list_by_conversation(created_conversation.id)
+            self.assertEqual(created_messages[0].role, "agent")
+            self.assertEqual(created_messages[0].agent_name_snapshot, "Default")
+            self.assertIn("qwen-agent, I started this conversation", created_messages[0].content_markdown)
+            self.assertIn("safest first experiment", created_messages[0].content_markdown)
+            target_reply = next(
+                item
+                for item in created_messages
+                if item.role == "assistant" and item.agent_instance_id == target_instance.id
+            )
+            self.assertEqual(target_reply.status, "complete")
+            self.assertEqual(target_reply.content_markdown, "Stubbed agent reply.")
+
+            source_tool_messages = [
+                item
+                for item in backend.message_repository.list_by_conversation(source_conversation.id)
+                if item.role == "tool" and (item.content_structured_json or {}).get("kind") == "conversation_start"
+            ]
+            self.assertEqual(len(source_tool_messages), 1)
+            tool_payload = source_tool_messages[0].content_structured_json or {}
+            self.assertEqual(tool_payload.get("target_conversation_id"), created_conversation.id)
+            self.assertEqual(tool_payload.get("target_agent_name"), "qwen-agent")
+            self.assertTrue((tool_payload.get("stream") or {}).get("stream_id"))
+            self.assertTrue(stub_provider.requests)
+            self.assertEqual(stub_provider.requests[-1].conversation_id, created_conversation.id)
+            self.assertIn("safest first experiment", str(stub_provider.requests[-1].messages))
+
     def test_thinking_feedback_is_persisted_as_latest_tool_diagnostic(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3", no_auth=True)

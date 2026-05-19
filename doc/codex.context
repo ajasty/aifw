@@ -547,6 +547,20 @@ Cross-Conversation Agent Addressing
 - current implementation records the handoff and returns success/failure; it
   does not automatically run the destination conversation's target agent
 
+Personal Agent Conversation Starts
+----------------------------------
+- model-exposed tool: `conversation.start`
+- exposed to backend-managed personal agents, not role-agent connector payloads
+- creates a new conversation beside the current conversation by default, or
+  under an explicit parent workspace target
+- resolves `target_agent` by exact personal agent name or numeric agent id
+- sets the new conversation roster to the calling agent, target agent, and any
+  optional additional agents; the target agent becomes active
+- persists the opening task as a visible `role = "agent"` message with
+  `content_structured_json.kind = "conversation_start"`
+- defaults to starting the target personal agent's reply through the same
+  manual response stream path used by `agent.instruct`
+
 Synchronization and Refresh
 ---------------------------
 The app now has an explicit split between:

@@ -120,6 +120,43 @@ class BackendToolInstructionTests(unittest.TestCase):
         self.assertIn("Always provide target_agent", tool.description)
         self.assertIn("thinking-room consultation use '@all'", schema_text)
 
+    def test_conversation_start_tool_is_exposed_for_personal_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Main")
+            qwen_agent = backend.agent_service.create_agent(name="qwen-agent")
+            with self._session_identity(server, client_id):
+                snapshot = backend.conversation_service.get_snapshot(conversation.id)
+                caller_agent_instance_id = snapshot.agent_instances[0].id
+
+                tools = server._build_backend_function_tools(
+                    conversation_id=conversation.id,
+                    caller_agent_instance_id=caller_agent_instance_id,
+                )
+
+        start_tool = next(tool for tool in tools if tool.name == "conversation.start")
+        self.assertIn("fresh chat/thread", start_tool.description)
+        self.assertIn(f"qwen-agent (id {qwen_agent.id})", start_tool.description)
+        self.assertEqual(start_tool.parameters_json_schema["required"], ["title", "target_agent", "task"])
+
+    def test_conversation_start_instructions_are_conservative(self) -> None:
+        server = WorkspaceJSONServer.__new__(WorkspaceJSONServer)
+
+        instructions = server._augment_instructions_with_backend_tools(
+            "Be helpful.",
+            backend_tools=[
+                ProviderFunctionTool(
+                    name="conversation.start",
+                    description="Create a conversation.",
+                    parameters_json_schema={"type": "object", "properties": {}},
+                )
+            ],
+            model="gpt-5.4",
+        )
+
+        self.assertIn("conversation.start", instructions)
+        self.assertIn("fresh conversation", instructions)
+        self.assertIn("Use `agent.address` instead", instructions)
+
     def test_identity_tool_definitions_are_conservative(self) -> None:
         create_tool = WorkspaceJSONServer._identity_create_tool_definition()
         alter_tool = WorkspaceJSONServer._identity_alter_tool_definition()

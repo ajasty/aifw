@@ -58,7 +58,8 @@ from backend.models.tool_request import ExecutorRegistration, ToolRequest
 from backend.models.user import User
 from lib.workspace_protocol.codec import workspace_browse_result_from_dict
 from lib.workspace_protocol.contracts import WorkspaceBrowseEntry, WorkspaceBrowseResult
-from lib.workspace_protocol.entities import AgentRegistration, AgentResponseRequest, ConversationSubscription, Message
+from lib.conversation_locator import resolve_workspace_target
+from lib.workspace_protocol.entities import Agent, AgentRegistration, AgentResponseRequest, ConversationSubscription, Message
 from llm_backends.factory import ProviderConfig
 from llm_backends.routing_provider import list_enabled_provider_names, provider_capabilities_by_name, resolve_provider_for_model
 from backend.services.agent_address_service import ADDRESS_ALL_TARGET
@@ -6255,6 +6256,7 @@ class WorkspaceJSONServer:
                     },
                 )
             )
+        tools.append(self._conversation_start_tool_definition())
         tools.extend(self._conversation_context_tool_definitions())
         tools.extend(self._identity_tool_definitions_for_current_user())
         if include_web_image_search:
@@ -6320,6 +6322,57 @@ class WorkspaceJSONServer:
                             "For target_agent='@all', how long to wait for first replies before returning "
                             "the responses received so far. Defaults to 60 seconds."
                         ),
+                    },
+                },
+            },
+        )
+
+    def _conversation_start_tool_definition(self) -> ProviderFunctionTool:
+        available_agents = self._available_agent_ref_summary()
+        return ProviderFunctionTool(
+            name="conversation.start",
+            description=(
+                "Create a new personal conversation in the workspace, seed it with an agent-authored opening task, "
+                "set the chosen personal agent as the active responder, and optionally start that agent's reply. "
+                "Use this when the human asks you to start, open, or create a fresh chat/thread with another "
+                "personal agent. Use agent.address instead when the destination conversation already exists. "
+                f"Available personal agents: {available_agents}."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["title", "target_agent", "task"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Short title for the new conversation.",
+                    },
+                    "target_agent": {
+                        "type": "string",
+                        "description": "Exact personal agent name, or numeric agent id, that should reply first.",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Opening task or message to place in the new conversation for the target agent.",
+                    },
+                    "parent": {
+                        "type": "string",
+                        "description": (
+                            "Optional parent workspace path, title, node id, or conversation id. "
+                            "If omitted, the new conversation is created beside the current conversation."
+                        ),
+                    },
+                    "additional_agents": {
+                        "type": "array",
+                        "description": "Optional additional personal agent names or ids to add to the new conversation roster.",
+                        "items": {"type": "string"},
+                    },
+                    "include_self": {
+                        "type": "boolean",
+                        "description": "Whether to include the calling agent in the new conversation roster. Defaults to true.",
+                    },
+                    "start_response": {
+                        "type": "boolean",
+                        "description": "Whether to start the target agent's reply immediately. Defaults to true.",
                     },
                 },
             },
@@ -6593,6 +6646,15 @@ class WorkspaceJSONServer:
                     "Use target_agent='@all' to ask all eligible agents in the destination room to reply there once.",
                 ]
             )
+        if any(tool.name == "conversation.start" for tool in backend_tools):
+            lines.extend(
+                [
+                    "A personal conversation start tool is available.",
+                    "Use `conversation.start` when the human asks you to create a fresh conversation or start a new chat with another personal agent.",
+                    "Give the new conversation a short concrete title, pass the target personal agent by exact name or id, and provide the opening task.",
+                    "Use `agent.address` instead when the destination conversation already exists.",
+                ]
+            )
         if any(tool.name in {"identity.create", "identity.alter"} for tool in backend_tools):
             lines.extend(
                 [
@@ -6819,6 +6881,15 @@ class WorkspaceJSONServer:
             )
         if tool_name == "agent.address":
             return self._execute_agent_address_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                caller_agent_instance_id=caller_agent_instance_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
+        if tool_name == "conversation.start":
+            return self._execute_conversation_start_tool(
                 requested_by_client_id=requested_by_client_id,
                 conversation_id=conversation_id,
                 caller_agent_instance_id=caller_agent_instance_id,
@@ -7402,6 +7473,231 @@ class WorkspaceJSONServer:
             )
             return error_text
 
+    def _execute_conversation_start_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        caller_agent_instance_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        if stop_requested and stop_requested():
+            return format_tool_error_result(
+                "conversation.start",
+                "Tool conversation.start cancelled because the response was stopped.",
+                status="tool_cancelled",
+            )
+
+        title = _optional_str(arguments.get("title")) or ""
+        target_agent_ref = _optional_str(arguments.get("target_agent")) or ""
+        task_text = _optional_str(arguments.get("task")) or ""
+        if not title.strip():
+            return format_tool_error_result(
+                "conversation.start",
+                "Tool conversation.start requires a non-empty title.",
+                status="invalid_tool_arguments",
+            )
+        if not target_agent_ref.strip():
+            return format_tool_error_result(
+                "conversation.start",
+                "Tool conversation.start requires a non-empty target_agent.",
+                status="invalid_tool_arguments",
+            )
+        if not task_text.strip():
+            return format_tool_error_result(
+                "conversation.start",
+                "Tool conversation.start requires a non-empty task.",
+                status="invalid_tool_arguments",
+            )
+
+        include_self_value = _optional_bool(arguments.get("include_self")) if "include_self" in arguments else None
+        start_response_value = _optional_bool(arguments.get("start_response")) if "start_response" in arguments else None
+        include_self = True if include_self_value is None else include_self_value
+        start_response = True if start_response_value is None else start_response_value
+        parent_ref = _optional_str(arguments.get("parent")) or ""
+        parent_node_id = self._optional_node_param(arguments.get("parent_node_id")) if "parent_node_id" in arguments else None
+        additional_agent_refs = _list_of_str(arguments.get("additional_agents"))
+
+        try:
+            source_snapshot = self.backend.conversation_service.get_snapshot(conversation_id)
+            caller_agent_instance = next(
+                (item for item in source_snapshot.agent_instances if item.id == caller_agent_instance_id),
+                None,
+            )
+            if caller_agent_instance is None:
+                raise LookupError(
+                    f"Calling agent instance {caller_agent_instance_id} is not part of conversation {conversation_id}."
+                )
+            caller_agent = self.backend.agent_service.get_agent(caller_agent_instance.agent_id)
+            if caller_agent is None or caller_agent.archived:
+                raise LookupError(f"Calling agent {caller_agent_instance.agent_id} was not found.")
+            target_agent = self._resolve_personal_agent_ref(target_agent_ref)
+            additional_agents = [
+                self._resolve_personal_agent_ref(agent_ref)
+                for agent_ref in additional_agent_refs
+            ]
+            ordered_agent_ids: list[int] = []
+            ordered_agent_names: list[str] = []
+
+            def append_agent(agent: Agent) -> None:
+                if agent.id in ordered_agent_ids:
+                    return
+                ordered_agent_ids.append(agent.id)
+                ordered_agent_names.append(agent.name)
+
+            if include_self:
+                append_agent(caller_agent)
+            append_agent(target_agent)
+            for agent in additional_agents:
+                append_agent(agent)
+
+            resolved_parent_node_id = (
+                parent_node_id
+                if parent_node_id is not None
+                else self._resolve_conversation_start_parent_node_id(
+                    source_conversation_id=conversation_id,
+                    parent_ref=parent_ref,
+                )
+            )
+            tree_node, new_conversation = self.backend.workspace_service.create_conversation_with_project_defaults(
+                resolved_parent_node_id,
+                title=title,
+            )
+            agent_instances = self.backend.conversation_service.replace_agent_roster(
+                new_conversation.id,
+                ordered_agent_ids=ordered_agent_ids,
+                active_agent_id=target_agent.id,
+            )
+            target_agent_instance = next(
+                (item for item in agent_instances if item.agent_id == target_agent.id),
+                None,
+            )
+            caller_new_instance = next(
+                (item for item in agent_instances if item.agent_id == caller_agent.id),
+                None,
+            )
+            target_path_label = self._path_label_for_node(tree_node.id)
+            source_path_label = " / ".join(node.title for node in source_snapshot.path)
+            opening_message = self.backend.message_repository.create(
+                conversation_id=new_conversation.id,
+                role="agent",
+                content_markdown=self._compose_conversation_start_message(
+                    caller_agent_name=caller_agent.name,
+                    target_agent_name=target_agent.name,
+                    source_path_label=source_path_label,
+                    task_text=task_text,
+                ),
+                status="complete",
+                agent_instance_id=caller_new_instance.id if caller_new_instance is not None else None,
+                agent_name_snapshot=caller_agent.name,
+                content_structured_json={
+                    "participant_kind": "agent",
+                    "participant_role": "agent",
+                    "participant_name": caller_agent.name,
+                    "kind": "conversation_start",
+                    "source_conversation_id": conversation_id,
+                    "source_path_label": source_path_label,
+                    "caller_agent_id": caller_agent.id,
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "caller_agent_name": caller_agent.name,
+                    "target_conversation_id": new_conversation.id,
+                    "target_path_label": target_path_label,
+                    "target_agent_id": target_agent.id,
+                    "target_agent_instance_id": target_agent_instance.id if target_agent_instance is not None else 0,
+                    "target_agent_name": target_agent.name,
+                },
+            )
+            self.backend.conversation_repository.touch(new_conversation.id)
+            self.broadcast_event(
+                "workspace.changed",
+                {
+                    "reason": "conversation_created",
+                    "project_id": new_conversation.project_id,
+                    "node_id": tree_node.id,
+                    "conversation_id": new_conversation.id,
+                },
+            )
+            self.broadcast_event(
+                "conversation.changed",
+                {
+                    "reason": "conversation_started",
+                    "conversation_id": new_conversation.id,
+                    "node_id": tree_node.id,
+                    "message_id": opening_message.id,
+                    "message": serialize_message(opening_message),
+                },
+            )
+
+            stream_payload: dict[str, object] = {}
+            if start_response:
+                prepared, stream = self._start_manual_agent_response_stream(
+                    requested_by_client_id,
+                    conversation_id=new_conversation.id,
+                    agent_id=target_agent.id,
+                )
+                stream_payload = {
+                    "stream_id": stream.stream_id,
+                    "assistant_message_id": prepared.assistant_message.id,
+                    "assistant_message": serialize_message(prepared.assistant_message),
+                    "effective_config": serialize_effective_config(prepared.effective_config),
+                }
+
+            result_text = self._format_conversation_start_result(
+                conversation_title=new_conversation.title,
+                conversation_id=new_conversation.id,
+                target_path_label=target_path_label,
+                target_agent_name=target_agent.name,
+                opening_message_id=opening_message.id,
+                roster_names=ordered_agent_names,
+                stream_payload=stream_payload,
+                task_text=task_text,
+            )
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="conversation.start",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=result_text,
+                arguments=arguments,
+                structured_json={
+                    "kind": "conversation_start",
+                    "caller_agent_instance_id": caller_agent_instance_id,
+                    "target_conversation_id": new_conversation.id,
+                    "target_conversation_title": new_conversation.title,
+                    "target_path_label": target_path_label,
+                    "target_agent_id": target_agent.id,
+                    "target_agent_name": target_agent.name,
+                    "opening_message_id": opening_message.id,
+                    "roster_agent_ids": ordered_agent_ids,
+                    "roster_agent_names": ordered_agent_names,
+                    "start_response": bool(start_response),
+                    "stream": stream_payload,
+                    "task_text": task_text,
+                    "status": "started" if start_response else "created",
+                },
+            )
+            return result_text
+        except Exception as exc:
+            error_text = format_tool_error_result("conversation.start", exc)
+            self._persist_inline_tool_message(
+                conversation_id=conversation_id,
+                tool_name="conversation.start",
+                assistant_message_id=assistant_message_id,
+                requested_by_client_id=requested_by_client_id,
+                content=error_text,
+                arguments=arguments,
+                structured_json={
+                    "kind": "conversation_start",
+                    "target_agent": target_agent_ref,
+                    "title": title,
+                    "task_text": task_text,
+                    "error": str(exc),
+                },
+            )
+            return error_text
+
     def _dispatch_and_collect_address_all_responses(
         self,
         *,
@@ -7627,6 +7923,85 @@ class WorkspaceJSONServer:
     def _agent_consult_target_label(agent_name: str, agent_instance_id: int) -> str:
         return f"{agent_name.strip() or 'Agent'} [instance:{agent_instance_id}]"
 
+    def _resolve_personal_agent_ref(self, agent_ref: str) -> Agent:
+        requested = agent_ref.strip()
+        if not requested:
+            raise LookupError("Agent target is required.")
+        if requested.isdigit():
+            agent = self.backend.agent_service.get_agent(int(requested))
+            if agent is None or agent.archived:
+                raise LookupError(f"Agent {requested} was not found.")
+            return agent
+        matches = [
+            agent
+            for agent in self.backend.agent_service.list_agents()
+            if not agent.archived and agent.name.strip().casefold() == requested.casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            choices = ", ".join(f"{agent.name} (id {agent.id})" for agent in matches)
+            raise LookupError(f"Agent name '{requested}' is ambiguous. Use one of these ids: {choices}.")
+        raise LookupError(
+            f"Unknown personal agent '{requested}'. Available personal agents: {self._available_agent_ref_summary()}."
+        )
+
+    def _available_agent_ref_summary(self) -> str:
+        agents = [agent for agent in self.backend.agent_service.list_agents() if not agent.archived]
+        if not agents:
+            return "none"
+        return ", ".join(f"{agent.name} (id {agent.id})" for agent in agents)
+
+    def _resolve_conversation_start_parent_node_id(
+        self,
+        *,
+        source_conversation_id: int,
+        parent_ref: str,
+    ) -> int:
+        if parent_ref.strip():
+            workspace_payload = serialize_workspace_snapshot(self.backend.workspace_service.load_workspace())
+            target = resolve_workspace_target(
+                workspace_payload,
+                node_id=None,
+                conversation_id=None,
+                target_ref=parent_ref,
+                global_target=False,
+            )
+            if target.node_id is None:
+                raise LookupError(f"Workspace target '{parent_ref}' cannot contain a conversation.")
+            return local_sql_node_id(target.node_id)
+
+        source_conversation = self.backend.conversation_service.get_conversation(source_conversation_id)
+        if source_conversation is None:
+            raise LookupError(f"Conversation {source_conversation_id} was not found")
+        source_node = self.backend.workspace_service.get_node(int(source_conversation.tree_node_id))
+        if source_node is None:
+            raise LookupError(f"Source conversation node {source_conversation.tree_node_id} was not found")
+        return int(source_node.parent_id) if source_node.parent_id is not None else int(source_node.id)
+
+    def _path_label_for_node(self, node_id: int) -> str:
+        path = self.backend.workspace_service.get_node_path(node_id)
+        return " / ".join(node.title for node in path) or str(node_id)
+
+    @staticmethod
+    def _compose_conversation_start_message(
+        *,
+        caller_agent_name: str,
+        target_agent_name: str,
+        source_path_label: str,
+        task_text: str,
+    ) -> str:
+        lines = [
+            f"{target_agent_name}, I started this conversation for focused work.",
+            "",
+            f"Started by: {caller_agent_name}",
+            f"Source conversation: {source_path_label}",
+            "",
+            "Task:",
+            task_text.strip(),
+        ]
+        return "\n".join(lines).strip()
+
     @staticmethod
     def _format_agent_consult_result(
         *,
@@ -7733,6 +8108,40 @@ class WorkspaceJSONServer:
             "Task:",
             delivery.text.strip(),
         ]
+        return "\n".join(lines).strip()
+
+    @staticmethod
+    def _format_conversation_start_result(
+        *,
+        conversation_title: str,
+        conversation_id: int,
+        target_path_label: str,
+        target_agent_name: str,
+        opening_message_id: int,
+        roster_names: list[str],
+        stream_payload: dict[str, object],
+        task_text: str,
+    ) -> str:
+        lines = [
+            f"Created conversation '{conversation_title}'.",
+            f"Destination: {target_path_label}",
+            f"Conversation id: {conversation_id}",
+            f"Opening message id: {opening_message_id}",
+            "Roster: " + (", ".join(roster_names) if roster_names else target_agent_name),
+        ]
+        stream_id = str(stream_payload.get("stream_id") or "").strip()
+        assistant_message_id = stream_payload.get("assistant_message_id")
+        if stream_id:
+            lines.extend(
+                [
+                    f"Started {target_agent_name}'s reply.",
+                    f"Stream id: {stream_id}",
+                    f"Assistant message id: {assistant_message_id}",
+                ]
+            )
+        else:
+            lines.append(f"{target_agent_name}'s reply was not started.")
+        lines.extend(["", "Task:", task_text.strip()])
         return "\n".join(lines).strip()
 
     @staticmethod

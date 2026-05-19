@@ -468,6 +468,7 @@ agents:
   - login_name: helper
     display_name: Helper
     model: claude:claude-sonnet-4-6
+    thinking_effort: high
     instructions: Help.
 """,
                 encoding="utf-8",
@@ -486,6 +487,7 @@ agents:
             self.assertEqual(config.claude.max_tool_rounds, 8)
             self.assertEqual(config.claude.max_tokens, 4096)
             self.assertEqual(config.claude.temperature, 0.1)
+            self.assertEqual(config.agents[0].reasoning_effort, "high")
             self.assertIsInstance(client, ProviderChatClient)
             self.assertEqual(client._provider_config.provider, "claude")
             self.assertIn("openai", client._provider_config.enabled_providers)
@@ -502,6 +504,7 @@ agents:
                         display_name="Helper",
                         password_env="HELPER_AGENT_PASSWORD",
                         model="llama3.1:8b",
+                        reasoning_effort="high",
                         gpu_affinity="gpu1",
                         instructions="Be direct.",
                         owner_user_ids=(42,),
@@ -532,6 +535,7 @@ agents:
             self.assertEqual(enabled[0].display_name, "Helper")
             self.assertEqual(enabled[0].password_env, "HELPER_AGENT_PASSWORD")
             self.assertEqual(enabled[0].model, "llama3.1:8b")
+            self.assertEqual(enabled[0].reasoning_effort, "high")
             self.assertEqual(enabled[0].gpu_affinity, "cuda:1")
             self.assertEqual(enabled[0].instructions, "Be direct.")
             self.assertTrue(enabled[0].connector_admin)
@@ -558,6 +562,7 @@ agents:
             self.assertEqual(filtered[0].display_name, "Helper 2")
             self.assertEqual(filtered[0].password_env, "HELPER_AGENT_PASSWORD")
             self.assertEqual(filtered[0].model, "mistral:7b")
+            self.assertEqual(filtered[0].reasoning_effort, "")
             self.assertEqual(filtered[0].gpu_affinity, "")
             self.assertEqual(filtered[0].temperature, 0.1)
             self.assertTrue(filtered[0].connector_admin)
@@ -565,7 +570,8 @@ agents:
             self.assertEqual(filtered[0].extra_tools, ())
             self.assertEqual(store.list_enabled_agents(login_names={"missing"}), [])
 
-            store.update_agent_flags(login_name="helper", respond_to_agent_messages=True)
+            store.update_agent_flags(login_name="helper", respond_to_agent_messages=True, reasoning_effort="medium")
+            self.assertEqual(store.get_agent_by_login("helper").reasoning_effort, "medium")
             store.upsert_agents(
                 [
                     ConnectorAgentSeed(
@@ -914,7 +920,7 @@ agents:
         create = parse_management_command(
             """
             Sure. {"action":"create_agent","login_name":"researcher","display_name":"Researcher",
-            "model":"llama3.1:8b","instructions":"Watch for open questions.",
+            "model":"llama3.1:8b","thinking_effort":"high","instructions":"Watch for open questions.",
             "gpu_affinity":"gpu1","owner_user_ids":[5],"modifier_user_ids":"6,7","connector_admin":true,
             "extra_tools":[{"name":"get_credentials","parameters":{"type":"object","properties":{}}}]}
             """
@@ -923,7 +929,7 @@ agents:
             '{"connector_action":"set_instructions","target_login_name":"helper","new_instructions":"Be warmer."}'
         )
         settings = parse_management_command(
-            '{"action":"update_agent_settings","login_name":"helper","respond_to_agent_messages":true,"gpu":"gpu1"}'
+            '{"action":"update_agent_settings","login_name":"helper","reasoning_effort":"low","respond_to_agent_messages":true,"gpu":"gpu1"}'
         )
         none = parse_management_command('{"action":"none"}')
         listed = parse_management_command('{"action":"list_agents"}')
@@ -932,6 +938,7 @@ agents:
         self.assertEqual(create.action, "create_agent")
         self.assertEqual(create.login_name, "researcher")
         self.assertEqual(create.model, "llama3.1:8b")
+        self.assertEqual(create.reasoning_effort, "high")
         self.assertEqual(create.gpu_affinity, "cuda:1")
         self.assertTrue(create.connector_admin)
         self.assertEqual(create.owner_user_ids, (5,))
@@ -942,6 +949,7 @@ agents:
         self.assertEqual(update.instructions, "Be warmer.")
         self.assertEqual(settings.action, "update_agent_settings")
         self.assertEqual(settings.login_name, "helper")
+        self.assertEqual(settings.reasoning_effort, "low")
         self.assertTrue(settings.respond_to_agent_messages)
         self.assertEqual(settings.gpu_affinity, "cuda:1")
         self.assertEqual(listed.action, "list_agents")
@@ -1382,6 +1390,9 @@ agents:
         update_natural = parse_management_command_from_request_text(
             'set instructions for agent consulting-agent to "Use agent.address before answering."'
         )
+        update_effort = parse_management_command_from_request_text(
+            "set thinking effort for agent Research to high"
+        )
         quoted_new_agent = parse_management_command_from_request_text(
             'new agent, "lyrics", model qwen3:1.7b, instructions '
             '"You are an agent tasked to search and display lyrics for the provided song titles."'
@@ -1409,6 +1420,9 @@ agents:
         self.assertEqual(update_natural.action, "update_instructions")
         self.assertEqual(update_natural.login_name, "consulting-agent")
         self.assertEqual(update_natural.instructions, "Use agent.address before answering.")
+        self.assertEqual(update_effort.action, "update_agent_settings")
+        self.assertEqual(update_effort.login_name, "research")
+        self.assertEqual(update_effort.reasoning_effort, "high")
         self.assertEqual(instantiate.action, "create_agent")
         self.assertEqual(instantiate.login_name, "researcher")
         self.assertEqual(instantiate.model, "gpt-oss:120b")
@@ -1522,6 +1536,7 @@ agents:
                     login_name="researcher",
                     display_name="Researcher",
                     model="qwen2.5:7b",
+                    reasoning_effort="medium",
                     instructions="Research quietly.",
                     extra_tools=(
                         {
@@ -1538,6 +1553,7 @@ agents:
             self.assertIsNotNone(researcher)
             assert researcher is not None
             self.assertEqual(researcher.owner_user_ids, (99,))
+            self.assertEqual(researcher.reasoning_effort, "medium")
             self.assertEqual(researcher.extra_tools[0]["name"], "get_credentials")
 
             denied_create = execute_management_command(
@@ -1602,6 +1618,16 @@ agents:
                     gpu_affinity="gpu1",
                 ),
             )
+            admin_reasoning_update = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 99},
+                command=ManagementCommand(
+                    action="update_agent_settings",
+                    login_name="helper",
+                    reasoning_effort="high",
+                ),
+            )
             denied_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
@@ -1635,6 +1661,9 @@ agents:
             self.assertTrue(store.get_agent_by_login("helper").respond_to_agent_messages)
             self.assertTrue(admin_gpu_update.success)
             self.assertEqual(store.get_agent_by_login("helper").gpu_affinity, "cuda:1")
+            self.assertTrue(admin_reasoning_update.success)
+            self.assertEqual(store.get_agent_by_login("helper").reasoning_effort, "high")
+            self.assertIn("reasoning_effort=high", admin_reasoning_update.message)
             self.assertFalse(denied_update.success)
             self.assertTrue(listed.success)
             self.assertIn("researcher", listed.message)
@@ -2689,6 +2718,29 @@ agents:
         ]
         self.assertEqual(first_tools, ["read_file"])
 
+    def test_ollama_chat_client_sends_think_for_reasoning_effort(self) -> None:
+        class FakeClient(OllamaChatClient):
+            def __init__(self) -> None:
+                super().__init__(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0))
+                self.payloads: list[dict[str, object]] = []
+
+            def _post_json(self, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del timeout
+                self.payloads.append(payload)
+                return {"message": {"content": "Done"}}
+
+        client = FakeClient()
+
+        text = client.chat(
+            model="qwen3:1.7b",
+            messages=[{"role": "user", "content": "hello"}],
+            temperature=None,
+            reasoning_effort="high",
+        )
+
+        self.assertEqual(text, "Done")
+        self.assertEqual(client.payloads[0]["think"], True)
+
     def test_llm_run_chat_client_routes_backend_tools(self) -> None:
         backend_tool = ProviderFunctionTool(
             name="read_file",
@@ -2799,6 +2851,7 @@ agents:
             model="openai:example",
             messages=[{"role": "user", "content": "hello"}],
             temperature=0.3,
+            reasoning_effort="high",
             gpu_affinity="cuda:1",
             backend_tools=[backend_tool],
             backend_tool_callback=lambda _name, _arguments: "tool-result",
@@ -2810,6 +2863,7 @@ agents:
         self.assertEqual(fake_provider.request.model, "example")
         self.assertEqual(fake_provider.request.api_key, "openai-token")
         self.assertEqual(fake_provider.request.temperature, 0.3)
+        self.assertEqual(fake_provider.request.reasoning_effort, "high")
         self.assertEqual(fake_provider.request.gpu_affinity, "cuda:1")
         self.assertFalse(fake_provider.request.allow_web_tools)
         self.assertEqual([tool.name for tool in fake_provider.request.backend_tools], ["web_search", "web_fetch", "read_file"])
