@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.auth import hash_password, verify_password
+from backend.auth import hash_password, reset_current_user, set_current_user, verify_password
 from backend.json_server import WorkspaceJSONServer
 from backend.container import build_backend_services
 from lib.workspace_protocol.version import PROTOCOL_VERSION_FIELD, WORKSPACE_PROTOCOL_VERSION
@@ -205,6 +205,97 @@ class BackendAuthTests(unittest.TestCase):
                 },
             )
             self.assertEqual(payload["executor"]["name"], "builder-executor")
+
+    def test_get_credentials_is_admin_only_and_filters_requested_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            admin = backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            user = backend.user_repository.create(
+                login_name="alice",
+                display_name="Alice",
+                password_hash=hash_password("userpw"),
+                role="user",
+            )
+            backend.user_repository.add_credentials(
+                user.id,
+                [
+                    {
+                        "grantor": "Linux Dev",
+                        "rights": ["view_agent_instructions"],
+                        "write_access": True,
+                        "payload": {"agent": "linux-dev"},
+                    },
+                    {
+                        "name": "billing",
+                        "grantor": "Billing",
+                        "payload": {"plan": "test"},
+                    },
+                ],
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+
+            admin_client = server.open_client_session()
+            server.dispatch(
+                admin_client,
+                {"method": "auth.login", "params": _auth_params(login_name="root", password="adminpw")},
+            )
+            result = server.dispatch(
+                admin_client,
+                {
+                    "method": "credentials.get",
+                    "params": {"user_id": user.id, "credentials": ["linux dev", "missing"]},
+                },
+            )
+            self.assertEqual(result["user_id"], user.id)
+            self.assertEqual(len(result["credentials"]), 1)
+            self.assertEqual(result["credentials"][0]["name"], "linux_dev")
+            self.assertTrue(result["credentials"][0]["write_access"])
+            self.assertEqual(result["credentials"][0]["payload"], {"agent": "linux-dev"})
+
+            missing = server.dispatch(
+                admin_client,
+                {
+                    "method": "get_credentials",
+                    "params": {"user_id": user.id, "credentials": ["missing"]},
+                },
+            )
+            self.assertEqual(missing, {})
+
+            token = set_current_user(admin)
+            try:
+                self.assertIn(
+                    "get_credentials",
+                    [tool.name for tool in server._identity_tool_definitions_for_current_user()],
+                )
+            finally:
+                reset_current_user(token)
+            token = set_current_user(user)
+            try:
+                self.assertNotIn(
+                    "get_credentials",
+                    [tool.name for tool in server._identity_tool_definitions_for_current_user()],
+                )
+            finally:
+                reset_current_user(token)
+
+            user_client = server.open_client_session()
+            server.dispatch(
+                user_client,
+                {"method": "auth.login", "params": _auth_params(login_name="alice", password="userpw")},
+            )
+            with self.assertRaises(PermissionError):
+                server.dispatch(
+                    user_client,
+                    {
+                        "method": "credentials.get",
+                        "params": {"user_id": user.id, "credentials": ["linux_dev"]},
+                    },
+                )
 
     def test_agent_connector_register_requires_agent_connector_role(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

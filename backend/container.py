@@ -13,6 +13,7 @@ from backend.data.repositories.agent_speaking_permission_repository import Agent
 from backend.data.repositories.app_settings_repository import AppSettingsRepository
 from backend.data.repositories.change_event_repository import ChangeEventRepository
 from backend.data.repositories.conversation_summary_repository import ConversationSummaryRepository
+from backend.data.repositories.conversation_context_repository import ConversationContextRepository
 from backend.data.repositories.conversation_repository import ConversationRepository
 from backend.data.repositories.conversation_subscription_repository import ConversationSubscriptionRepository
 from backend.data.repositories.identity_repository import IdentityRepository
@@ -57,6 +58,7 @@ class BackendServices:
     conversation_repository: ConversationRepository
     conversation_subscription_repository: ConversationSubscriptionRepository
     identity_repository: IdentityRepository
+    conversation_context_repository: ConversationContextRepository
     conversation_summary_repository: ConversationSummaryRepository
     message_repository: MessageRepository
     tool_request_repository: ToolRequestRepository
@@ -102,6 +104,7 @@ def build_backend_services(
     conversation_repository = ConversationRepository(database)
     conversation_subscription_repository = ConversationSubscriptionRepository(database)
     identity_repository = IdentityRepository(database)
+    conversation_context_repository = ConversationContextRepository(database)
     conversation_summary_repository = ConversationSummaryRepository(database)
     message_repository = MessageRepository(database)
     tool_request_repository = ToolRequestRepository(database)
@@ -179,6 +182,7 @@ def build_backend_services(
         conversation_repository=conversation_repository,
         conversation_subscription_repository=conversation_subscription_repository,
         identity_repository=identity_repository,
+        conversation_context_repository=conversation_context_repository,
         conversation_summary_repository=conversation_summary_repository,
         message_repository=message_repository,
         tool_request_repository=tool_request_repository,

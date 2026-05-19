@@ -20,6 +20,7 @@ _COMPACT_TOOL_DESCRIPTIONS = {
     "agent.address": "Send task to an agent or @all in another conversation.",
     "identity.create": "Create a child identity/persona for the current human user.",
     "identity.alter": "Alter non-name identity aspects and exposure handles.",
+    "get_credentials": "Admin-only lookup for account-level user credentials.",
     "file.read": "Read text file; use line_start=1 and line_end=200 for initial reads.",
     "file.write": "Write full file content.",
     "file.mkdir": "Create directory.",

@@ -250,6 +250,18 @@ The important property is scope. A shopping facet can hold a shopping credential
 
 For now, credentials are private server-side JSON objects named from the grantor, such as `google`. Public identity queries do not expose them. Later, credentials can become exposure-backed claims or proof-bearing attestations.
 
+There is also a practical account-level credential path for administration and agent management. A backend user row can carry private credential objects that are not included in ordinary session payloads. Admin-capable tools and selected connector agents can ask the backend for those credentials through a controlled lookup path, then decide whether an operation such as creating or modifying an agent should be allowed.
+
+The current credential shape is intentionally simple, but it should not be the long-term authority model. At federated scale, plain names such as `google` or `agent-admin` are too weak as global identifiers. The stronger direction is domain-scoped opaque credential IDs, for example:
+
+```text
+admin.321.com:credential:<type>:sha3-256:<base64url-hash>
+```
+
+Longer term, credentials should be signed by the issuer over canonical payload bytes so they can be handed between servers and verified without a live backend lookup on every decision. That design needs issuer domains, subject, audience, expiry, key IDs, key rotation, revocation, and a migration path from today's server-side JSON credentials.
+
+This can be bypassed for small local deployments and early admin flows. It becomes important when multiple organizations, identity servers, workspace servers, and agent systems need to trust claims across boundaries.
+
 ## Private Commands
 
 The chat command `!@<name> <message>` sends a private inline message to a named participant without adding it to the public transcript.
@@ -295,6 +307,33 @@ This is more powerful than a flat chat list because it gives AI work a home:
 
 The tree is also a foundation for future permission, delegation, and collaboration models.
 
+## Federated Namespace DAG
+
+The local workspace begins as a tree because trees are understandable to users. The broader architecture should grow into a graph of servers, namespaces, actors, mounts, and aliases.
+
+In that model, human-facing paths are navigation labels. Stable object identity is authoritative. A path such as `Me/Agents/Researcher` should resolve through the current actor's view to a stable target node, identity, conversation, connector, or remote namespace. Renames and moves should update display paths without changing the object being referenced.
+
+This matters once different servers and namespaces merge. A local workspace may mount:
+
+- another workspace server;
+- a remote identity server;
+- a connector-backed document tree;
+- an agent's home namespace;
+- a project namespace owned by another organization.
+
+The result is not one global tree. It is a directed graph of authority domains. Mounts and aliases place reachable objects into an actor's view, but they do not grant access by themselves. Every traversal still has to check the target's permissions, active delegation, or capability.
+
+The hard design work is in traversal and invalidation:
+
+- recursive traversal must have clear depth and boundary rules;
+- cycle detection must prevent aliases and mounts from looping forever;
+- first access to a remote namespace may need an explicit permission prompt;
+- graph events need stable cross-shard identity;
+- audit logs need to record which actor crossed which boundary and why;
+- clients need safe invalidation when a mount appears, disappears, or becomes inaccessible.
+
+This is the scaling shape behind the platform. AIFW can become a DAG of different servers and namespaces while still presenting each user with a coherent workspace.
+
 ## Event-Driven Collaboration
 
 The backend sends events when workspace state changes. Clients use those events to refresh views, track conversation updates, and stay aligned.
@@ -308,6 +347,10 @@ This matters because the product is designed for more than one connected process
 - headless automation.
 
 The event model keeps the system live without requiring every component to own the full state.
+
+Events should be treated as invalidation hints, not authority. A delivered event can tell a client that something may have changed, but the follow-up read must still go through normal resolution and permission checks.
+
+The near-term backend already uses fanout with delivery-time visibility checks. Future work should make this more precise: branch-level invalidation, cross-shard event identity, event retention, persisted cursors for reconnecting clients, and redacted visibility invalidations when an access change could reveal a hidden node.
 
 ## Security And Control Philosophy
 
@@ -325,6 +368,8 @@ Important principles:
 - future permission layers can be added without replacing the core.
 
 This is the right direction for business use because trust matters. Users need AI to be capable, but organizations need to know what the AI could access, what it did, and where the records live.
+
+Authentication should also become more formal. The current system can run locally and resume backend client sessions, but broader web and federated deployments need an OpenAuth-backed session model with real tokens, refresh behavior, logout semantics, and clear persistence rules. That keeps login authority separate from contextual identity while giving web clients a normal security boundary.
 
 ## Why This Architecture Scales
 

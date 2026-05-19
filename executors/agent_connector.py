@@ -189,6 +189,7 @@ class ConnectorAgentSeed:
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
     gpu_affinity: str = ""
+    extra_tools: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -208,6 +209,7 @@ class ConnectorAgentRecord:
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
     gpu_affinity: str = ""
+    extra_tools: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -260,6 +262,7 @@ class ManagementCommand:
     owner_user_ids: tuple[int, ...] = ()
     modifier_user_ids: tuple[int, ...] = ()
     gpu_affinity: str = ""
+    extra_tools: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -309,6 +312,7 @@ class AgentConnectorStore:
                     connector_admin INTEGER NOT NULL DEFAULT 0,
                     owner_user_ids_json TEXT NOT NULL DEFAULT '[]',
                     modifier_user_ids_json TEXT NOT NULL DEFAULT '[]',
+                    extra_tools_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -348,9 +352,9 @@ class AgentConnectorStore:
                             login_name, display_name, password, password_env, model, gpu_affinity, instructions,
                             enabled, temperature, max_context_messages, respond_to_agent_messages,
                             connector_admin, owner_user_ids_json, modifier_user_ids_json,
-                            created_at, updated_at
+                            extra_tools_json, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             login_name,
@@ -367,6 +371,7 @@ class AgentConnectorStore:
                             1 if agent.connector_admin else 0,
                             _json_int_list(agent.owner_user_ids),
                             _json_int_list(agent.modifier_user_ids),
+                            _json_extra_tools(agent.extra_tools),
                             now,
                             now,
                         ),
@@ -399,6 +404,7 @@ class AgentConnectorStore:
                         connector_admin = ?,
                         owner_user_ids_json = ?,
                         modifier_user_ids_json = ?,
+                        extra_tools_json = ?,
                         updated_at = ?
                     WHERE login_name = ?
                     """,
@@ -416,6 +422,7 @@ class AgentConnectorStore:
                         1 if agent.connector_admin else 0,
                         _json_int_list(agent.owner_user_ids),
                         _json_int_list(agent.modifier_user_ids),
+                        _json_extra_tools(agent.extra_tools),
                         now,
                         login_name,
                     ),
@@ -561,6 +568,7 @@ class AgentConnectorStore:
             "connector_admin": "INTEGER NOT NULL DEFAULT 0",
             "owner_user_ids_json": "TEXT NOT NULL DEFAULT '[]'",
             "modifier_user_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+            "extra_tools_json": "TEXT NOT NULL DEFAULT '[]'",
             "created_at": "TEXT NOT NULL DEFAULT ''",
             "updated_at": "TEXT NOT NULL DEFAULT ''",
         }
@@ -587,6 +595,7 @@ class AgentConnectorStore:
             connector_admin=bool(row["connector_admin"]),
             owner_user_ids=_parse_int_tuple_json(row["owner_user_ids_json"]),
             modifier_user_ids=_parse_int_tuple_json(row["modifier_user_ids_json"]),
+            extra_tools=_parse_extra_tools_json(row["extra_tools_json"]),
         )
 
 
@@ -1450,7 +1459,8 @@ class AgentWorker:
                 self._log(f"response request already processed: {request_id}")
             return
         self._processed_response_request_ids.add(request_id)
-        backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(payload)]
+        backend_tools = _backend_tools_for_agent(self.agent, payload)
+        backend_tool_names = [tool.name for tool in backend_tools]
         tool_suffix = f"; backend_tools={', '.join(backend_tool_names)}" if backend_tool_names else ""
         self._log(f"response requested: {request_id} in conversation {conversation_id}{tool_suffix}")
         summary_payload = _conversation_summary_host_payload(response_request)
@@ -1531,7 +1541,7 @@ class AgentWorker:
                 messages=response_messages,
                 temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
                 gpu_affinity=self.agent.gpu_affinity,
-                backend_tools=_backend_tools_from_event_payload(payload),
+                backend_tools=backend_tools,
                 backend_tool_callback=lambda tool_name, arguments: self._execute_backend_tool_request(
                     connection,
                     conversation_id=conversation_id,
@@ -1850,6 +1860,23 @@ class AgentWorker:
         }
         if request_message_id is not None:
             params["request_message_id"] = request_message_id
+        if tool_name in {"read_context", "write_context", "update_context"}:
+            method = {
+                "read_context": "conversation_context.read",
+                "write_context": "conversation_context.write",
+                "update_context": "conversation_context.update",
+            }[tool_name]
+            context_params: dict[str, object] = {"conversation_id": conversation_id, **arguments}
+            if request_message_id is not None and tool_name in {"write_context", "update_context"}:
+                context_params["updated_by_message_id"] = request_message_id
+            result = _backend_request(
+                connection,
+                method,
+                context_params,
+                timeout=30.0,
+                debug=self._config.debug,
+            )
+            return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
         if tool_name == "agent.address":
             address_params: dict[str, object] = {
                 "conversation_id": conversation_id,
@@ -1872,10 +1899,11 @@ class AgentWorker:
                 debug=self._config.debug,
             )
             return str(result.get("result") or "")
-        if tool_name in {"identity.create", "identity.alter"}:
+        if tool_name in {"identity.create", "identity.alter", "get_credentials", "credentials.get"}:
+            method = "get_credentials" if tool_name == "credentials.get" else tool_name
             result = _backend_request(
                 connection,
-                tool_name,
+                method,
                 dict(arguments),
                 timeout=30.0,
                 debug=self._config.debug,
@@ -2475,8 +2503,11 @@ def _agent_tool_context_prompt(
     agent: ConnectorAgentRecord | ConnectorAgentSeed,
     event_payload: dict[str, object],
 ) -> str:
+    event_backend_tools = _backend_tools_from_event_payload(event_payload)
+    agent_extra_tools = _extra_tools_for_agent(agent)
+    backend_tools = _merge_provider_tools(event_backend_tools, agent_extra_tools)
     tools = _available_agent_connector_tools(
-        backend_tools=_backend_tools_from_event_payload(event_payload),
+        backend_tools=backend_tools,
         backend_tool_callback=lambda _name, _arguments: "",
         allow_local_web_tools=True,
     )
@@ -2489,9 +2520,24 @@ def _agent_tool_context_prompt(
             "workspace backend to connected executors or backend services, including cross-conversation handoff."
         ),
     ]
-    backend_tool_names = [tool.name for tool in _backend_tools_from_event_payload(event_payload)]
+    backend_tool_names = [tool.name for tool in event_backend_tools]
     if backend_tool_names:
         lines.append("Backend-advertised tools: " + ", ".join(backend_tool_names) + ".")
+    if any(name in {"read_context", "write_context", "update_context"} for name in backend_tool_names):
+        context_keys = _conversation_context_keys_from_event_payload(event_payload)
+        lines.append(
+            "Conversation contexts available through read_context/write_context/update_context: "
+            + (", ".join(context_keys) if context_keys else "none yet")
+            + "."
+        )
+    backend_tool_name_set = set(backend_tool_names)
+    extra_tool_names = [tool.name for tool in agent_extra_tools if tool.name not in backend_tool_name_set]
+    if extra_tool_names:
+        lines.append(
+            "Agent-configured extra tools: "
+            + ", ".join(extra_tool_names)
+            + ". These are loaded from this connector agent account and routed through the backend when called."
+        )
     if "agent.address" in backend_tool_names:
         lines.append(
             "If your local instructions or the user's request call for consulting another room, "
@@ -2522,6 +2568,45 @@ def _backend_tools_from_event_payload(event_payload: dict[str, object]) -> list[
             continue
         seen.add(tool.name)
         tools.append(tool)
+    return tools
+
+
+def _conversation_context_keys_from_event_payload(event_payload: dict[str, object]) -> list[str]:
+    raw_contexts = event_payload.get("conversation_contexts")
+    if not isinstance(raw_contexts, list):
+        return []
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw_context in raw_contexts:
+        context = _as_mapping(raw_context)
+        key = str(context.get("key") or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
+def _extra_tools_for_agent(agent: ConnectorAgentRecord | ConnectorAgentSeed) -> list[ProviderFunctionTool]:
+    tools: list[ProviderFunctionTool] = []
+    seen: set[str] = set()
+    for raw_tool in getattr(agent, "extra_tools", ()) or ():
+        tool = _provider_tool_from_payload(raw_tool)
+        if tool is None or tool.name in seen:
+            continue
+        seen.add(tool.name)
+        tools.append(tool)
+    return tools
+
+
+def _merge_provider_tools(*tool_groups: list[ProviderFunctionTool]) -> list[ProviderFunctionTool]:
+    tools: list[ProviderFunctionTool] = []
+    seen: set[str] = set()
+    for group in tool_groups:
+        for tool in group:
+            if not tool.name or tool.name in seen:
+                continue
+            seen.add(tool.name)
+            tools.append(tool)
     return tools
 
 
@@ -2590,6 +2675,16 @@ def _available_agent_connector_tools(
         for tool in backend_tools:
             add(tool)
     return tools
+
+
+def _backend_tools_for_agent(
+    agent: ConnectorAgentRecord | ConnectorAgentSeed,
+    event_payload: dict[str, object],
+) -> list[ProviderFunctionTool]:
+    return _merge_provider_tools(
+        _backend_tools_from_event_payload(event_payload),
+        _extra_tools_for_agent(agent),
+    )
 
 
 def _agent_tool_calling_guidance(*, model: str, tools: list[ProviderFunctionTool]) -> str:
@@ -2840,6 +2935,11 @@ def _connector_management_tools() -> list[ProviderFunctionTool]:
                     "gpu_affinity": {"type": "string", "description": "Optional llm-run GPU/device affinity."},
                     "owner_user_ids": {"type": "array", "items": {"type": "integer"}},
                     "modifier_user_ids": {"type": "array", "items": {"type": "integer"}},
+                    "extra_tools": {
+                        "type": "array",
+                        "description": "Optional extra backend tools available to this agent account.",
+                        "items": {"type": "object"},
+                    },
                 },
             },
         ),
@@ -2941,7 +3041,7 @@ def build_management_command_messages(
         "none, create_agent, update_instructions, update_agent_settings, list_agents, verify_agent. "
         "create_agent accepts login_name, display_name, model, password_env or password, instructions, enabled, "
         "temperature, max_context_messages, respond_to_agent_messages, gpu_affinity, owner_user_ids, "
-        "and modifier_user_ids. update_instructions accepts login_name and instructions. "
+        "modifier_user_ids, and extra_tools. update_instructions accepts login_name and instructions. "
         "update_agent_settings accepts login_name and agent flags such as respond_to_agent_messages or gpu_affinity. "
         "list_agents takes no required fields. verify_agent accepts login_name. "
         "If the request is ordinary conversation, return {\"action\":\"none\"}."
@@ -3214,6 +3314,7 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
             values.get("modifier_user_ids") or values.get("modifiers") or values.get("modify_user_ids")
         ),
         gpu_affinity=_as_gpu_affinity(values.get("gpu_affinity") or values.get("gpu") or values.get("device")),
+        extra_tools=_parse_extra_tools(values.get("extra_tools"), context="management extra_tools", strict=False),
     )
 
 
@@ -3248,6 +3349,8 @@ def _management_command_host_payload(command: ManagementCommand) -> dict[str, ob
         arguments["owner_user_ids"] = list(command.owner_user_ids)
     if command.modifier_user_ids:
         arguments["modifier_user_ids"] = list(command.modifier_user_ids)
+    if command.extra_tools:
+        arguments["extra_tools"] = list(command.extra_tools)
     return {
         "host": "agent_connector",
         "tool": command.action,
@@ -3633,6 +3736,7 @@ def _execute_create_agent_command(
         owner_user_ids=owner_user_ids,
         modifier_user_ids=command.modifier_user_ids,
         gpu_affinity=command.gpu_affinity,
+        extra_tools=command.extra_tools,
     )
     backend_result: BackendAgentProvisionResult | None = None
     if backend_agent_provisioner is not None:
@@ -3909,10 +4013,11 @@ def _format_agent_record_summary(agent: ConnectorAgentRecord) -> str:
     credential = "password_env:" + agent.password_env if agent.password_env else ("password configured" if agent.password else "no credential")
     owners = ",".join(str(item) for item in agent.owner_user_ids) or "none"
     modifiers = ",".join(str(item) for item in agent.modifier_user_ids) or "none"
+    extra_tools = ",".join(str(tool.get("name") or "") for tool in agent.extra_tools if str(tool.get("name") or "")) or "none"
     return (
         f"id={agent.id} login={agent.login_name} display={agent.display_name!r} "
         f"model={agent.model or 'unset'} gpu_affinity={agent.gpu_affinity or 'default'} status={'+'.join(flags)} "
-        f"credential={credential} owners={owners} modifiers={modifiers}"
+        f"credential={credential} owners={owners} modifiers={modifiers} extra_tools={extra_tools}"
     )
 
 
@@ -3928,6 +4033,11 @@ def _format_agent_record_details(agent: ConnectorAgentRecord) -> str:
             f"- max_context_messages: {agent.max_context_messages}",
             f"- respond_to_agent_messages: {str(agent.respond_to_agent_messages).lower()}",
             f"- connector_admin: {str(agent.connector_admin).lower()}",
+            "- extra_tools: "
+            + (
+                ", ".join(str(tool.get("name") or "") for tool in agent.extra_tools if str(tool.get("name") or ""))
+                or "none"
+            ),
             "- reasoning/thinking/effort: not configured per connector agent; the model/backend defaults apply.",
         ]
     )
@@ -4004,6 +4114,7 @@ def _parse_agent_seed(raw_agent: object, *, index: int) -> ConnectorAgentSeed:
             payload.get("modifier_user_ids") or payload.get("modifiers") or payload.get("modify_user_ids")
         ),
         gpu_affinity=_as_gpu_affinity(payload.get("gpu_affinity") or payload.get("gpu") or payload.get("device")),
+        extra_tools=_parse_extra_tools(payload.get("extra_tools"), context=f"Agent entry {index} extra_tools"),
     )
 
 
@@ -5035,6 +5146,66 @@ def _parse_user_id_tuple(value: object) -> tuple[int, ...]:
 
 def _json_int_list(values: tuple[int, ...] | list[int] | set[int]) -> str:
     return json.dumps(list(_parse_user_id_tuple(list(values))), separators=(",", ":"))
+
+
+def _parse_extra_tools(
+    value: object,
+    *,
+    context: str = "extra_tools",
+    strict: bool = True,
+) -> tuple[dict[str, object], ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        try:
+            value = json.loads(text)
+        except Exception:
+            if strict:
+                raise RuntimeError(f"{context} must be a JSON array of tool objects.")
+            return ()
+    if not isinstance(value, (list, tuple)):
+        if strict:
+            raise RuntimeError(f"{context} must be an array of tool objects.")
+        return ()
+    tools: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for index, raw_tool in enumerate(value, start=1):
+        tool = _provider_tool_from_payload(raw_tool)
+        if tool is None:
+            if strict:
+                raise RuntimeError(f"{context}[{index}] needs a non-empty name.")
+            continue
+        if tool.name in seen:
+            continue
+        seen.add(tool.name)
+        tools.append(
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters_json_schema": tool.parameters_json_schema,
+            }
+        )
+    return tuple(tools)
+
+
+def _json_extra_tools(values: tuple[dict[str, object], ...] | list[dict[str, object]]) -> str:
+    return json.dumps(
+        list(_parse_extra_tools(list(values))),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _parse_extra_tools_json(value: object) -> tuple[dict[str, object], ...]:
+    try:
+        parsed = json.loads(str(value or "[]"))
+    except Exception:
+        parsed = []
+    return _parse_extra_tools(parsed, strict=False)
 
 
 def _merge_int_tuples(*items: tuple[int, ...]) -> tuple[int, ...]:

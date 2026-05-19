@@ -26,6 +26,7 @@ from .entities import (
     AgentResponseRequest,
     CategorySettings,
     Conversation,
+    ConversationContext,
     ConversationSubscription,
     ConversationSummary,
     ExecutorRegistration,
@@ -63,6 +64,10 @@ def serialize_conversation(conversation: Conversation, *, node_authority: str | 
     if node_authority is not None:
         payload["tree_node_id"] = qualify_node_id(payload.get("tree_node_id"), authority=node_authority)
     return payload
+
+
+def serialize_conversation_context(context: ConversationContext) -> dict[str, object]:
+    return serialize_dataclass(context)
 
 
 def serialize_workspace_snapshot(
@@ -581,6 +586,7 @@ __all__ = [
     "serialize_category_settings",
     "serialize_category_summary",
     "serialize_conversation",
+    "serialize_conversation_context",
     "serialize_conversation_snapshot",
     "serialize_dataclass",
     "serialize_effective_config",

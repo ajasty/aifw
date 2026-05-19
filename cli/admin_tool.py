@@ -186,6 +186,17 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("admin", "agent", "agent_connector", "connector", "executor", "guest", "user"),
     )
 
+    add_credentials_parser = subparsers.add_parser(
+        "add_credentials",
+        aliases=("add_credential",),
+        help="Add or replace account-level credential JSON on a login user",
+    )
+    add_credentials_parser.add_argument("user_path", help="User login, user id, or user path ending in the login")
+    add_credentials_parser.add_argument(
+        "credentials_json",
+        help="Credential JSON object or array. Entries require name or grantor.",
+    )
+
     enable_user_parser = subparsers.add_parser("enable_user", help="Enable a disabled login user")
     enable_user_parser.add_argument("user_path", help="User login, user id, or user path ending in the login")
 
@@ -261,6 +272,8 @@ def _dispatch_database_command(database: Database, args: argparse.Namespace) -> 
         _set_password(database, args.user_path, args.password)
     elif args.command == "set_role":
         _set_role(database, args.user_path, args.role)
+    elif args.command in {"add_credentials", "add_credential"}:
+        _add_credentials(database, args.user_path, args.credentials_json)
     elif args.command == "enable_user":
         _set_user_disabled(database, args.user_path, disabled=False)
     elif args.command == "disable_user":
@@ -1345,6 +1358,24 @@ def _set_role(database: Database, user_ref: str, role: str) -> None:
     print(f"updated role for {updated.login_name} to {updated.role}")
 
 
+def _add_credentials(database: Database, user_ref: str, credentials_json: str) -> None:
+    repository = UserRepository(database)
+    with database.connection() as conn:
+        user = _resolve_user_ref(conn, user_ref)
+    credentials = _parse_credentials_arg(credentials_json)
+    updated_credentials = repository.add_credentials(int(user["id"]), credentials)
+    added_names = sorted(
+        {
+            str(credential.get("name") or "").strip()
+            for credential in credentials
+            if str(credential.get("name") or "").strip()
+        }
+    )
+    if not added_names:
+        added_names = sorted(str(credential.get("name") or "").strip() for credential in updated_credentials)
+    print(f"updated credentials for {user['login_name']}: {', '.join(name for name in added_names if name) or 'none'}")
+
+
 def _set_user_disabled(database: Database, user_ref: str, *, disabled: bool) -> None:
     repository = UserRepository(database)
     with database.connection() as conn:
@@ -1376,6 +1407,23 @@ def _resolve_password(password_arg: str) -> str:
     if not first:
         raise ValueError("Password must not be empty.")
     return first
+
+
+def _parse_credentials_arg(value: str) -> list[dict[str, object]]:
+    try:
+        payload = json.loads(str(value or "").strip())
+    except json.JSONDecodeError as exc:
+        raise ValueError("Credential argument must be a JSON object or array.") from exc
+    if isinstance(payload, dict):
+        return [dict(payload)]
+    if isinstance(payload, list):
+        credentials: list[dict[str, object]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                raise ValueError("Credential array entries must be JSON objects.")
+            credentials.append(dict(item))
+        return credentials
+    raise ValueError("Credential argument must be a JSON object or array.")
 
 
 def _resolve_user_ref(conn: Any, ref: str) -> dict[str, object]:

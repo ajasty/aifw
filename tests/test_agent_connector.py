@@ -89,7 +89,7 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(chat_events[0]["data"]["message"]["content_markdown"], "welcome in")
             self.assertEqual(
                 {tool["name"] for tool in chat_events[0]["data"]["backend_tools"]},
-                {"identity.alter", "read_file"},
+                {"identity.alter", "read_context", "write_context", "update_context", "read_file"},
             )
 
             raised = server.dispatch(
@@ -104,7 +104,7 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(len(response_events), 1)
             self.assertEqual(
                 {tool["name"] for tool in response_events[0]["data"]["backend_tools"]},
-                {"identity.alter", "read_file"},
+                {"identity.alter", "read_context", "write_context", "update_context", "read_file"},
             )
 
     def test_chat_remove_command_unsubscribes_agent_from_chat(self) -> None:

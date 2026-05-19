@@ -87,6 +87,7 @@ from .serializers import (
     serialize_category_summary,
     serialize_conversation_snapshot,
     serialize_conversation,
+    serialize_conversation_context,
     serialize_dataclass,
     serialize_effective_config,
     serialize_message,
@@ -120,6 +121,7 @@ DEFAULT_AGENT_SQUELCH = 0.5
 ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS = 60.0
 CONVERSATION_SUMMARY_AGENT_LOGIN_NAME = "summarizer"
 CONVERSATION_SUMMARY_RESPONSE_TIMEOUT_SECONDS = 900.0
+CONVERSATION_CONTEXT_TOOL_NAMES = frozenset({"read_context", "write_context", "update_context"})
 AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS = frozenset(
     {
         "agent.hand_raised",
@@ -1362,6 +1364,8 @@ class WorkspaceJSONServer:
                 return self._identity_alter(params)
             if method == "identity.disable":
                 return self._identity_disable(params)
+            if method in {"credentials.get", "get_credentials"}:
+                return self._get_credentials(params)
             if method == "settings.get":
                 return self._settings_snapshot()
             if method == "settings.update":
@@ -1699,6 +1703,7 @@ class WorkspaceJSONServer:
                     )
                     if self._response_request_visible_to_session(response_request, session)
                 ]
+                snapshot["conversation_contexts"] = self._conversation_context_metadata_payload(conversation_id)
                 snapshot["can_moderate"] = self._session_can_moderate_conversation(session, conversation_id)
                 snapshot["state_token"] = self._conversation_state_token(
                     conversation_id,
@@ -1709,6 +1714,12 @@ class WorkspaceJSONServer:
             if method == "conversation.get_state_token":
                 conversation_id = _require_int(params, "conversation_id")
                 return {"token": self._conversation_state_token(conversation_id)}
+            if method == "conversation_context.read":
+                return self._conversation_context_read(session, params)
+            if method == "conversation_context.write":
+                return self._conversation_context_write(session, params)
+            if method == "conversation_context.update":
+                return self._conversation_context_update(session, params)
             if method == "conversation.subscription.set":
                 return self._conversation_subscription_set(params)
             if method == "conversation.subscription.mark_read":
@@ -1982,12 +1993,107 @@ class WorkspaceJSONServer:
                     f"{subscription.user_id}:{subscription.identity_id or ''}:{subscription.last_event_id}:"
                     f"{subscription.last_seen_event_id}:{subscription.updated_at}"
                 )
+        context_count, context_signature = self.backend.conversation_context_repository.get_state_summary(
+            conversation_id,
+        )
         return (
             f"{base}|executors:{len(executors)}:{executor_signature}"
             f"|agent_registrations:{len(agent_registrations)}:{agent_registration_signature}"
             f"|agent_response_requests:{request_summary[0]}:{request_summary[1]}:{request_summary[2]}"
             f"|agent_memberships:{membership_count}:{membership_updated_at}"
+            f"|conversation_contexts:{context_count}:{context_signature}"
             f"|subscription:{current_user_id or ''}:{subscription_signature}"
+        )
+
+    def _conversation_context_metadata_payload(self, conversation_id: int) -> list[dict[str, object]]:
+        return self.backend.conversation_context_repository.list_metadata(conversation_id)
+
+    def _conversation_context_read(
+        self,
+        session: ClientSession | None,
+        params: dict[str, object],
+    ) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_conversation_context_access(session, conversation_id, right="browse")
+        key = self.backend.conversation_context_repository.normalize_key(_require_str(params, "key"))
+        context = self.backend.conversation_context_repository.get(conversation_id, key)
+        return {
+            "context": serialize_conversation_context(context) if context is not None else None,
+            "key": key,
+            "revision": context.revision if context is not None else 0,
+            "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+        }
+
+    def _conversation_context_write(
+        self,
+        session: ClientSession | None,
+        params: dict[str, object],
+    ) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_conversation_context_access(session, conversation_id, right="write")
+        context = self.backend.conversation_context_repository.write(
+            conversation_id=conversation_id,
+            key=_require_str(params, "key"),
+            payload=_require_dict(params, "payload"),
+            base_revision=_optional_int(params.get("base_revision")),
+            updated_by_message_id=_first_coerced_int(params.get("updated_by_message_id"), params.get("message_id")),
+            updated_by_tool_request_id=_first_coerced_int(
+                params.get("updated_by_tool_request_id"),
+                params.get("tool_request_id"),
+            ),
+        )
+        self._broadcast_conversation_context_changed(conversation_id, key=context.key, revision=context.revision)
+        return {
+            "context": serialize_conversation_context(context),
+            "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+        }
+
+    def _conversation_context_update(
+        self,
+        session: ClientSession | None,
+        params: dict[str, object],
+    ) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_conversation_context_access(session, conversation_id, right="write")
+        context = self.backend.conversation_context_repository.update(
+            conversation_id=conversation_id,
+            key=_require_str(params, "key"),
+            updates=_require_dict(params, "updates"),
+            remove_keys=_list_of_str(params.get("remove_keys")),
+            base_revision=_optional_int(params.get("base_revision")),
+            updated_by_message_id=_first_coerced_int(params.get("updated_by_message_id"), params.get("message_id")),
+            updated_by_tool_request_id=_first_coerced_int(
+                params.get("updated_by_tool_request_id"),
+                params.get("tool_request_id"),
+            ),
+        )
+        self._broadcast_conversation_context_changed(conversation_id, key=context.key, revision=context.revision)
+        return {
+            "context": serialize_conversation_context(context),
+            "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+        }
+
+    def _require_conversation_context_access(
+        self,
+        session: ClientSession | None,
+        conversation_id: int,
+        *,
+        right: str,
+    ) -> None:
+        if not self._session_can_access_conversation(session, conversation_id, right=right):
+            raise PermissionError(f"You do not have {right} access to conversation {conversation_id}.")
+
+    def _broadcast_conversation_context_changed(self, conversation_id: int, *, key: str, revision: int) -> None:
+        conversation = self.backend.conversation_repository.get(conversation_id)
+        self.broadcast_event(
+            "conversation.changed",
+            {
+                "reason": "conversation_context_updated",
+                "conversation_id": conversation_id,
+                "node_id": conversation.tree_node_id if conversation is not None else None,
+                "context_key": key,
+                "context_revision": revision,
+            },
         )
 
     def _identity_list(self) -> dict[str, object]:
@@ -2087,6 +2193,25 @@ class WorkspaceJSONServer:
         user = self._require_current_user()
         identity = self.backend.identity_repository.disable(_require_int(params, "identity_id"), owner_user_id=user.id)
         return {"identity": self._serialize_identity(identity, include_private=True)}
+
+    def _get_credentials(self, params: dict[str, object]) -> dict[str, object]:
+        user = self._require_current_user()
+        if user.role != "admin":
+            raise PermissionError("Only admin accounts can read user credentials.")
+        target_user_id = _require_int(params, "user_id")
+        credential_names = _credential_names_from_request(params.get("credentials") or params.get("credential_names"))
+        if not credential_names:
+            raise ValueError("get_credentials requires one or more credential names.")
+        credentials = self.backend.user_repository.get_credentials(
+            target_user_id,
+            credential_names=credential_names,
+        )
+        if not credentials:
+            return {}
+        return {
+            "user_id": target_user_id,
+            "credentials": credentials,
+        }
 
     def _require_current_user(self) -> User:
         user_id = self.backend.settings_service.get_current_user_id()
@@ -4864,6 +4989,7 @@ class WorkspaceJSONServer:
                 **payload,
                 "agent_speaking": speaking_context,
                 "agent_instruction": speaking_context["instruction"],
+                "conversation_contexts": self._conversation_context_metadata_payload(request.conversation_id),
                 "backend_tools": []
                 if is_summary_request
                 else self._backend_tools_payload_for_role_agent(
@@ -4915,6 +5041,7 @@ class WorkspaceJSONServer:
                 **payload,
                 "agent_speaking": speaking_context,
                 "agent_instruction": speaking_context["instruction"],
+                "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
                 "backend_tools": self._backend_tools_payload_for_role_agent(
                     registration,
                     conversation_id,
@@ -5570,6 +5697,7 @@ class WorkspaceJSONServer:
                     prepared.instructions,
                     backend_tools=backend_tools,
                     model=resolved_provider.model,
+                    conversation_contexts=self._conversation_context_metadata_payload(conversation_id),
                 )
                 if backend_tools
                 else prepared.instructions
@@ -6127,6 +6255,7 @@ class WorkspaceJSONServer:
                     },
                 )
             )
+        tools.extend(self._conversation_context_tool_definitions())
         tools.extend(self._identity_tool_definitions_for_current_user())
         if include_web_image_search:
             tools.append(WEB_IMAGE_SEARCH_TOOL)
@@ -6145,6 +6274,7 @@ class WorkspaceJSONServer:
         tools: list[ProviderFunctionTool] = []
         if include_agent_address and self._can_address_other_conversations(conversation_id):
             tools.append(self._role_agent_address_tool_definition())
+        tools.extend(self._conversation_context_tool_definitions())
         tools.append(self._identity_alter_tool_definition())
         tools.extend(self._list_known_executor_tools_for_conversation(conversation_id))
         return [tool_to_canonical_payload(tool) for tool in tools]
@@ -6195,13 +6325,115 @@ class WorkspaceJSONServer:
             },
         )
 
+    @staticmethod
+    def _conversation_context_tool_definitions() -> list[ProviderFunctionTool]:
+        return [
+            ProviderFunctionTool(
+                name="read_context",
+                description=(
+                    "Read a named conversation context object. "
+                    "Use this for compact working memory such as code_development status."
+                ),
+                parameters_json_schema={
+                    "type": "object",
+                    "required": ["key"],
+                    "properties": {
+                        "key": {
+                            "type": "string",
+                            "description": "Context key, for example code_development.",
+                        },
+                    },
+                },
+            ),
+            ProviderFunctionTool(
+                name="write_context",
+                description=(
+                    "Replace a named conversation context object. "
+                    "Use base_revision from read_context when replacing an existing context."
+                ),
+                parameters_json_schema={
+                    "type": "object",
+                    "required": ["key", "payload"],
+                    "properties": {
+                        "key": {"type": "string", "description": "Context key to replace."},
+                        "payload": {
+                            "type": "object",
+                            "description": "Full JSON object to store for this context.",
+                        },
+                        "base_revision": {
+                            "type": "integer",
+                            "description": "Optional revision to guard against overwriting newer context.",
+                        },
+                    },
+                },
+            ),
+            ProviderFunctionTool(
+                name="update_context",
+                description=(
+                    "Patch top-level keys in a named conversation context object. "
+                    "Use this for small status updates after a task step."
+                ),
+                parameters_json_schema={
+                    "type": "object",
+                    "required": ["key", "updates"],
+                    "properties": {
+                        "key": {"type": "string", "description": "Context key to patch."},
+                        "updates": {
+                            "type": "object",
+                            "description": "Top-level JSON object keys to add or replace.",
+                        },
+                        "remove_keys": {
+                            "type": "array",
+                            "description": "Optional top-level keys to remove.",
+                            "items": {"type": "string"},
+                        },
+                        "base_revision": {
+                            "type": "integer",
+                            "description": "Optional revision to guard against overwriting newer context.",
+                        },
+                    },
+                },
+            ),
+        ]
+
     def _identity_tool_definitions_for_current_user(self) -> list[ProviderFunctionTool]:
         role = self.backend.settings_service.get_current_user_role()
+        if role == "admin":
+            return [
+                self._identity_create_tool_definition(),
+                self._identity_alter_tool_definition(),
+                self._get_credentials_tool_definition(),
+            ]
         if role in {"admin", "user"}:
             return [self._identity_create_tool_definition(), self._identity_alter_tool_definition()]
         if role == "agent":
             return [self._identity_alter_tool_definition()]
         return []
+
+    @staticmethod
+    def _get_credentials_tool_definition() -> ProviderFunctionTool:
+        return ProviderFunctionTool(
+            name="get_credentials",
+            description=(
+                "Admin-only lookup for account-level credentials on a backend user. "
+                "Returns a JSON object containing matching credentials, or an empty object when none match."
+            ),
+            parameters_json_schema={
+                "type": "object",
+                "required": ["user_id", "credentials"],
+                "properties": {
+                    "user_id": {
+                        "type": "integer",
+                        "description": "Backend user id whose credentials should be checked.",
+                    },
+                    "credentials": {
+                        "type": "array",
+                        "description": "Credential names to check for on that user account.",
+                        "items": {"type": "string"},
+                    },
+                },
+            },
+        )
 
     @staticmethod
     def _identity_create_tool_definition() -> ProviderFunctionTool:
@@ -6335,6 +6567,7 @@ class WorkspaceJSONServer:
         *,
         backend_tools: list[ProviderFunctionTool],
         model: str,
+        conversation_contexts: list[dict[str, object]] | None = None,
     ) -> str:
         if not backend_tools:
             return instructions
@@ -6367,6 +6600,28 @@ class WorkspaceJSONServer:
                     "Use `identity.create` only when the human explicitly asks to create a new persona or child identity.",
                     "Use `identity.alter` to change non-name aspects such as description, link policy, disabled state, exposure handles, or credentials.",
                     "Do not use identity tools to rename an identity or to disclose parent/core linkage unless the human explicitly asks.",
+                ]
+            )
+        if any(tool.name == "get_credentials" for tool in backend_tools):
+            lines.extend(
+                [
+                    "An admin-only credential lookup tool is available.",
+                    "Use `get_credentials` only when credential presence or details are needed for the current task.",
+                    "Ask for a specific backend user id and credential names if they are not clear.",
+                ]
+            )
+        if any(tool.name in CONVERSATION_CONTEXT_TOOL_NAMES for tool in backend_tools):
+            context_keys = [
+                str(item.get("key") or "").strip()
+                for item in (conversation_contexts or [])
+                if isinstance(item, dict) and str(item.get("key") or "").strip()
+            ]
+            lines.extend(
+                [
+                    "Conversation contexts available through read_context/write_context/update_context: "
+                    + (", ".join(context_keys) if context_keys else "none yet")
+                    + ".",
+                    "Treat conversation context as working memory; latest user messages and tool results supersede it.",
                 ]
             )
         if any(tool.name == "web_image_search" for tool in backend_tools):
@@ -6587,6 +6842,14 @@ class WorkspaceJSONServer:
                 arguments=arguments,
                 stop_requested=stop_requested,
             )
+        if tool_name == "get_credentials":
+            return self._execute_get_credentials_tool(
+                requested_by_client_id=requested_by_client_id,
+                conversation_id=conversation_id,
+                assistant_message_id=assistant_message_id,
+                arguments=arguments,
+                stop_requested=stop_requested,
+            )
         if tool_name == "web_image_search":
             return self._execute_web_image_search_tool(
                 requested_by_client_id=requested_by_client_id,
@@ -6594,6 +6857,13 @@ class WorkspaceJSONServer:
                 assistant_message_id=assistant_message_id,
                 arguments=arguments,
                 stop_requested=stop_requested,
+            )
+        if tool_name in CONVERSATION_CONTEXT_TOOL_NAMES:
+            return self._execute_conversation_context_tool(
+                conversation_id=conversation_id,
+                assistant_message_id=assistant_message_id,
+                tool_name=tool_name,
+                arguments=arguments,
             )
         remote_tool_name = canonical_executor_tool_name(tool_name)
         if tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME or remote_tool_name in _EXECUTOR_FUNCTION_TOOL_BY_NAME:
@@ -6607,6 +6877,65 @@ class WorkspaceJSONServer:
                 stop_requested=stop_requested,
             )
         return format_tool_error_result(tool_name, f"Unknown backend tool: {tool_name}", status="unknown_tool")
+
+    def _execute_conversation_context_tool(
+        self,
+        *,
+        conversation_id: int,
+        assistant_message_id: int,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> str:
+        try:
+            if tool_name == "read_context":
+                key = self.backend.conversation_context_repository.normalize_key(_require_str(arguments, "key"))
+                context = self.backend.conversation_context_repository.get(conversation_id, key)
+                result = {
+                    "context": serialize_conversation_context(context) if context is not None else None,
+                    "key": key,
+                    "revision": context.revision if context is not None else 0,
+                    "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+                }
+            elif tool_name == "write_context":
+                context = self.backend.conversation_context_repository.write(
+                    conversation_id=conversation_id,
+                    key=_require_str(arguments, "key"),
+                    payload=_require_dict(arguments, "payload"),
+                    base_revision=_optional_int(arguments.get("base_revision")),
+                    updated_by_message_id=assistant_message_id,
+                )
+                self._broadcast_conversation_context_changed(
+                    conversation_id,
+                    key=context.key,
+                    revision=context.revision,
+                )
+                result = {
+                    "context": serialize_conversation_context(context),
+                    "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+                }
+            elif tool_name == "update_context":
+                context = self.backend.conversation_context_repository.update(
+                    conversation_id=conversation_id,
+                    key=_require_str(arguments, "key"),
+                    updates=_require_dict(arguments, "updates"),
+                    remove_keys=_list_of_str(arguments.get("remove_keys")),
+                    base_revision=_optional_int(arguments.get("base_revision")),
+                    updated_by_message_id=assistant_message_id,
+                )
+                self._broadcast_conversation_context_changed(
+                    conversation_id,
+                    key=context.key,
+                    revision=context.revision,
+                )
+                result = {
+                    "context": serialize_conversation_context(context),
+                    "conversation_contexts": self._conversation_context_metadata_payload(conversation_id),
+                }
+            else:
+                return format_tool_error_result(tool_name, f"Unknown context tool: {tool_name}", status="unknown_tool")
+        except Exception as exc:
+            return format_tool_error_result(tool_name, str(exc), status="context_error")
+        return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
 
     def _execute_identity_create_tool(
         self,
@@ -6644,6 +6973,25 @@ class WorkspaceJSONServer:
             arguments=arguments,
             stop_requested=stop_requested,
             handler=lambda: self._identity_alter(arguments),
+        )
+
+    def _execute_get_credentials_tool(
+        self,
+        *,
+        requested_by_client_id: str,
+        conversation_id: int,
+        assistant_message_id: int,
+        arguments: dict[str, object],
+        stop_requested: Callable[[], bool] | None,
+    ) -> str:
+        return self._execute_identity_management_tool(
+            tool_name="get_credentials",
+            requested_by_client_id=requested_by_client_id,
+            conversation_id=conversation_id,
+            assistant_message_id=assistant_message_id,
+            arguments=arguments,
+            stop_requested=stop_requested,
+            handler=lambda: self._get_credentials(arguments),
         )
 
     def _execute_identity_management_tool(
@@ -9070,6 +9418,25 @@ def _list_of_str(value: object) -> list[str]:
     result: list[str] = []
     for item in value:
         text = str(item or "").strip()
+        if text:
+            result.append(text)
+    return result
+
+
+def _credential_names_from_request(value: object) -> list[str]:
+    if value is None:
+        return []
+    raw_items = value
+    if isinstance(value, str):
+        raw_items = [item for item in re.split(r"[,/+\s]+", value) if item.strip()]
+    if not isinstance(raw_items, list):
+        raise ValueError("Expected a list of credential names.")
+    result: list[str] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            text = str(item.get("name") or item.get("grantor") or item.get("issuer") or "").strip()
+        else:
+            text = str(item or "").strip()
         if text:
             result.append(text)
     return result

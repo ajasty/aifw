@@ -303,6 +303,19 @@ agents:
     max_context_messages: 12
     owner_user_ids: [10, 11]
     modifier_user_ids: [12]
+    extra_tools:
+      - name: get_credentials
+        description: Check credentials.
+        parameters_json_schema:
+          type: object
+          required: [user_id, credentials]
+          properties:
+            user_id:
+              type: integer
+            credentials:
+              type: array
+              items:
+                type: string
   - login: analyst
     name: Analyst
     password: secret
@@ -336,6 +349,7 @@ agents:
             self.assertEqual(config.agents[0].max_context_messages, 12)
             self.assertEqual(config.agents[0].owner_user_ids, (10, 11))
             self.assertEqual(config.agents[0].modifier_user_ids, (12,))
+            self.assertEqual(config.agents[0].extra_tools[0]["name"], "get_credentials")
             self.assertFalse(config.agents[1].enabled)
             self.assertTrue(config.agents[1].respond_to_agent_messages)
 
@@ -492,6 +506,13 @@ agents:
                         instructions="Be direct.",
                         owner_user_ids=(42,),
                         modifier_user_ids=(43,),
+                        extra_tools=(
+                            {
+                                "name": "get_credentials",
+                                "description": "Check credentials.",
+                                "parameters_json_schema": {"type": "object", "properties": {}},
+                            },
+                        ),
                     ),
                     ConnectorAgentSeed(
                         login_name="disabled",
@@ -516,6 +537,7 @@ agents:
             self.assertTrue(enabled[0].connector_admin)
             self.assertEqual(enabled[0].owner_user_ids, (42,))
             self.assertEqual(enabled[0].modifier_user_ids, (43,))
+            self.assertEqual(enabled[0].extra_tools[0]["name"], "get_credentials")
 
             store.upsert_agents(
                 [
@@ -540,6 +562,7 @@ agents:
             self.assertEqual(filtered[0].temperature, 0.1)
             self.assertTrue(filtered[0].connector_admin)
             self.assertEqual(filtered[0].owner_user_ids, ())
+            self.assertEqual(filtered[0].extra_tools, ())
             self.assertEqual(store.list_enabled_agents(login_names={"missing"}), [])
 
             store.update_agent_flags(login_name="helper", respond_to_agent_messages=True)
@@ -892,7 +915,8 @@ agents:
             """
             Sure. {"action":"create_agent","login_name":"researcher","display_name":"Researcher",
             "model":"llama3.1:8b","instructions":"Watch for open questions.",
-            "gpu_affinity":"gpu1","owner_user_ids":[5],"modifier_user_ids":"6,7","connector_admin":true}
+            "gpu_affinity":"gpu1","owner_user_ids":[5],"modifier_user_ids":"6,7","connector_admin":true,
+            "extra_tools":[{"name":"get_credentials","parameters":{"type":"object","properties":{}}}]}
             """
         )
         update = parse_management_command(
@@ -912,6 +936,7 @@ agents:
         self.assertTrue(create.connector_admin)
         self.assertEqual(create.owner_user_ids, (5,))
         self.assertEqual(create.modifier_user_ids, (6, 7))
+        self.assertEqual(create.extra_tools[0]["name"], "get_credentials")
         self.assertEqual(update.action, "update_instructions")
         self.assertEqual(update.login_name, "helper")
         self.assertEqual(update.instructions, "Be warmer.")
@@ -1498,6 +1523,13 @@ agents:
                     display_name="Researcher",
                     model="qwen2.5:7b",
                     instructions="Research quietly.",
+                    extra_tools=(
+                        {
+                            "name": "get_credentials",
+                            "description": "Check credentials.",
+                            "parameters_json_schema": {"type": "object", "properties": {}},
+                        },
+                    ),
                 ),
             )
             researcher = store.get_agent_by_login("researcher")
@@ -1506,6 +1538,7 @@ agents:
             self.assertIsNotNone(researcher)
             assert researcher is not None
             self.assertEqual(researcher.owner_user_ids, (99,))
+            self.assertEqual(researcher.extra_tools[0]["name"], "get_credentials")
 
             denied_create = execute_management_command(
                 store,
@@ -2394,6 +2427,103 @@ agents:
         self.assertIn("Always include target_agent", messages[0]["content"])
         self.assertIn("target_agent=`@all`", messages[0]["content"])
 
+    def test_response_prompt_includes_agent_extra_tools(self) -> None:
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agentadmin",
+            display_name="Agent Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="Use get_credentials before admin reads.",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+            extra_tools=(
+                {
+                    "name": "get_credentials",
+                    "description": "Check credentials.",
+                    "parameters_json_schema": {
+                        "type": "object",
+                        "required": ["user_id", "credentials"],
+                        "properties": {
+                            "user_id": {"type": "integer"},
+                            "credentials": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+            ),
+        )
+        messages = build_response_messages(
+            agent=agent,
+            snapshot={"messages": []},
+            event_payload={"backend_tools": []},
+            response_request={"reason": "please answer"},
+        )
+
+        self.assertIn("Tools available to this connector turn: web_search, web_fetch, get_credentials.", messages[0]["content"])
+        self.assertIn("Agent-configured extra tools: get_credentials.", messages[0]["content"])
+
+    def test_worker_passes_agent_extra_tools_to_chat_client(self) -> None:
+        class FakeOllama:
+            def __init__(self) -> None:
+                self.tool_names: list[str] = []
+
+            def chat(self, **kwargs: object) -> str:
+                self.tool_names = [
+                    tool.name
+                    for tool in kwargs.get("backend_tools", [])
+                    if isinstance(tool, ProviderFunctionTool)
+                ]
+                return "Done."
+
+        class FakeConnection:
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                del params, timeout
+                if method == "conversation.get_snapshot":
+                    return {"messages": []}
+                return {}
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agentadmin",
+            display_name="Agent Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+            extra_tools=(
+                {
+                    "name": "get_credentials",
+                    "description": "Check credentials.",
+                    "parameters_json_schema": {"type": "object", "properties": {}},
+                },
+            ),
+        )
+        fake_ollama = FakeOllama()
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=fake_ollama,
+            stop_event=threading.Event(),
+        )
+
+        worker._handle_response_requested(
+            FakeConnection(),
+            {
+                "conversation_id": 73,
+                "response_request": {"id": "agentreq_extra_tools", "conversation_id": 73},
+                "backend_tools": [],
+            },
+        )
+
+        self.assertEqual(fake_ollama.tool_names, ["get_credentials"])
+
     def test_response_prompt_treats_agent_address_all_as_addressed_reply(self) -> None:
         agent = ConnectorAgentRecord(
             id=2,
@@ -2970,6 +3100,52 @@ agents:
         self.assertEqual(params["description"], "Updated agent identity")
         self.assertNotIn("tool_name", params)
         self.assertNotIn("request_message_id", params)
+
+    def test_get_credentials_backend_tool_uses_backend_rpc(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "get_credentials":
+                    return {"user_id": 7, "credentials": [{"name": "agent-admin", "write_access": True}]}
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agentadmin",
+            display_name="Agent Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=OllamaChatClient(OllamaConnectorSettings(base_url="http://ollama.test", request_timeout_seconds=1.0)),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+
+        result = worker._execute_backend_tool_request(
+            connection,
+            conversation_id=73,
+            tool_name="get_credentials",
+            arguments={"user_id": 7, "credentials": ["agent-admin"]},
+            request_message_id=999,
+        )
+
+        self.assertIn("agent-admin", result)
+        self.assertEqual(len(connection.calls), 1)
+        method, params, _timeout = connection.calls[0]
+        self.assertEqual(method, "get_credentials")
+        self.assertEqual(params, {"user_id": 7, "credentials": ["agent-admin"]})
 
     def test_agent_address_backend_tool_defaults_missing_target_agent_to_all(self) -> None:
         class FakeConnection:

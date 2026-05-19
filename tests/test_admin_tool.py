@@ -147,6 +147,44 @@ class AdminToolTests(unittest.TestCase):
             output = self._run_cli("--db", str(target_path), "list_users")
             self.assertIn("alice", output)
 
+    def test_add_credentials_command_updates_user_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "workspace.sqlite3"
+            self._seed_workspace(db_path)
+
+            output = self._run_cli(
+                "--db",
+                str(db_path),
+                "add_credentials",
+                "alice",
+                json.dumps(
+                    [
+                        {
+                            "grantor": "Linux Dev",
+                            "rights": ["view_agent_instructions"],
+                            "write_access": True,
+                            "payload": {"agent": "linux-dev"},
+                        },
+                        {
+                            "name": "billing",
+                            "grantor": "Billing",
+                            "payload": {"plan": "test"},
+                        },
+                    ]
+                ),
+            )
+            self.assertIn("updated credentials for alice", output)
+
+            database = Database(db_path)
+            user = UserRepository(database).get_by_login_name("alice")
+            self.assertIsNotNone(user)
+            assert user is not None
+            credentials = UserRepository(database).get_credentials(user.id, credential_names=["linux dev", "missing"])
+            self.assertEqual(len(credentials), 1)
+            self.assertEqual(credentials[0]["name"], "linux_dev")
+            self.assertTrue(credentials[0]["write_access"])
+            self.assertEqual(credentials[0]["payload"], {"agent": "linux-dev"})
+
     def test_dump_and_restore_node_subtree_stops_at_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "workspace.sqlite3"

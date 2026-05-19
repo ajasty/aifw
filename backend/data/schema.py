@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'guest', 'user')),
     access_group_ids_json TEXT NOT NULL DEFAULT '[]',
+    credentials_json TEXT NOT NULL DEFAULT '[]',
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -338,6 +339,19 @@ CREATE TABLE IF NOT EXISTS tool_requests (
     FOREIGN KEY(assistant_message_id) REFERENCES messages(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS conversation_contexts (
+    conversation_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    updated_by_message_id INTEGER NULL,
+    updated_by_tool_request_id INTEGER NULL,
+    PRIMARY KEY(conversation_id, key),
+    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY(updated_by_message_id) REFERENCES messages(id) ON DELETE SET NULL,
+    FOREIGN KEY(updated_by_tool_request_id) REFERENCES tool_requests(id) ON DELETE SET NULL
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_users_login_name
 ON users(login_name);
 
@@ -459,6 +473,9 @@ ON tool_requests(claimed_by_client_id, status, lease_expires_at, id);
 
 CREATE INDEX IF NOT EXISTS idx_tool_requests_requested_by_user
 ON tool_requests(requested_by_user_id, status, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_contexts_conversation
+ON conversation_contexts(conversation_id);
 """
 
 
@@ -478,6 +495,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         password_hash LONGTEXT NOT NULL,
         role VARCHAR(32) NOT NULL,
         access_group_ids_json LONGTEXT NULL,
+        credentials_json LONGTEXT NULL,
         disabled TINYINT(1) NOT NULL DEFAULT 0,
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
@@ -855,6 +873,23 @@ MYSQL_SCHEMA_STATEMENTS = [
             FOREIGN KEY (assistant_message_id) REFERENCES messages(id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_contexts (
+        conversation_id BIGINT NOT NULL,
+        `key` VARCHAR(191) NOT NULL,
+        revision BIGINT NOT NULL DEFAULT 1,
+        payload_json LONGTEXT NOT NULL,
+        updated_by_message_id BIGINT NULL,
+        updated_by_tool_request_id BIGINT NULL,
+        PRIMARY KEY (conversation_id, `key`),
+        CONSTRAINT fk_conversation_contexts_conversation
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+        CONSTRAINT fk_conversation_contexts_message
+            FOREIGN KEY (updated_by_message_id) REFERENCES messages(id) ON DELETE SET NULL,
+        CONSTRAINT fk_conversation_contexts_tool_request
+            FOREIGN KEY (updated_by_tool_request_id) REFERENCES tool_requests(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 ]
 
 MYSQL_INDEX_STATEMENTS = {
@@ -896,6 +931,7 @@ MYSQL_INDEX_STATEMENTS = {
     "idx_tool_requests_conversation_status": "CREATE INDEX idx_tool_requests_conversation_status ON tool_requests(conversation_id, status, created_at, id)",
     "idx_tool_requests_claimed": "CREATE INDEX idx_tool_requests_claimed ON tool_requests(claimed_by_client_id, status, lease_expires_at, id)",
     "idx_tool_requests_requested_by_user": "CREATE INDEX idx_tool_requests_requested_by_user ON tool_requests(requested_by_user_id, status, created_at, id)",
+    "idx_conversation_contexts_conversation": "CREATE INDEX idx_conversation_contexts_conversation ON conversation_contexts(conversation_id)",
 }
 
 SCHEMA_SQL = SQLITE_SCHEMA_SQL
@@ -917,6 +953,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_user_role_support(conn)
         _ensure_sqlite_message_role_support(conn)
         _ensure_sqlite_column(conn, "users", "access_group_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_sqlite_column(conn, "users", "credentials_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_sqlite_column(conn, "projects", "created_by_user_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "projects", "access_group_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "projects", "description", "TEXT NOT NULL DEFAULT ''")
@@ -1011,6 +1048,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "tool_requests", "updated_at", "TEXT NOT NULL DEFAULT ''")
     else:
         _ensure_mysql_column(conn, "users", "access_group_ids_json", "LONGTEXT NULL")
+        _ensure_mysql_column(conn, "users", "credentials_json", "LONGTEXT NULL")
 
         _ensure_mysql_column(conn, "identities", "parent_identity_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "identities", "description", "LONGTEXT NULL")
@@ -1157,6 +1195,14 @@ def migrate_schema(conn: object, *, backend: str) -> None:
             UPDATE users
             SET access_group_ids_json = '[]'
             WHERE access_group_ids_json IS NULL OR access_group_ids_json = ''
+            """
+        )
+    if "credentials_json" in user_columns:
+        conn.execute(
+            """
+            UPDATE users
+            SET credentials_json = '[]'
+            WHERE credentials_json IS NULL OR credentials_json = ''
             """
         )
 
@@ -1312,22 +1358,56 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('admin', 'agent', 'agent_connector', 'connector', 'executor', 'guest', 'user')),
             access_group_ids_json TEXT NOT NULL DEFAULT '[]',
+            credentials_json TEXT NOT NULL DEFAULT '[]',
             disabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
-    if "access_group_ids_json" in legacy_columns:
+    has_access_groups = "access_group_ids_json" in legacy_columns
+    has_credentials = "credentials_json" in legacy_columns
+    if has_access_groups and has_credentials:
         conn.execute(
             """
             INSERT INTO users (
                 id, login_name, display_name, password_hash, role,
-                access_group_ids_json, disabled, created_at, updated_at
+                access_group_ids_json, credentials_json, disabled, created_at, updated_at
             )
             SELECT
                 id, login_name, display_name, password_hash, role,
                 COALESCE(NULLIF(access_group_ids_json, ''), '[]'),
+                COALESCE(NULLIF(credentials_json, ''), '[]'),
+                disabled, created_at, updated_at
+            FROM users__legacy
+            """
+        )
+    elif has_access_groups:
+        conn.execute(
+            """
+            INSERT INTO users (
+                id, login_name, display_name, password_hash, role,
+                access_group_ids_json, credentials_json, disabled, created_at, updated_at
+            )
+            SELECT
+                id, login_name, display_name, password_hash, role,
+                COALESCE(NULLIF(access_group_ids_json, ''), '[]'),
+                '[]',
+                disabled, created_at, updated_at
+            FROM users__legacy
+            """
+        )
+    elif has_credentials:
+        conn.execute(
+            """
+            INSERT INTO users (
+                id, login_name, display_name, password_hash, role,
+                access_group_ids_json, credentials_json, disabled, created_at, updated_at
+            )
+            SELECT
+                id, login_name, display_name, password_hash, role,
+                '[]',
+                COALESCE(NULLIF(credentials_json, ''), '[]'),
                 disabled, created_at, updated_at
             FROM users__legacy
             """
@@ -1337,9 +1417,9 @@ def _ensure_sqlite_user_role_support(conn: object) -> None:
             """
             INSERT INTO users (
                 id, login_name, display_name, password_hash, role,
-                access_group_ids_json, disabled, created_at, updated_at
+                access_group_ids_json, credentials_json, disabled, created_at, updated_at
             )
-            SELECT id, login_name, display_name, password_hash, role, '[]', disabled, created_at, updated_at
+            SELECT id, login_name, display_name, password_hash, role, '[]', '[]', disabled, created_at, updated_at
             FROM users__legacy
             """
         )

@@ -60,6 +60,7 @@ class User:
     created_at: str
     updated_at: str
     is_agent: bool = False
+    credentials: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -233,6 +234,16 @@ class ConversationSummary:
     created_at: str
     updated_at: str
     manual_append_markdown: str = ""
+
+
+@dataclass(slots=True)
+class ConversationContext:
+    conversation_id: int
+    key: str
+    revision: int
+    payload: dict[str, Any] = field(default_factory=dict)
+    updated_by_message_id: int | None = None
+    updated_by_tool_request_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -436,6 +447,7 @@ __all__ = [
     "CATEGORY_SETTINGS_KEY",
     "CategorySettings",
     "Conversation",
+    "ConversationContext",
     "ConversationSubscription",
     "ConversationSummary",
     "ConversationSummaryStatus",

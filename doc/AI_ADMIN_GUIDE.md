@@ -127,6 +127,17 @@ Current role meaning:
 - `user`: normal login user.
 - `guest`: limited unauthenticated-style user.
 
+User rows can also carry a private account-level `credentials` array. These are
+JSON credential objects keyed by normalized `name` or `grantor`; they are not
+included in normal user/session payloads. For now, read access is limited to
+admin accounts through the `get_credentials` backend tool/RPC.
+
+Connector-local agent accounts can also carry an `extra_tools` array. In
+`agent-connector.yaml`, put it on an `agents:` entry to expose additional
+backend-routed tools to that hosted agent at startup. For connector admin
+agents, seed `get_credentials` there and have the agent check for an
+`agent-admin` credential; writes should require `write_access: true`.
+
 Executor registration currently requires role `admin` or `executor`, unless the
 backend is running with no auth.
 
@@ -521,6 +532,13 @@ write to the requested parent.
   "user_path": "admin-executor",
   "role": "executor"
 }
+```
+
+CLI-only credential seeding:
+
+```bash
+python3 cli/admin_tool.py --config config/backend.yaml add_credentials bill \
+  '[{"grantor":"linux-dev","payload":{"role":"admin"}}]'
 ```
 
 `admin_enable_user` / `admin_disable_user`

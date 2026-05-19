@@ -627,11 +627,13 @@ Database-only note:
 
 - `users` now also has `access_group_ids_json`, a JSON array reserved for direct
   access-group memberships
+- `users.credentials_json` stores private account-level credential objects and
+  is not serialized in ordinary user/session payloads
 - the normalized schema also has `access_group_users`, so this array is
   currently a denormalized/user-row convenience for the ongoing permissions
   rollout
 - the current `User` protocol payload above does not serialize
-  `access_group_ids_json` yet
+  `access_group_ids_json` or `credentials_json` yet
 
 ### `Identity`
 
@@ -1373,6 +1375,40 @@ Notes:
   unknown login name may be auto-created
 - normal human authenticated roles are `admin` and `user`; service roles are
   `agent`, `agent_connector`, `connector`, and `executor`
+
+### `credentials.get` / `get_credentials`
+
+Admin-only lookup for account-level user credentials. The model-facing backend
+tool is named `get_credentials`; the RPC accepts either `credentials.get` or
+`get_credentials`.
+
+Params:
+
+```json
+{
+  "user_id": 3,
+  "credentials": ["linux-dev", "billing"]
+}
+```
+
+Result:
+
+```json
+{
+  "user_id": 3,
+  "credentials": [
+    {
+      "name": "linux-dev",
+      "grantor": "linux-dev",
+      "payload": {"role": "admin"},
+      "updated_at": "..."
+    }
+  ]
+}
+```
+
+If no requested credentials exist, the result is `{}`. Non-admin users receive a
+permission error.
 
 ### `auth.logout`
 
