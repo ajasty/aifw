@@ -18,6 +18,7 @@ The codebase is now split into clearer internal pieces:
 - `executors/document_executor.py`: headless structured document executor client
 - `executors/email_executor.py`: headless IMAP/SMTP email executor client
 - `cli/chat_once.py`: headless one-shot chat CLI
+- `cli/tui_client.py`: IRC-style terminal client for the shared backend
 
 The backend LLM connector is now modular. It can speak to either:
 
@@ -53,6 +54,37 @@ primary owner of workspace logic.
 
 The shared protocol/transport layers are designed so additional clients can
 reuse the same wire contract without importing the whole GUI.
+
+## Run The Terminal Client
+
+The TUI client connects to a running backend and lets you browse and join
+conversations from a terminal:
+
+```bash
+python3 -m cli.tui_client 127.0.0.1:8765 bill
+```
+
+Inside the client:
+
+```text
+!list
+!list Me / Research
+!join Me / Research / Daily
+```
+
+Normal text is sent to the joined conversation. Use `!request` to trigger the
+conversation's active backend-managed agent when needed.
+
+For script-style use, `--channel` selects a conversation without opening the
+interactive picker. Combine it with `--send-message` to post once, `-` to read
+stdin until EOF, or `--follow` to print new channel activity to stdout:
+
+```bash
+python3 -m cli.tui_client 127.0.0.1:8765 bill --channel "Me / Research / Daily" --send-message "hello"
+printf 'multi\nline\n' | python3 -m cli.tui_client 127.0.0.1:8765 bill \
+  --channel "Me / Research / Daily" --send-message -
+python3 -m cli.tui_client 127.0.0.1:8765 bill --channel "Me / Research / Daily" --follow
+```
 
 Backend runtime settings now live in a YAML file under the app data directory.
 On Linux the default path is typically:

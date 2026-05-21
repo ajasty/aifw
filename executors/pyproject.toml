@@ -56,6 +56,7 @@ aifw-file-executor = "executors.file_executor:main"
 aifw-image-cache-executor = "executors.image_cache_executor:main"
 aifw-memory-executor = "executors.memory_executor:main"
 aifw-python-executor = "executors.python_executor:main"
+aifw-tui-client = "cli.tui_client:main"
 
 [tool.setuptools.packages.find]
 where = [".."]
