@@ -378,6 +378,7 @@ class VLLMProviderTests(unittest.TestCase):
         provider = VLLMProvider(VLLMProviderConfig(tool_format="auto"))
 
         self.assertEqual(provider._effective_tool_format("gpt-oss-20b"), OPENAI_HARMONY_TOOL_FORMAT)
+        self.assertEqual(provider._effective_tool_format("gpt20"), OPENAI_HARMONY_TOOL_FORMAT)
         self.assertEqual(provider._effective_tool_format("nemotron-3"), XML_TOOL_FORMAT)
         self.assertEqual(provider._effective_tool_format("llama-3"), "native")
 

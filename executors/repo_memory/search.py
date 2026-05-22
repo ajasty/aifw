@@ -9,6 +9,9 @@ from .memory import RepoMemoryStore
 from .types import Edge, FileRecord, SymbolRecord
 
 
+RG_SEARCH_TIMEOUT_SECONDS = 45.0
+
+
 class RepoSearchService:
     def __init__(
         self,
@@ -99,7 +102,23 @@ class RepoSearchService:
             normalized,
             *[str(root) for root in roots],
         ]
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=RG_SEARCH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            root_label = ", ".join(str(root) for root in roots[:3])
+            if len(roots) > 3:
+                root_label += f", and {len(roots) - 3} more"
+            raise RuntimeError(
+                "search_code_lexical timed out after "
+                f"{RG_SEARCH_TIMEOUT_SECONDS:g}s while searching {len(roots)} root(s): {root_label}. "
+                "Use a more specific query or attach the file executor to a narrower root."
+            ) from exc
         if completed.returncode not in {0, 1}:
             message = (completed.stderr or completed.stdout or "").strip()
             raise RuntimeError(message or f"rg exited with status {completed.returncode}")

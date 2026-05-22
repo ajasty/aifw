@@ -272,6 +272,13 @@ class ToolRequestService:
             error_text=str(error_text or "").strip() or "Tool request cancelled.",
         )
 
+    def mark_error(self, *, tool_request_id: int, error_text: str) -> ToolRequest | None:
+        return self._tool_request_repository.system_update_status(
+            tool_request_id=tool_request_id,
+            status="error",
+            error_text=str(error_text or "").strip() or "Tool request failed.",
+        )
+
     def executor_matches_conversation(self, registration: ExecutorRegistration, conversation_id: int) -> bool:
         return (
             self.executor_targets_conversation(registration, conversation_id)
@@ -429,7 +436,8 @@ class ToolRequestService:
         for raw_path in paths:
             if not _path_is_within_roots(raw_path, registration.allowed_roots):
                 raise PermissionError(
-                    f"Path '{raw_path}' is outside the allowed roots for executor '{registration.name}'."
+                    f"Path '{raw_path}' is outside the allowed roots for executor '{registration.name}'. "
+                    f"Allowed roots: {_allowed_roots_label(registration.allowed_roots)}."
                 )
 
     @staticmethod
@@ -633,6 +641,13 @@ def _path_is_within_roots(raw_path: str, roots: list[str]) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _allowed_roots_label(roots: list[str]) -> str:
+    cleaned = [str(root or "").strip() for root in roots if str(root or "").strip()]
+    if not cleaned:
+        return "none"
+    return ", ".join(cleaned)
 
 
 def _normalize_executor_scope(value: object) -> str:

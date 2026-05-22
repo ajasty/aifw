@@ -325,6 +325,15 @@ _GPT_EXECUTOR_TOOL_SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
         "additionalProperties": False,
         "properties": {
             "path": {"type": "string", "description": "Directory or file path to list."},
+            "sort": {
+                "type": "string",
+                "enum": ["alpha", "size", "modified"],
+                "description": "Sort entries by name, byte size, or modification time. Defaults to alpha.",
+            },
+            "reversed": {
+                "type": "boolean",
+                "description": "Reverse the selected sort order when true.",
+            },
         },
     },
     "find_files": {
@@ -642,11 +651,19 @@ def preferred_tool_format_for_model(model: str) -> str | None:
     normalized = str(model or "").strip().lower()
     if not normalized:
         return None
-    if "gpt-oss" in normalized:
+    if _is_gpt_oss_model(normalized):
         return OPENAI_HARMONY_TOOL_FORMAT
     if is_nemotron_model(normalized):
         return XML_TOOL_FORMAT
     return None
+
+
+def _is_gpt_oss_model(normalized: str) -> bool:
+    if "gpt-oss" in normalized:
+        return True
+    parts = [part for part in re.split(r"[/:\s]+", normalized) if part]
+    # Local deployments commonly expose GPT-OSS 20B/120B under short aliases.
+    return any(part in {"gpt20", "gpt120"} for part in parts)
 
 
 def is_nemotron_model(model: str) -> bool:
@@ -873,6 +890,15 @@ FILE_TOOL_DEFINITIONS = (
             "additionalProperties": False,
             "properties": {
                 "path": {"type": "string", "description": "Directory or file path to inspect."},
+                "sort": {
+                    "type": "string",
+                    "enum": ["alpha", "size", "modified"],
+                    "description": "Sort entries by name, byte size, or modification time. Defaults to alpha.",
+                },
+                "reversed": {
+                    "type": "boolean",
+                    "description": "Reverse the selected sort order when true.",
+                },
             },
         },
     ),

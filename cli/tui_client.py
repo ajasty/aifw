@@ -382,13 +382,33 @@ def resolve_alias_aware_conversation(
 
     exact_title_by_conversation_id: dict[int, ResolvedConversation] = {}
     for candidate in candidates:
-        if candidate.title.lower() == ref.lower():
+        if candidate.title.casefold() == ref.casefold():
             exact_title_by_conversation_id.setdefault(candidate.conversation_id, candidate)
     exact_title = list(exact_title_by_conversation_id.values())
     if len(exact_title) == 1:
         return exact_title[0]
     if len(exact_title) > 1:
         raise RuntimeError(format_ambiguous_conversations("title", exact_title))
+
+    title_matches = _unique_conversation_candidates(
+        candidate
+        for candidate in candidates
+        if _search_text_matches(ref, candidate.title)
+    )
+    if len(title_matches) == 1:
+        return title_matches[0]
+    if len(title_matches) > 1:
+        raise RuntimeError(format_ambiguous_conversations("search", title_matches))
+
+    path_matches = _unique_conversation_candidates(
+        candidate
+        for candidate in candidates
+        if _search_text_matches(ref, candidate.path_label)
+    )
+    if len(path_matches) == 1:
+        return path_matches[0]
+    if len(path_matches) > 1:
+        raise RuntimeError(format_ambiguous_conversations("search", path_matches))
 
     return resolve_conversation(
         workspace_payload,
@@ -1245,6 +1265,24 @@ def _active_agent_id(snapshot: dict[str, object]) -> int | None:
                 if agent_id is not None:
                     return agent_id
     return None
+
+
+def _unique_conversation_candidates(candidates) -> list[ResolvedConversation]:
+    unique: dict[int, ResolvedConversation] = {}
+    for candidate in candidates:
+        unique.setdefault(candidate.conversation_id, candidate)
+    return list(unique.values())
+
+
+def _search_text_matches(query: str, value: str) -> bool:
+    normalized_query = " ".join(str(query or "").casefold().split())
+    normalized_value = " ".join(str(value or "").casefold().split())
+    if not normalized_query:
+        return False
+    if normalized_query in normalized_value:
+        return True
+    query_parts = normalized_query.split()
+    return bool(query_parts) and all(part in normalized_value for part in query_parts)
 
 
 def _snapshot_messages(snapshot: dict[str, object]) -> list[dict[str, object]]:

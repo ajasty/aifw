@@ -5065,6 +5065,24 @@ class WorkspaceJSONServer:
             request_message_id=_optional_int(params.get("request_message_id")),
             assistant_message_id=_optional_int(params.get("assistant_message_id")),
         )
+        matching_executors, rejected_executors = self._matching_executors_for_request(
+            conversation_id=tool_request.conversation_id,
+            tool_name=tool_request.tool_name,
+            arguments=dict(tool_request.arguments_json or {}),
+        )
+        if not matching_executors and rejected_executors:
+            error_text = self._format_remote_tool_rejection_error(
+                conversation_id=tool_request.conversation_id,
+                tool_name=tool_request.tool_name,
+                rejected_executors=rejected_executors,
+            )
+            failed_request = self.backend.tool_request_service.mark_error(
+                tool_request_id=tool_request.id,
+                error_text=error_text,
+            )
+            tool_request = failed_request or self.backend.tool_request_service.get_request(tool_request.id) or tool_request
+            self._broadcast_tool_state("tool.failed", tool_request, {"requested_by_client_id": client_id})
+            return {"tool_request": serialize_tool_request(tool_request)}
         self._send_tool_requested_to_matching_executors(tool_request)
         self._broadcast_tool_state("tool.created", tool_request, {"requested_by_client_id": client_id})
         return {"tool_request": serialize_tool_request(tool_request)}
@@ -6001,12 +6019,12 @@ class WorkspaceJSONServer:
             arguments=arguments,
         )
         if not matching_executors:
-            rejection_text = "; ".join(rejected_executors[:3]).strip()
-            if len(rejected_executors) > 3:
-                rejection_text += f"; and {len(rejected_executors) - 3} more"
-            detail = f" {rejection_text}" if rejection_text else ""
             raise LLMProviderError(
-                f"No connected executor can handle tool '{tool_name}' for conversation {conversation_id}.{detail}"
+                self._format_remote_tool_rejection_error(
+                    conversation_id=conversation_id,
+                    tool_name=tool_name,
+                    rejected_executors=rejected_executors,
+                )
             )
         request_arguments = self._augment_tool_arguments_for_request(
             conversation_id=conversation_id,
@@ -6052,6 +6070,19 @@ class WorkspaceJSONServer:
         raise LLMProviderError(
             f"Remote tool request {tool_request.id} for {tool_name} timed out waiting for an executor result."
         )
+
+    @staticmethod
+    def _format_remote_tool_rejection_error(
+        *,
+        conversation_id: int,
+        tool_name: str,
+        rejected_executors: list[str],
+    ) -> str:
+        rejection_text = "; ".join(rejected_executors[:3]).strip()
+        if len(rejected_executors) > 3:
+            rejection_text += f"; and {len(rejected_executors) - 3} more"
+        detail = f" {rejection_text}" if rejection_text else ""
+        return f"No connected executor can handle tool '{tool_name}' for conversation {conversation_id}.{detail}"
 
     def _augment_tool_arguments_for_request(
         self,
@@ -8287,7 +8318,7 @@ class WorkspaceJSONServer:
                 f"Tool {tool_request.tool_name} returned no result.",
                 status="tool_returned_no_result",
             )
-        return json.dumps(tool_request.result_json, ensure_ascii=False, indent=2, sort_keys=True)
+        return json.dumps(tool_request.result_json, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
     def _broadcast_tool_state(
         self,

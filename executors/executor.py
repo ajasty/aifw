@@ -317,8 +317,18 @@ class BaseExecutorToolRunner:
         path = self._resolve_existing_path(arguments.get("path"))
         if path.is_file():
             return {"path": str(path), "entries": [{"name": path.name, "type": "file"}]}
+        sort_mode = str(arguments.get("sort") or "alpha").strip().lower()
+        if sort_mode not in {"alpha", "size", "modified"}:
+            raise RuntimeError("list_files sort must be one of: alpha, size, modified.")
+        reverse_value = arguments.get("reversed", arguments.get("reverse", False))
+        if reverse_value is None:
+            reverse = False
+        elif isinstance(reverse_value, bool):
+            reverse = reverse_value
+        else:
+            raise RuntimeError("list_files reversed must be a boolean.")
         entries: list[dict[str, Any]] = []
-        for entry in sorted(path.iterdir(), key=lambda item: item.name.lower()):
+        for entry in sorted(path.iterdir(), key=_list_entry_sort_key(sort_mode), reverse=reverse):
             entry_type = "directory" if entry.is_dir() else "file"
             entries.append({"name": entry.name, "path": str(entry), "type": entry_type})
         return {"path": str(path), "entries": entries}
@@ -1072,6 +1082,22 @@ def _clamp_int(value: object, *, default: int, minimum: int, maximum: int) -> in
     except (TypeError, ValueError):
         return default
     return max(minimum, min(resolved, maximum))
+
+
+def _list_entry_sort_key(sort_mode: str) -> Callable[[Path], object]:
+    if sort_mode == "size":
+        return lambda item: (_entry_stat(item)[0], item.name.lower())
+    if sort_mode == "modified":
+        return lambda item: (_entry_stat(item)[1], item.name.lower())
+    return lambda item: item.name.lower()
+
+
+def _entry_stat(path: Path) -> tuple[int, float]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return 0, 0.0
+    return int(stat.st_size), float(stat.st_mtime)
 
 
 def _patch_success_result(changed_paths: list[Path], before_snapshots: dict[Path, str | None]) -> dict[str, Any]:

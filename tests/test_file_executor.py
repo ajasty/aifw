@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -147,6 +148,60 @@ class FileExecutorTests(unittest.TestCase):
 
         self.assertEqual(write_result["path"], str(source_path))
         self.assertTrue(any(item["name"] == "demo.txt" for item in list_result["entries"]))
+
+    def test_file_list_supports_sort_and_reversed(self) -> None:
+        alpha_path = self.root / "alpha.txt"
+        beta_path = self.root / "beta.txt"
+        gamma_path = self.root / "gamma.txt"
+        alpha_path.write_text("a", encoding="utf-8")
+        beta_path.write_text("bbbb", encoding="utf-8")
+        gamma_path.write_text("gg", encoding="utf-8")
+        os.utime(alpha_path, (1_700_000_000, 1_700_000_000))
+        os.utime(beta_path, (1_700_000_020, 1_700_000_020))
+        os.utime(gamma_path, (1_700_000_010, 1_700_000_010))
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        alpha_result = runner.execute("list_files", {"path": str(self.root), "reversed": True})
+        size_result = runner.execute("list_files", {"path": str(self.root), "sort": "size", "reversed": True})
+        modified_result = runner.execute("list_files", {"path": str(self.root), "sort": "modified"})
+
+        self.assertEqual([entry["name"] for entry in alpha_result["entries"]], ["gamma.txt", "beta.txt", "alpha.txt"])
+        self.assertEqual([entry["name"] for entry in size_result["entries"]], ["beta.txt", "gamma.txt", "alpha.txt"])
+        self.assertEqual(
+            [entry["name"] for entry in modified_result["entries"]],
+            ["alpha.txt", "gamma.txt", "beta.txt"],
+        )
+
+    def test_file_list_rejects_string_reversed(self) -> None:
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        with self.assertRaises(RuntimeError) as exc_info:
+            runner.execute("list_files", {"path": str(self.root), "reversed": "true"})
+
+        self.assertIn("reversed must be a boolean", str(exc_info.exception))
+
+    def test_file_list_rejects_unknown_sort(self) -> None:
+        runner = FileExecutorToolRunner(
+            roots=[str(self.root)],
+            unsafe_full_access=False,
+            default_root=self.root,
+        )
+        self.addCleanup(runner.close)
+
+        with self.assertRaises(RuntimeError) as exc_info:
+            runner.execute("list_files", {"path": str(self.root), "sort": "random"})
+
+        self.assertIn("sort must be one of", str(exc_info.exception))
 
     def test_file_patch_failure_includes_recovery_context(self) -> None:
         source_path = self.root / "demo.txt"

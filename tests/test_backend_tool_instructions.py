@@ -9,7 +9,7 @@ from backend.auth import reset_current_user, set_current_user
 from backend.container import build_backend_services
 from backend.json_server import WorkspaceJSONServer
 from llm_backends.base import ProviderStreamRequest
-from backend.models.tool_request import ExecutorRegistration
+from backend.models.tool_request import ExecutorRegistration, ToolRequest
 from executors.tool_support import ProviderFunctionTool
 
 
@@ -217,6 +217,60 @@ class BackendToolInstructionTests(unittest.TestCase):
             self.assertIn("list_files", tool_names)
             self.assertNotIn("read_text_file", tool_names)
             self.assertNotIn("file.write", tool_names)
+
+    def test_tool_create_request_reports_executor_root_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend, server, client_id, conversation = self._build_noauth_conversation(temp_dir, title="Music")
+            safe_root = "/mnt/vent/Music"
+            with self._session_identity(server, client_id):
+                server._executors["file-client"] = ExecutorRegistration(
+                    client_id="file-client",
+                    name="Files",
+                    allowed_roots=[safe_root],
+                    scope="conversation",
+                    target_node_id=conversation.tree_node_id,
+                    supported_tools=["write_file"],
+                )
+
+                payload = server.dispatch(
+                    client_id,
+                    {
+                        "method": "tool.create_request",
+                        "params": {
+                            "conversation_id": conversation.id,
+                            "tool_name": "write_file",
+                            "arguments": {
+                                "path": str(Path(temp_dir) / "outside.txt"),
+                                "content": "x",
+                            },
+                        },
+                    },
+                )
+
+            tool_request = payload["tool_request"]
+            self.assertEqual(tool_request["status"], "error")
+            self.assertIn("No connected executor can handle tool 'write_file'", tool_request["error_text"])
+            self.assertIn("outside the allowed roots", tool_request["error_text"])
+            self.assertIn(safe_root, tool_request["error_text"])
+
+    def test_remote_tool_result_uses_compact_json(self) -> None:
+        result = WorkspaceJSONServer._format_remote_tool_result(
+            ToolRequest(
+                id=5452,
+                conversation_id=73,
+                tool_name="list_files",
+                result_json={
+                    "path": "/mnt/vent/Music",
+                    "entries": [
+                        {"name": "A", "path": "/mnt/vent/Music/A", "type": "directory"},
+                        {"name": "B", "path": "/mnt/vent/Music/B", "type": "directory"},
+                    ],
+                },
+            )
+        )
+
+        self.assertNotIn("\n", result)
+        self.assertIn('"entries":[', result)
 
     def test_python_executor_tools_are_exposed_as_gpt_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

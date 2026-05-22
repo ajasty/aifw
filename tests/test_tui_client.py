@@ -141,6 +141,17 @@ def test_alias_aware_conversation_resolution_follows_alias_path() -> None:
     assert resolved.path_label == "Me / Alias / Daily"
 
 
+def test_alias_aware_conversation_resolution_searches_titles() -> None:
+    resolved = resolve_alias_aware_conversation(
+        _search_workspace_payload(),
+        conversation_id=None,
+        conversation_ref="rpi",
+    )
+
+    assert resolved.conversation_id == 20
+    assert resolved.title == "RPi lab notes"
+
+
 def test_resolve_send_message_arg_reads_stdin_for_dash(monkeypatch) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("hello\nfrom stdin\n"))
 
@@ -194,6 +205,20 @@ def _alias_workspace_payload() -> dict[str, object]:
         ],
         "conversations_by_tree_node": {
             "3": {"id": 10, "title": "Daily"},
+        },
+    }
+
+
+def _search_workspace_payload() -> dict[str, object]:
+    return {
+        "tree_nodes": [
+            _node(1, "category", "Me", None),
+            _node(2, "conversation", "RPi lab notes", 1),
+            _node(3, "conversation", "Daily", 1),
+        ],
+        "conversations_by_tree_node": {
+            "2": {"id": 20, "title": "RPi lab notes"},
+            "3": {"id": 30, "title": "Daily"},
         },
     }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest import mock
 from executors.repo_memory.indexer import TreeSitterRepoIndexer
 from executors.repo_memory.memory import RepoMemoryStore
 from executors.repo_memory.controller_policy import RepoMemoryControllerPolicy
-from executors.repo_memory.search import RepoSearchService
+from executors.repo_memory.search import RG_SEARCH_TIMEOUT_SECONDS, RepoSearchService
 from executors.repo_memory.tools import REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME, RepositoryMemoryToolbox
 from executors.repo_memory.types import Edge, FileRecord, SymbolRecord
 from executors.file_executor import FileExecutorToolRunner
@@ -392,6 +393,27 @@ class RepoMemoryCacheTests(unittest.TestCase):
 
         self.assertEqual(result["limit"], 2)
         self.assertEqual(len(result["symbols"]), 2)
+
+    def test_search_code_lexical_timeout_reports_narrowing_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "demo.py").write_text("needle\n", encoding="utf-8")
+            store = RepoMemoryStore()
+            service = RepoSearchService(
+                store,
+                TreeSitterRepoIndexer(store),
+                default_roots=[root],
+            )
+            self.addCleanup(service._indexer.close)
+
+            with mock.patch(
+                "executors.repo_memory.search.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["rg"], timeout=RG_SEARCH_TIMEOUT_SECONDS),
+            ) as run_mock:
+                with self.assertRaisesRegex(RuntimeError, "narrower root"):
+                    service.search_code_lexical("needle")
+
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], RG_SEARCH_TIMEOUT_SECONDS)
 
     def test_repo_memory_tool_schemas_encourage_narrow_reads(self) -> None:
         read_file = REPO_MEMORY_TOOL_DEFINITIONS_BY_NAME["read_file"]

@@ -37,6 +37,7 @@ from executors.agent_connector import (
     _message_has_explicit_agent_address,
     _parse_host_management_command_payload,
     _connector_heartbeat_loop,
+    _provider_tool_from_payload,
     parse_management_command_payload,
     parse_management_command_from_request_text,
     parse_management_command,
@@ -3200,6 +3201,170 @@ agents:
         method, params, _timeout = connection.calls[0]
         self.assertEqual(method, "get_credentials")
         self.assertEqual(params, {"user_id": 7, "credentials": ["agent-admin"]})
+
+    def test_stale_builtin_tool_payload_is_refreshed(self) -> None:
+        tool = _provider_tool_from_payload(
+            {
+                "name": "list_files",
+                "description": "List the immediate entries in a directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Directory or file path to list.",
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            }
+        )
+
+        self.assertIsNotNone(tool)
+        assert tool is not None
+        properties = tool.parameters_json_schema["properties"]
+        self.assertIn("path", properties)
+        self.assertEqual(properties["sort"]["enum"], ["alpha", "size", "modified"])
+        self.assertEqual(properties["reversed"]["type"], "boolean")
+
+    def test_backend_tool_complete_result_uses_compact_json(self) -> None:
+        entries = [
+            {
+                "name": f"Artist {index:03d}",
+                "path": f"/mnt/vent/Music/Artist {index:03d}",
+                "type": "file",
+            }
+            for index in range(133)
+        ]
+
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "tool.create_request":
+                    return {"tool_request": {"id": 5452, "status": "pending"}}
+                if method == "tool.get_request":
+                    return {
+                        "tool_request": {
+                            "id": 5452,
+                            "status": "complete",
+                            "result_json": {"path": "/mnt/vent/Music", "entries": entries},
+                        }
+                    }
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agentadmin",
+            display_name="Agent Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(),
+            ollama=OllamaChatClient(OllamaConnectorSettings(base_url="http://ollama.test")),
+            stop_event=threading.Event(),
+        )
+
+        result = worker._execute_backend_tool_request(
+            FakeConnection(),
+            conversation_id=73,
+            tool_name="list_files",
+            arguments={"path": "/mnt/vent/Music", "reversed": True},
+            request_message_id=999,
+        )
+
+        self.assertLess(len(result), 12000)
+        self.assertNotIn("\n", result)
+        payload = json.loads(result)
+        self.assertEqual(len(payload["entries"]), 133)
+        self.assertEqual(payload["entries"][-1]["name"], "Artist 132")
+
+    def test_backend_tool_timeout_identifies_claiming_executor(self) -> None:
+        class FakeConnection:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, object], float]] = []
+
+            def request(self, method: str, params: dict[str, object], *, timeout: float) -> dict[str, object]:
+                self.calls.append((method, params, timeout))
+                if method == "tool.create_request":
+                    return {"tool_request": {"id": 5399, "status": "pending"}}
+                if method == "tool.get_request":
+                    return {
+                        "tool_request": {
+                            "id": 5399,
+                            "status": "claimed",
+                            "claimed_by_name": "Files",
+                            "claimed_by_client_id": "file-client",
+                            "lease_expires_at": "2026-05-22T00:00:30.000+00:00",
+                        }
+                    }
+                raise AssertionError(f"unexpected backend method {method}")
+
+        agent = ConnectorAgentRecord(
+            id=1,
+            login_name="agentadmin",
+            display_name="Agent Admin",
+            password="",
+            password_env="",
+            model="qwen3:1.7b",
+            instructions="",
+            enabled=True,
+            temperature=None,
+            max_context_messages=8,
+            respond_to_agent_messages=False,
+        )
+        worker = AgentWorker(
+            agent=agent,
+            config=AgentConnectorConfig(
+                ollama=OllamaConnectorSettings(
+                    base_url="http://ollama.test",
+                    request_timeout_seconds=1.0,
+                )
+            ),
+            ollama=OllamaChatClient(
+                OllamaConnectorSettings(
+                    base_url="http://ollama.test",
+                    request_timeout_seconds=1.0,
+                )
+            ),
+            stop_event=threading.Event(),
+        )
+        connection = FakeConnection()
+        times = [0.0, 0.1, 2.0, 2.0]
+
+        def fake_monotonic() -> float:
+            return times.pop(0) if times else 2.0
+
+        with (
+            patch("executors.agent_connector.time.monotonic", side_effect=fake_monotonic),
+            patch("executors.agent_connector.time.sleep"),
+        ):
+            result = worker._execute_backend_tool_request(
+                connection,
+                conversation_id=73,
+                tool_name="search_code_lexical",
+                arguments={"query": "needle"},
+                request_message_id=999,
+            )
+
+        payload = json.loads(result)
+        self.assertEqual(payload["status"], "tool_timed_out")
+        self.assertEqual(payload["tool_request_id"], 5399)
+        self.assertEqual(payload["last_status"], "claimed")
+        self.assertEqual(payload["claimed_by_name"], "Files")
+        self.assertIn("Claimed by executor 'Files'", payload["error"]["message"])
+        self.assertIn("did not submit a result", payload["error"]["message"])
 
     def test_agent_address_backend_tool_defaults_missing_target_agent_to_all(self) -> None:
         class FakeConnection:

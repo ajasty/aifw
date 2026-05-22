@@ -85,10 +85,11 @@ class ToolRequestServiceTests(unittest.TestCase):
         )
 
     def test_executor_request_mismatch_reason_reports_root_violation(self) -> None:
+        allowed_root = "/mnt/vent/Music"
         registration = ExecutorRegistration(
             client_id="executor-1",
             name="arch",
-            allowed_roots=["/mnt/vent/Work/src/linux"],
+            allowed_roots=[allowed_root],
             target_node_id=31,
             unsafe_full_access=False,
             supported_tools=["read_text_file"],
@@ -102,6 +103,7 @@ class ToolRequestServiceTests(unittest.TestCase):
 
         self.assertIsNotNone(mismatch)
         self.assertIn("outside the allowed roots", mismatch or "")
+        self.assertIn(allowed_root, mismatch or "")
 
     def test_claim_failure_message_includes_current_owner(self) -> None:
         tool_request = ToolRequest(

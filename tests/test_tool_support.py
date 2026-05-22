@@ -221,8 +221,23 @@ class ToolSupportTests(unittest.TestCase):
         self.assertIn("Requires query or glob", canonical_tool.description)
         self.assertIn("Use this, not find_files", BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["list_files"].description)
 
+    def test_file_list_schema_exposes_sort_options(self) -> None:
+        alias_schema = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME["list_files"].parameters_json_schema
+        canonical_tool = next(tool for tool in FILE_TOOL_DEFINITIONS if tool.name == "file.list")
+        canonical_schema = canonical_tool.parameters_json_schema
+
+        for schema in (alias_schema, canonical_schema):
+            self.assertEqual(schema["required"], ["path"])
+            self.assertEqual(schema["properties"]["sort"]["enum"], ["alpha", "size", "modified"])
+            self.assertEqual(schema["properties"]["reversed"]["type"], "boolean")
+
     def test_prefers_xml_tool_format_for_nemotron_models(self) -> None:
         self.assertEqual(preferred_tool_format_for_model("nemotron-3-super"), XML_TOOL_FORMAT)
+
+    def test_prefers_harmony_tool_format_for_gpt_oss_aliases(self) -> None:
+        self.assertEqual(preferred_tool_format_for_model("gpt-oss-20b"), OPENAI_HARMONY_TOOL_FORMAT)
+        self.assertEqual(preferred_tool_format_for_model("gpt20"), OPENAI_HARMONY_TOOL_FORMAT)
+        self.assertEqual(preferred_tool_format_for_model("llm_run:gpt120"), OPENAI_HARMONY_TOOL_FORMAT)
 
     def test_extract_xml_tool_calls_returns_canonical_names(self) -> None:
         tools = [

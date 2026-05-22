@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import getpass
@@ -56,6 +57,7 @@ from llm_backends.ollama_web_tools import (
 )
 from llm_backends.routing_provider import resolve_provider_for_model
 from executors.tool_support import (
+    BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME,
     ProviderFunctionTool,
     WEB_FETCH_TOOL,
     WEB_SEARCH_TOOL,
@@ -1284,6 +1286,57 @@ class AgentConnectorRuntime:
         return any(worker.error is not None for worker in self.workers)
 
 
+def _backend_tool_timeout_extra(
+    *,
+    tool_request_id: int,
+    last_status: str,
+    tool_request: dict[str, Any],
+) -> dict[str, object]:
+    extra: dict[str, object] = {
+        "tool_request_id": tool_request_id,
+        "last_status": last_status or "unknown",
+    }
+    claimed_by_name = str(tool_request.get("claimed_by_name") or "").strip()
+    claimed_by_client_id = str(tool_request.get("claimed_by_client_id") or "").strip()
+    lease_expires_at = str(tool_request.get("lease_expires_at") or "").strip()
+    if claimed_by_name:
+        extra["claimed_by_name"] = claimed_by_name
+    if claimed_by_client_id:
+        extra["claimed_by_client_id"] = claimed_by_client_id
+    if lease_expires_at:
+        extra["lease_expires_at"] = lease_expires_at
+    return extra
+
+
+def _backend_tool_timeout_message(
+    *,
+    tool_name: str,
+    tool_request_id: int,
+    last_status: str,
+    tool_request: dict[str, Any],
+) -> str:
+    status_label = last_status or "unknown"
+    parts = [
+        f"Timed out waiting for backend tool request {tool_request_id} for {tool_name}; "
+        f"last status was {status_label}."
+    ]
+    claimed_by_name = str(tool_request.get("claimed_by_name") or "").strip()
+    claimed_by_client_id = str(tool_request.get("claimed_by_client_id") or "").strip()
+    lease_expires_at = str(tool_request.get("lease_expires_at") or "").strip()
+    if claimed_by_name:
+        parts.append(f"Claimed by executor '{claimed_by_name}'.")
+    if claimed_by_client_id:
+        parts.append(f"Executor client id: {claimed_by_client_id}.")
+    if lease_expires_at:
+        parts.append(f"Claim lease expires at: {lease_expires_at}.")
+    if status_label == "claimed":
+        parts.append(
+            "The executor accepted the request but did not submit a result before the agent connector timeout; "
+            "check that executor's logs or narrow the tool request."
+        )
+    return " ".join(parts)
+
+
 class AgentWorker:
     def __init__(
         self,
@@ -1964,6 +2017,7 @@ class AgentWorker:
             ),
         )
         last_status = str(tool_request.get("status") or "").strip()
+        last_tool_request = dict(tool_request)
         poll_delay = AGENT_CONNECTOR_TOOL_POLL_INITIAL_SECONDS
         while time.monotonic() < deadline and not self._stop_event.is_set():
             refreshed_payload = _backend_request(
@@ -1974,12 +2028,13 @@ class AgentWorker:
                 debug=self._config.debug,
             )
             refreshed = _as_mapping(refreshed_payload.get("tool_request"))
+            last_tool_request = dict(refreshed)
             status = str(refreshed.get("status") or "").strip()
             last_status = status or last_status
             if status == "complete":
                 result = refreshed.get("result_json")
                 if isinstance(result, dict):
-                    return json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True)
+                    return json.dumps(result, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
                 if result is not None:
                     return str(result)
                 return format_tool_error_result(tool_name, "Tool completed with no result.", status="tool_failed")
@@ -1988,10 +2043,21 @@ class AgentWorker:
                 return format_tool_error_result(tool_name, error_text, status=f"tool_{status}")
             time.sleep(max(0.0, min(poll_delay, deadline - time.monotonic())))
             poll_delay = min(AGENT_CONNECTOR_TOOL_POLL_MAX_SECONDS, poll_delay * 1.5)
+        timeout_extra = _backend_tool_timeout_extra(
+            tool_request_id=tool_request_id,
+            last_status=last_status,
+            tool_request=last_tool_request,
+        )
         return format_tool_error_result(
             tool_name,
-            f"Timed out waiting for backend tool request {tool_request_id}; last status was {last_status or 'unknown'}.",
+            _backend_tool_timeout_message(
+                tool_name=tool_name,
+                tool_request_id=tool_request_id,
+                last_status=last_status,
+                tool_request=last_tool_request,
+            ),
             status="tool_timed_out",
+            extra=timeout_extra,
         )
 
     def _maybe_handle_management_request(
@@ -2683,11 +2749,35 @@ def _provider_tool_from_payload(raw_tool: object) -> ProviderFunctionTool | None
     description = str(payload.get("description") or "").strip()
     schema = payload.get("parameters_json_schema") or payload.get("parameters")
     parameters_json_schema = dict(schema) if isinstance(schema, dict) else {"type": "object", "properties": {}}
+    parameters_json_schema = _refresh_builtin_tool_schema(name, parameters_json_schema)
     return ProviderFunctionTool(
         name=name,
         description=description,
         parameters_json_schema=parameters_json_schema,
     )
+
+
+def _refresh_builtin_tool_schema(tool_name: str, schema: dict[str, Any]) -> dict[str, Any]:
+    builtin_tool = BUILTIN_EXECUTOR_TOOL_DEFINITIONS_BY_NAME.get(tool_name)
+    if builtin_tool is None:
+        return schema
+    builtin_schema = deepcopy(builtin_tool.parameters_json_schema)
+    builtin_properties = _as_mapping(builtin_schema.get("properties"))
+    if not builtin_properties:
+        return schema
+    incoming_properties = _as_mapping(schema.get("properties"))
+    if set(builtin_properties).issubset(set(incoming_properties)):
+        return schema
+    refreshed = deepcopy(schema)
+    refreshed["properties"] = {
+        **dict(incoming_properties),
+        **dict(builtin_properties),
+    }
+    if "required" in builtin_schema:
+        refreshed["required"] = deepcopy(builtin_schema["required"])
+    refreshed.setdefault("type", builtin_schema.get("type", "object"))
+    refreshed.setdefault("additionalProperties", builtin_schema.get("additionalProperties", False))
+    return refreshed
 
 
 def _available_agent_connector_tools(
