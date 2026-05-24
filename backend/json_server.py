@@ -123,6 +123,54 @@ ADDRESS_ALL_RESPONSE_TIMEOUT_SECONDS = 60.0
 CONVERSATION_SUMMARY_AGENT_LOGIN_NAME = "summarizer"
 CONVERSATION_SUMMARY_RESPONSE_TIMEOUT_SECONDS = 900.0
 CONVERSATION_CONTEXT_TOOL_NAMES = frozenset({"read_context", "write_context", "update_context"})
+BACKEND_CHAT_COMMANDS = (
+    {
+        "command": "!help",
+        "description": "show this command list without posting to the room",
+    },
+    {
+        "command": "!invite <botname>",
+        "description": "invite an available role-agent bot into this conversation",
+    },
+    {
+        "command": "!remove <botname>",
+        "description": "remove a role-agent bot from this conversation",
+    },
+    {
+        "command": "!@<name> <message>",
+        "description": "send a private message to a present bot or chat member",
+    },
+)
+CLIENT_LOCAL_CHAT_COMMANDS = (
+    {
+        "command": "!list [path]",
+        "description": "TUI: list workspace categories and conversations",
+    },
+    {
+        "command": "!join <path-or-id>",
+        "description": "TUI: join a conversation before sending room messages",
+    },
+    {
+        "command": "!request [message]",
+        "description": "TUI: ask the active backend-managed agent to respond",
+    },
+    {
+        "command": "!stop",
+        "description": "TUI: stop the active backend-managed response stream",
+    },
+    {
+        "command": "!refresh",
+        "description": "TUI: reload the current conversation",
+    },
+    {
+        "command": "!where",
+        "description": "TUI: show the current conversation path",
+    },
+    {
+        "command": "!quit",
+        "description": "TUI: leave the client",
+    },
+)
 AGENT_RESPONSE_REQUEST_BROADCAST_EVENTS = frozenset(
     {
         "agent.hand_raised",
@@ -5260,6 +5308,8 @@ class WorkspaceJSONServer:
     def _chat_append_message(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
         text = _require_str(params, "text")
+        if _parse_help_command(text):
+            return self._chat_help(client_id, conversation_id)
         private_target = _parse_private_message_command(text)
         if private_target is not None:
             target, private_text = private_target
@@ -5296,6 +5346,20 @@ class WorkspaceJSONServer:
             "conversation_id": conversation_id,
             "user_message_id": user_message.id,
             "user_message": serialize_message(user_message),
+        }
+
+    def _chat_help(self, client_id: str, conversation_id: int) -> dict[str, object]:
+        self._require_session_can_access_conversation(client_id, conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError(f"Conversation {conversation_id} was not found")
+        return {
+            "command": "help",
+            "conversation_id": conversation_id,
+            "node_id": qualify_node_id(conversation.tree_node_id, authority=self.node_authority),
+            "commands": [dict(item) for item in BACKEND_CHAT_COMMANDS],
+            "local_commands": [dict(item) for item in CLIENT_LOCAL_CHAT_COMMANDS],
+            "message": _chat_command_help_message(),
         }
 
     def _chat_clear_history(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
@@ -9563,6 +9627,16 @@ def _parse_utc_timestamp(value: object) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _parse_help_command(value: object) -> bool:
+    text = str(value or "").strip()
+    folded = text.casefold()
+    if folded == "!help":
+        return True
+    if folded.startswith("!help "):
+        raise ValueError("Usage: !help")
+    return False
+
+
 def _parse_invite_command(value: object) -> str | None:
     text = str(value or "").strip()
     if not text.casefold().startswith("!invite"):
@@ -9601,6 +9675,17 @@ def _parse_private_message_command(value: object) -> tuple[str, str] | None:
     if not target or not message:
         raise ValueError("Usage: !@<name> <message>")
     return target, message
+
+
+def _chat_command_help_message() -> str:
+    lines = ["Backend chat commands:"]
+    for item in BACKEND_CHAT_COMMANDS:
+        lines.append(f"  {item['command']:<24} {item['description']}")
+    lines.append("")
+    lines.append("Client-local commands:")
+    for item in CLIENT_LOCAL_CHAT_COMMANDS:
+        lines.append(f"  {item['command']:<24} {item['description']}")
+    return "\n".join(lines)
 
 
 def _normalize_agent_invite_target(value: object) -> str:

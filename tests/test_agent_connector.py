@@ -110,6 +110,63 @@ class AgentConnectorTests(unittest.TestCase):
                 {"identity.alter", "read_context", "write_context", "update_context", "read_file"},
             )
 
+    def test_chat_help_command_returns_private_transient_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+            backend.user_repository.create(
+                login_name="root",
+                display_name="Root",
+                password_hash=hash_password("adminpw"),
+                role="admin",
+            )
+            backend.user_repository.create(
+                login_name="helper",
+                display_name="Helper",
+                password_hash=hash_password("agentpw"),
+                role="agent",
+            )
+            server = WorkspaceJSONServer(("127.0.0.1", 0), backend)
+            admin_client = server.open_client_session()
+            agent_client = server.open_client_session()
+            _login(server, admin_client, "root", "adminpw")
+            _login(server, agent_client, "helper", "agentpw")
+            conversation_id = _create_conversation(server, admin_client)
+            server.dispatch(
+                agent_client,
+                {
+                    "method": "agent.register",
+                    "params": {"display_name": "Helper", "supported_response_modes": ["text"]},
+                },
+            )
+            server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!invite helper"},
+                },
+            )
+            _drain(server, agent_client)
+
+            help_result = server.dispatch(
+                admin_client,
+                {
+                    "method": "chat.append_message",
+                    "params": {"conversation_id": conversation_id, "text": "!help"},
+                },
+            )
+
+            self.assertEqual(help_result["command"], "help")
+            self.assertEqual(help_result["conversation_id"], conversation_id)
+            self.assertIn("Backend chat commands", help_result["message"])
+            self.assertIn("!invite <botname>", help_result["message"])
+            self.assertIn("!join <path-or-id>", help_result["message"])
+            self.assertEqual(
+                [item["command"] for item in help_result["commands"]],
+                ["!help", "!invite <botname>", "!remove <botname>", "!@<name> <message>"],
+            )
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation_id), [])
+            self.assertEqual(_events_named(_drain(server, agent_client), "chat.message"), [])
+
     def test_chat_remove_command_unsubscribes_agent_from_chat(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")

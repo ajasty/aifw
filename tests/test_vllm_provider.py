@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from executors.tool_support import OPENAI_HARMONY_TOOL_FORMAT, ProviderFunctionTool, XML_TOOL_FORMAT
 from llm_backends.factory import ProviderConfig, build_provider
-from llm_backends.vllm_provider import VLLMProvider, VLLMProviderConfig
+from llm_backends.vllm_provider import VLLMPoolProvider, VLLMProvider, VLLMProviderConfig
 from llm_backends.base import LLMProviderError, ProviderStreamRequest
 from backend.config import (
     EnabledProviderSettings,
@@ -413,6 +413,61 @@ class VLLMProviderTests(unittest.TestCase):
 
         self.assertIsInstance(provider, VLLMProvider)
         self.assertEqual(provider._config.extra_body, {"top_k": 12})
+
+    def test_factory_supports_multiple_vllm_backends(self) -> None:
+        provider = build_provider(
+            ProviderConfig(
+                provider="vllm",
+                enabled_providers=("vllm",),
+                vllm_backends=(
+                    VLLMProviderConfig(base_url="http://first.test", name="first"),
+                    VLLMProviderConfig(base_url="http://second.test", name="second"),
+                ),
+            )
+        )
+
+        self.assertIsInstance(provider, VLLMPoolProvider)
+
+    def test_vllm_pool_routes_to_backend_listing_requested_model(self) -> None:
+        provider = VLLMPoolProvider(
+            (
+                VLLMProviderConfig(base_url="http://first.test", name="first"),
+                VLLMProviderConfig(base_url="http://second.test", name="second"),
+            )
+        )
+        request = ProviderStreamRequest(
+            model="target-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            latest_user_text="Hello",
+        )
+        captured_urls: list[str] = []
+
+        def fake_urlopen(request_object, timeout=None):
+            url = str(request_object.full_url)
+            captured_urls.append(url)
+            if url.endswith("/models"):
+                model_id = "other-model" if url.startswith("http://first.test") else "target-model"
+                return _FakeHTTPResponse(body=json.dumps({"data": [{"id": model_id}]}))
+            return _FakeHTTPResponse(
+                lines=[
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"From second"},"finish_reason":null}]}\n',
+                    "\n",
+                    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n',
+                    "\n",
+                    "data: [DONE]\n",
+                    "\n",
+                ]
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            events = list(provider.stream_response(request))
+
+        self.assertEqual(events[-1].type, "response.completed")
+        self.assertEqual(events[-1].text, "From second")
+        self.assertIn("http://first.test/v1/models", captured_urls)
+        self.assertIn("http://second.test/v1/models", captured_urls)
+        self.assertNotIn("http://first.test/v1/chat/completions", captured_urls)
+        self.assertIn("http://second.test/v1/chat/completions", captured_urls)
 
 
 if __name__ == "__main__":

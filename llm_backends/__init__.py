@@ -8,7 +8,7 @@ from .claude_provider import (
 )
 from .external_provider import DEFAULT_EXTERNAL_BASE_URL, ExternalProvider, ExternalProviderConfig
 from .llm_run_provider import DEFAULT_LLM_RUN_BASE_URL, LLMRunPoolProvider, LLMRunProvider, LLMRunProviderConfig
-from .vllm_provider import DEFAULT_VLLM_BASE_URL, VLLMProvider, VLLMProviderConfig
+from .vllm_provider import DEFAULT_VLLM_BASE_URL, VLLMPoolProvider, VLLMProvider, VLLMProviderConfig
 from .factory import ProviderConfig, build_provider
 
 __all__ = [
@@ -33,6 +33,7 @@ __all__ = [
     "ProviderResponse",
     "ProviderStreamEvent",
     "ProviderStreamRequest",
+    "VLLMPoolProvider",
     "VLLMProvider",
     "VLLMProviderConfig",
     "build_provider",

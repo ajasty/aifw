@@ -8,24 +8,24 @@ embedded devices that dial in to the main AIFW backend.
 Connectors use the same backend protocol version as UI clients, executors, and
 agent connectors. There is no separate connector-only protocol version.
 
-- Current protocol version: `26`
+- Current protocol version: `27`
 - Canonical constant:
   [`WORKSPACE_PROTOCOL_VERSION`](/home/bill/src/aifw/lib/workspace_protocol/version.py)
 - Protocol field: `protocol_version`
-- WebSocket query/header: `protocol_version=26` or
-  `X-Workspace-Protocol-Version: 26`
+- WebSocket query/header: `protocol_version=27` or
+  `X-Workspace-Protocol-Version: 27`
 
 HTTP connectors open a backend session with the shared version:
 
 ```json
-{"protocol_version": 26}
+{"protocol_version": 27}
 ```
 
 Authenticated connectors also include the shared version in `auth.login`:
 
 ```json
 {
-  "protocol_version": 26,
+  "protocol_version": 27,
   "login_name": "lab-device",
   "password": "secret"
 }

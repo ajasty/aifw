@@ -17,7 +17,7 @@ from .llm_run_provider import DEFAULT_LLM_RUN_BASE_URL, LLMRunPoolProvider, LLMR
 from .ollama_provider import DEFAULT_OLLAMA_BASE_URL, OllamaProvider, OllamaProviderConfig
 from .openai_provider import OpenAIProvider
 from .routing_provider import RoutingProvider
-from .vllm_provider import DEFAULT_VLLM_BASE_URL, VLLMProvider, VLLMProviderConfig
+from .vllm_provider import DEFAULT_VLLM_BASE_URL, VLLMPoolProvider, VLLMProvider, VLLMProviderConfig
 
 
 @dataclass(slots=True, frozen=True)
@@ -45,6 +45,7 @@ class ProviderConfig:
     vllm_max_tool_rounds: int = 6
     vllm_tool_format: str = "auto"
     vllm_extra_body_json: str = ""
+    vllm_backends: tuple[VLLMProviderConfig, ...] = ()
     claude_api_key: str | None = None
     claude_request_timeout_seconds: float = DEFAULT_CLAUDE_REQUEST_TIMEOUT_SECONDS
     claude_max_tool_rounds: int = DEFAULT_CLAUDE_MAX_TOOL_ROUNDS
@@ -103,23 +104,10 @@ def _build_single_provider(provider_name: ProviderKind, resolved: ProviderConfig
             return LLMRunPoolProvider(llm_run_backends)
         return LLMRunProvider(llm_run_backends[0])
     if provider_name == "vllm":
-        env_vllm_base_url = os.environ.get("VLLM_BASE_URL", "").strip()
-        resolved_vllm_base_url = str(resolved.vllm_base_url or "").strip()
-        if env_vllm_base_url and (not resolved_vllm_base_url or resolved_vllm_base_url == DEFAULT_VLLM_BASE_URL):
-            resolved_vllm_base_url = env_vllm_base_url
-        return VLLMProvider(
-            VLLMProviderConfig(
-                base_url=resolved_vllm_base_url or DEFAULT_VLLM_BASE_URL,
-                api_key=(resolved.vllm_api_key or os.environ.get("VLLM_API_KEY", "")).strip() or None,
-                request_timeout_seconds=max(1.0, float(resolved.vllm_request_timeout_seconds)),
-                max_tool_rounds=max(1, int(resolved.vllm_max_tool_rounds)),
-                tool_format=str(resolved.vllm_tool_format or "auto").strip() or "auto",
-                extra_body=_parse_json_mapping(
-                    resolved.vllm_extra_body_json,
-                    field_name="vllm_extra_body_json",
-                ),
-            )
-        )
+        vllm_backends = _vllm_backend_configs(resolved)
+        if len(vllm_backends) > 1:
+            return VLLMPoolProvider(vllm_backends)
+        return VLLMProvider(vllm_backends[0])
     if provider_name == "claude":
         return ClaudeProvider(
             ClaudeProviderConfig(
@@ -190,6 +178,42 @@ def _llm_run_backend_configs(resolved: ProviderConfig) -> tuple[LLMRunProviderCo
             or None,
             request_timeout_seconds=max(1.0, float(resolved.llm_run_request_timeout_seconds)),
             max_tool_rounds=max(1, int(resolved.llm_run_max_tool_rounds)),
+        ),
+    )
+
+
+def _vllm_backend_configs(resolved: ProviderConfig) -> tuple[VLLMProviderConfig, ...]:
+    if resolved.vllm_backends:
+        configs: list[VLLMProviderConfig] = []
+        for index, config in enumerate(resolved.vllm_backends):
+            configs.append(
+                VLLMProviderConfig(
+                    base_url=str(config.base_url or DEFAULT_VLLM_BASE_URL).strip() or DEFAULT_VLLM_BASE_URL,
+                    api_key=(config.api_key or "").strip() or None,
+                    request_timeout_seconds=max(1.0, float(config.request_timeout_seconds)),
+                    max_tool_rounds=max(1, int(config.max_tool_rounds)),
+                    tool_format=str(config.tool_format or "auto").strip() or "auto",
+                    extra_body=dict(config.extra_body or {}),
+                    name=str(config.name or f"vllm_{index + 1}").strip(),
+                )
+            )
+        return tuple(configs)
+
+    env_vllm_base_url = os.environ.get("VLLM_BASE_URL", "").strip()
+    resolved_vllm_base_url = str(resolved.vllm_base_url or "").strip()
+    if env_vllm_base_url and (not resolved_vllm_base_url or resolved_vllm_base_url == DEFAULT_VLLM_BASE_URL):
+        resolved_vllm_base_url = env_vllm_base_url
+    return (
+        VLLMProviderConfig(
+            base_url=resolved_vllm_base_url or DEFAULT_VLLM_BASE_URL,
+            api_key=(resolved.vllm_api_key or os.environ.get("VLLM_API_KEY", "")).strip() or None,
+            request_timeout_seconds=max(1.0, float(resolved.vllm_request_timeout_seconds)),
+            max_tool_rounds=max(1, int(resolved.vllm_max_tool_rounds)),
+            tool_format=str(resolved.vllm_tool_format or "auto").strip() or "auto",
+            extra_body=_parse_json_mapping(
+                resolved.vllm_extra_body_json,
+                field_name="vllm_extra_body_json",
+            ),
         ),
     )
 

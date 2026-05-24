@@ -447,6 +447,54 @@ agents:
             self.assertIsInstance(client, ProviderChatClient)
             self.assertEqual(len(client._provider_config.llm_run_backends), 2)
 
+    def test_load_agent_connector_config_reads_multiple_vllm_backends(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "agent-connector.yaml"
+            config_path.write_text(
+                """
+llm_provider: vllm
+vllm:
+  request_timeout_seconds: 20
+  max_tool_rounds: 11
+  tool_format: native
+  extra_body:
+    top_k: 12
+  backends:
+    - name: gpu0
+      base_url: http://127.0.0.1:9597
+    - name: gpu1
+      base_url: http://127.0.0.1:9598
+      api_key: second-token
+      request_timeout_seconds: 30
+      tool_format: xml
+      extra_body_json: '{"top_p":0.95}'
+agents:
+  - login_name: helper
+    display_name: Helper
+    model: example
+    instructions: Help.
+""",
+                encoding="utf-8",
+            )
+
+            config = load_agent_connector_config(config_path)
+            client = build_agent_connector_model_client(config)
+
+            self.assertEqual(config.model_provider, "vllm")
+            self.assertEqual(len(config.vllm.backends), 2)
+            self.assertEqual(config.vllm.backends[0].name, "gpu0")
+            self.assertEqual(config.vllm.backends[0].base_url, "http://127.0.0.1:9597")
+            self.assertEqual(config.vllm.backends[0].request_timeout_seconds, 20)
+            self.assertEqual(config.vllm.backends[0].tool_format, "native")
+            self.assertEqual(config.vllm.backends[0].extra_body_json, '{"top_k":12}')
+            self.assertEqual(config.vllm.backends[1].api_key, "second-token")
+            self.assertEqual(config.vllm.backends[1].request_timeout_seconds, 30)
+            self.assertEqual(config.vllm.backends[1].tool_format, "xml")
+            self.assertEqual(config.vllm.backends[1].extra_body_json, '{"top_p":0.95}')
+            self.assertIsInstance(client, ProviderChatClient)
+            self.assertEqual(len(client._provider_config.vllm_backends), 2)
+            self.assertEqual(client._provider_config.vllm_backends[1].extra_body, {"top_p": 0.95})
+
     def test_load_agent_connector_config_reads_shared_provider_block(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "agent-connector.yaml"

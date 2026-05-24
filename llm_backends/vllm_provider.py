@@ -44,6 +44,7 @@ class VLLMProviderConfig:
     max_tool_rounds: int = 6
     tool_format: str = DEFAULT_VLLM_TOOL_FORMAT
     extra_body: dict[str, object] = field(default_factory=dict)
+    name: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -444,6 +445,96 @@ class VLLMProvider:
         return messages
 
 
+class VLLMPoolProvider:
+    def __init__(self, configs: tuple[VLLMProviderConfig, ...]) -> None:
+        normalized_configs = tuple(configs) or (VLLMProviderConfig(),)
+        self._providers = tuple(VLLMProvider(config) for config in normalized_configs)
+        self._configs = normalized_configs
+
+    def capabilities(self) -> ProviderCapabilities:
+        capabilities = [provider.capabilities() for provider in self._providers]
+        return ProviderCapabilities(
+            provider_name="vllm",
+            supports_remote_threads=any(item.supports_remote_threads for item in capabilities),
+            supports_response_retrieval=any(item.supports_response_retrieval for item in capabilities),
+            supports_usage_metrics=any(item.supports_usage_metrics for item in capabilities),
+            supports_reasoning_effort=any(item.supports_reasoning_effort for item in capabilities),
+            supports_web_search=any(item.supports_web_search for item in capabilities),
+            supports_model_inventory=any(item.supports_model_inventory for item in capabilities),
+            supports_model_unload=any(item.supports_model_unload for item in capabilities),
+        )
+
+    def retrieve_response(self, request: ProviderStreamRequest, response_id: str) -> ProviderResponse:
+        raise LLMProviderError("The configured vLLM backends do not support response retrieval.")
+
+    def list_models(self) -> list[str]:
+        ordered: list[str] = []
+        for provider in self._providers:
+            try:
+                models = provider.list_models()
+            except Exception:
+                continue
+            for model in models:
+                normalized = str(model or "").strip()
+                if normalized and normalized not in ordered:
+                    ordered.append(normalized)
+        return ordered
+
+    def stream_response(
+        self,
+        request: ProviderStreamRequest,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> Iterable[ProviderStreamEvent]:
+        candidate_indices = self._candidate_provider_indices(request)
+        if not candidate_indices:
+            candidate_indices = tuple(range(len(self._providers)))
+        last_error: Exception | None = None
+        attempted_labels: list[str] = []
+        for provider_index in candidate_indices:
+            attempted_labels.append(_backend_label(self._configs[provider_index], provider_index))
+            provider = self._providers[provider_index]
+            yielded_event = False
+            try:
+                for event in provider.stream_response(request, stop_requested=stop_requested):
+                    yielded_event = True
+                    yield event
+                return
+            except Exception as exc:
+                if yielded_event:
+                    raise
+                last_error = exc
+                continue
+        if last_error is not None:
+            labels = ", ".join(attempted_labels)
+            raise LLMProviderError(
+                f"All candidate vLLM backends failed before starting a response"
+                f" ({labels or 'none'}); last error: {last_error}"
+            ) from last_error
+
+    def _candidate_provider_indices(self, request: ProviderStreamRequest) -> tuple[int, ...]:
+        model = str(request.model or "").strip()
+        if not model:
+            raise LLMProviderError("A model name is required.")
+        indices: list[int] = []
+        for index, provider in enumerate(self._providers):
+            try:
+                models = provider.list_models()
+            except Exception:
+                continue
+            if model in {str(item or "").strip() for item in models}:
+                indices.append(index)
+        return tuple(indices)
+
+
+def _backend_label(config: VLLMProviderConfig, index: int) -> str:
+    name = str(config.name or "").strip()
+    base_url = str(config.base_url or "").strip()
+    if name and base_url:
+        return f"{name}={base_url}"
+    return name or base_url or f"backend_{index + 1}"
+
+
 def _normalize_base_url(base_url: str) -> str:
     normalized = str(base_url or "").strip().rstrip("/")
     if not normalized:
@@ -693,6 +784,7 @@ def _http_error_message(exc: urllib.error.HTTPError, *, default_prefix: str) -> 
 
 __all__ = [
     "DEFAULT_VLLM_BASE_URL",
+    "VLLMPoolProvider",
     "VLLMProvider",
     "VLLMProviderConfig",
 ]

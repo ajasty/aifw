@@ -1,5 +1,18 @@
 Change log for backend and client communication protocols to help migrate external clients.
 
+## 27
+
+- Added the backend chat command `!help` through `chat.send` and
+  `chat.append_message`. It returns a transient command-result payload with the
+  current backend chat commands and known client-local commands, without
+  persisting the command or broadcasting it to role-agent bots.
+
+## 26
+
+- Added `chat.clear_history`, a moderator-only debug action that hides current
+  message rows, clears conversation summaries, and clears stored remote response
+  ids so future turns do not continue hidden context.
+
 ## 25
 
 - Added the personal-agent backend tool `conversation.start`. Backend-managed

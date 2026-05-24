@@ -127,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `26`
+- Current protocol version: `27`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -146,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=26`
+- `ws://127.0.0.1:8765/ws?protocol_version=27`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -176,13 +176,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":26}
+{"protocol_version":27}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":26}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":27}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -193,7 +193,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 26,
+    "protocol_version": 27,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -214,11 +214,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=26` implicitly creates a client session, and the first text
+`/ws?protocol_version=27` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":26}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":27}}
 ```
 
 Important behavior:
@@ -261,13 +261,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `26`
+Current connector protocol version: `27`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 26}` or connect to
-   `/ws?protocol_version=26`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 26`.
+1. Open a session with `{"protocol_version": 27}` or connect to
+   `/ws?protocol_version=27`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 27`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -1297,14 +1297,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":26}
+{"protocol_version":27}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 26,
+  "protocol_version": 27,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1343,7 +1343,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 26,
+  "protocol_version": 27,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1353,7 +1353,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 26,
+  "protocol_version": 27,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -3788,8 +3788,43 @@ backend-advertised conversation-scoped tools that the connector agent may
 combine with its own local tools. Clients that need an explicit backend-managed
 agent response should call `chat.respond_as_agent`.
 
-Backend chat commands are intercepted before message persistence. As of protocol
-version 17, both `chat.send` and `chat.append_message` accept:
+Backend chat commands are intercepted before message persistence. Both
+`chat.send` and `chat.append_message` accept the commands below.
+
+Protocol version 27 adds:
+
+```text
+!help
+```
+
+The backend returns the current backend chat-command list plus known client-local
+commands. The command text is not persisted as a public chat message and is not
+broadcast to role-agent bots.
+
+Successful command result:
+
+```json
+{
+  "command": "help",
+  "conversation_id": 100,
+  "node_id": 25,
+  "commands": [
+    {
+      "command": "!invite <botname>",
+      "description": "invite an available role-agent bot into this conversation"
+    }
+  ],
+  "local_commands": [
+    {
+      "command": "!join <path-or-id>",
+      "description": "TUI: join a conversation before sending room messages"
+    }
+  ],
+  "message": "Backend chat commands:\n  !help ..."
+}
+```
+
+Protocol version 17 adds:
 
 ```text
 !invite <botname>
@@ -4310,12 +4345,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=26`.
+server after connecting to `/ws?protocol_version=27`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":26}
+{"client_id":"server-generated-id","protocol_version":27}
 ```
 
 ### `connector.request`
@@ -5032,7 +5067,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":26}`
+1. `POST /session/open` with `{"protocol_version":27}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -5041,7 +5076,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=26`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=27`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

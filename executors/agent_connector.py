@@ -49,6 +49,7 @@ from backend.config import (
 from llm_backends.base import LLMProvider, ProviderKind, ProviderStreamRequest, format_tool_error_result
 from llm_backends.factory import ProviderConfig, build_provider
 from llm_backends.llm_run_provider import LLMRunProvider, LLMRunProviderConfig
+from llm_backends.vllm_provider import VLLMProviderConfig
 from llm_backends.ollama_web_tools import (
     FallbackWebToolClient,
     FallbackWebToolConfig,
@@ -162,6 +163,18 @@ class VLLMConnectorSettings:
     tool_format: str = "auto"
     extra_body_json: str = ""
     temperature: float | None = None
+    backends: tuple["VLLMBackendSettings", ...] = field(default_factory=tuple)
+
+
+@dataclass(slots=True, frozen=True)
+class VLLMBackendSettings:
+    name: str = ""
+    base_url: str = DEFAULT_VLLM_BASE_URL
+    api_key: str = ""
+    request_timeout_seconds: float = 600.0
+    max_tool_rounds: int = AGENT_CONNECTOR_MAX_TOOL_ROUNDS
+    tool_format: str = "auto"
+    extra_body_json: str = ""
 
 
 @dataclass(slots=True)
@@ -2343,6 +2356,21 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
             provider_defaults.llm_run.max_tool_rounds,
         ),
     )
+    vllm_base_url = _as_text(vllm_payload.get("base_url"), provider_defaults.vllm.base_url or DEFAULT_VLLM_BASE_URL)
+    vllm_api_key = _as_text(vllm_payload.get("api_key"), provider_defaults.vllm.api_key)
+    vllm_request_timeout_seconds = max(
+        1.0,
+        _as_float(vllm_payload.get("request_timeout_seconds"), provider_defaults.vllm.request_timeout_seconds),
+    )
+    vllm_max_tool_rounds = max(
+        1,
+        _as_int(vllm_payload.get("max_tool_rounds") or common_max_tool_rounds, provider_defaults.vllm.max_tool_rounds),
+    )
+    vllm_tool_format = _as_text(vllm_payload.get("tool_format"), provider_defaults.vllm.tool_format or "auto")
+    vllm_extra_body_json = _as_provider_json_text(
+        vllm_payload.get("extra_body_json") if "extra_body_json" in vllm_payload else vllm_payload.get("extra_body"),
+        default=provider_defaults.vllm.extra_body_json,
+    )
     config = AgentConnectorConfig(
         backend=ConnectorBackendSettings(
             host=_as_text(backend_payload.get("host"), backend_config.server.host or BACKEND_DEFAULT_HOST),
@@ -2409,22 +2437,22 @@ def load_agent_connector_config(config_path: Path | None = None) -> AgentConnect
             ),
         ),
         vllm=VLLMConnectorSettings(
-            base_url=_as_text(vllm_payload.get("base_url"), provider_defaults.vllm.base_url or DEFAULT_VLLM_BASE_URL),
-            api_key=_as_text(vllm_payload.get("api_key"), provider_defaults.vllm.api_key),
-            request_timeout_seconds=max(
-                1.0,
-                _as_float(vllm_payload.get("request_timeout_seconds"), provider_defaults.vllm.request_timeout_seconds),
-            ),
-            max_tool_rounds=max(
-                1,
-                _as_int(vllm_payload.get("max_tool_rounds") or common_max_tool_rounds, provider_defaults.vllm.max_tool_rounds),
-            ),
-            tool_format=_as_text(vllm_payload.get("tool_format"), provider_defaults.vllm.tool_format or "auto"),
-            extra_body_json=_as_provider_json_text(
-                vllm_payload.get("extra_body_json") if "extra_body_json" in vllm_payload else vllm_payload.get("extra_body"),
-                default=provider_defaults.vllm.extra_body_json,
-            ),
+            base_url=vllm_base_url,
+            api_key=vllm_api_key,
+            request_timeout_seconds=vllm_request_timeout_seconds,
+            max_tool_rounds=vllm_max_tool_rounds,
+            tool_format=vllm_tool_format,
+            extra_body_json=vllm_extra_body_json,
             temperature=_optional_float(vllm_payload.get("temperature") if "temperature" in vllm_payload else common_temperature),
+            backends=_parse_vllm_backend_settings(
+                vllm_payload,
+                default_base_url=vllm_base_url,
+                default_api_key=vllm_api_key,
+                default_request_timeout_seconds=vllm_request_timeout_seconds,
+                default_max_tool_rounds=vllm_max_tool_rounds,
+                default_tool_format=vllm_tool_format,
+                default_extra_body_json=vllm_extra_body_json,
+            ),
         ),
         claude=ClaudeConnectorSettings(
             api_key=_as_text(claude_payload.get("api_key"), provider_defaults.claude.api_key),
@@ -5217,6 +5245,19 @@ def _as_provider_json_text(value: object, *, default: str = "") -> str:
     return _as_text(value, str(default or ""))
 
 
+def _json_mapping_from_text(value: object, *, field_name: str) -> dict[str, object]:
+    text = str(value or "").strip()
+    if not text:
+        return {}
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field_name} must be valid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{field_name} must decode to a JSON object.")
+    return dict(payload)
+
+
 def _parse_llm_run_backend_settings(
     payload: dict[str, object],
     *,
@@ -5256,6 +5297,57 @@ def _parse_llm_run_backend_settings(
                     1,
                     _as_int(item_payload.get("max_tool_rounds"), default_max_tool_rounds),
                 ),
+            )
+        )
+    return tuple(backends)
+
+
+def _parse_vllm_backend_settings(
+    payload: dict[str, object],
+    *,
+    default_base_url: str,
+    default_api_key: str,
+    default_request_timeout_seconds: float,
+    default_max_tool_rounds: int,
+    default_tool_format: str,
+    default_extra_body_json: str,
+) -> tuple[VLLMBackendSettings, ...]:
+    raw_backends = payload.get("backends") or payload.get("servers") or payload.get("endpoints")
+    if isinstance(raw_backends, dict):
+        raw_items: list[tuple[str, object]] = [(str(key), value) for key, value in raw_backends.items()]
+    elif isinstance(raw_backends, list):
+        raw_items = [(str(index + 1), value) for index, value in enumerate(raw_backends)]
+    else:
+        raw_items = []
+    backends: list[VLLMBackendSettings] = []
+    for index, (fallback_name, item) in enumerate(raw_items):
+        if isinstance(item, str):
+            item_payload: dict[str, object] = {"base_url": item, "name": fallback_name}
+        else:
+            item_payload = _as_mapping(item)
+            if "name" not in item_payload and not str(fallback_name).isdigit():
+                item_payload["name"] = fallback_name
+        base_url = _as_text(item_payload.get("base_url") or item_payload.get("url"), default_base_url)
+        if not base_url:
+            continue
+        extra_body_source = (
+            item_payload.get("extra_body_json") if "extra_body_json" in item_payload else item_payload.get("extra_body")
+        )
+        backends.append(
+            VLLMBackendSettings(
+                name=_as_text(item_payload.get("name") or item_payload.get("id"), f"vllm_{index + 1}"),
+                base_url=base_url,
+                api_key=_as_text(item_payload.get("api_key"), default_api_key),
+                request_timeout_seconds=max(
+                    1.0,
+                    _as_float(item_payload.get("request_timeout_seconds"), default_request_timeout_seconds),
+                ),
+                max_tool_rounds=max(
+                    1,
+                    _as_int(item_payload.get("max_tool_rounds"), default_max_tool_rounds),
+                ),
+                tool_format=_as_text(item_payload.get("tool_format"), default_tool_format),
+                extra_body_json=_as_provider_json_text(extra_body_source, default=default_extra_body_json),
             )
         )
     return tuple(backends)
@@ -5345,6 +5437,18 @@ def _provider_config_from_connector_config(config: AgentConnectorConfig) -> Prov
         vllm_max_tool_rounds=max(1, int(config.vllm.max_tool_rounds)),
         vllm_tool_format=str(config.vllm.tool_format or "auto").strip() or "auto",
         vllm_extra_body_json=str(config.vllm.extra_body_json or "").strip(),
+        vllm_backends=tuple(
+            VLLMProviderConfig(
+                base_url=backend.base_url,
+                api_key=backend.api_key.strip() or None,
+                request_timeout_seconds=max(1.0, float(backend.request_timeout_seconds)),
+                max_tool_rounds=max(1, int(backend.max_tool_rounds)),
+                tool_format=str(backend.tool_format or "auto").strip() or "auto",
+                extra_body=_json_mapping_from_text(backend.extra_body_json, field_name="vllm backend extra_body_json"),
+                name=backend.name,
+            )
+            for backend in config.vllm.backends
+        ),
         claude_api_key=config.claude.api_key.strip() or None,
         claude_request_timeout_seconds=max(1.0, float(config.claude.request_timeout_seconds)),
         claude_max_tool_rounds=max(1, int(config.claude.max_tool_rounds)),
