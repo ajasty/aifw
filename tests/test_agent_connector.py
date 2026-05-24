@@ -20,7 +20,7 @@ class AgentConnectorTests(unittest.TestCase):
     def test_chat_invite_command_subscribes_available_agent(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
-            backend.user_repository.create(
+            admin = backend.user_repository.create(
                 login_name="root",
                 display_name="Root",
                 password_hash=hash_password("adminpw"),
@@ -102,6 +102,9 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(raised["response_request"]["status"], "accepted")
             response_events = _events_named(_drain(server, agent_client), "agent.response_requested")
             self.assertEqual(len(response_events), 1)
+            response_request = response_events[0]["data"]["response_request"]
+            self.assertEqual(response_request["requesting_user_id"], agent.id)
+            self.assertIsNone(response_request["cause_user_id"])
             self.assertEqual(
                 {tool["name"] for tool in response_events[0]["data"]["backend_tools"]},
                 {"identity.alter", "read_context", "write_context", "update_context", "read_file"},
@@ -110,7 +113,7 @@ class AgentConnectorTests(unittest.TestCase):
     def test_chat_remove_command_unsubscribes_agent_from_chat(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
-            backend.user_repository.create(
+            admin = backend.user_repository.create(
                 login_name="root",
                 display_name="Root",
                 password_hash=hash_password("adminpw"),
@@ -625,7 +628,7 @@ class AgentConnectorTests(unittest.TestCase):
     def test_private_agent_command_sends_transient_private_response(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
-            backend.user_repository.create(
+            admin = backend.user_repository.create(
                 login_name="root",
                 display_name="Root",
                 password_hash=hash_password("adminpw"),
@@ -694,6 +697,8 @@ class AgentConnectorTests(unittest.TestCase):
             self.assertEqual(len(response_events), 1)
             response_request = response_events[0]["data"]["response_request"]
             self.assertEqual(response_request["reason"], "rotate credential")
+            self.assertEqual(response_request["requesting_user_id"], admin.id)
+            self.assertIsNone(response_request["cause_user_id"])
             self.assertEqual(response_request["host_payload_json"]["kind"], "private_agent_command")
             self.assertTrue(response_request["host_payload_json"]["no_conversation_context"])
 
@@ -955,13 +960,16 @@ class AgentConnectorTests(unittest.TestCase):
                 agent_client,
                 {
                     "method": "agent.raise_hand",
-                    "params": {"conversation_id": conversation_id, "reason": "I can help"},
+                    "params": {"conversation_id": conversation_id, "reason": "I can help", "cause_message_id": message["id"]},
                 },
             )
             response_request = raised["response_request"]
             self.assertEqual(response_request["request_kind"], "raise_hand")
             self.assertEqual(response_request["status"], "pending")
             self.assertEqual(response_request["target_user_id"], agent.id)
+            self.assertEqual(response_request["requested_by_user_id"], agent.id)
+            self.assertEqual(response_request["cause_user_id"], admin.id)
+            self.assertEqual(response_request["requesting_user_id"], admin.id)
 
             with self.assertRaises(PermissionError):
                 server.dispatch(

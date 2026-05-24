@@ -197,6 +197,21 @@ class AgentInstanceRepository:
     def clear_openai_response_id(self, agent_instance_id: int) -> AgentInstance:
         return self.update_openai_response_id(agent_instance_id, None)
 
+    def clear_openai_response_ids_for_conversation(self, conversation_id: int) -> int:
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE agent_instances
+                SET openai_response_id = NULL, updated_at = ?
+                WHERE conversation_id = ?
+                  AND openai_response_id IS NOT NULL
+                  AND openai_response_id != ''
+                """,
+                (timestamp, conversation_id),
+            )
+        return int(cursor.rowcount or 0)
+
     def next_sort_order(self, conversation_id: int) -> int:
         with self._database.connection() as conn:
             row = conn.execute(

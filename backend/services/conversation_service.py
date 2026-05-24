@@ -351,6 +351,20 @@ class ConversationService:
         self._require_conversation(conversation_id)
         return self._message_repository.list_by_conversation(conversation_id)
 
+    def clear_chat_history(self, conversation_id: int) -> dict[str, int]:
+        self._require_conversation(conversation_id)
+        hidden_message_count = self._message_repository.hide_by_conversation(conversation_id)
+        cleared_summary_count = self._conversation_summary_repository.clear_for_conversation(conversation_id)
+        cleared_response_id_count = self._agent_instance_repository.clear_openai_response_ids_for_conversation(
+            conversation_id
+        )
+        return {
+            "conversation_id": int(conversation_id),
+            "hidden_message_count": hidden_message_count,
+            "cleared_summary_count": cleared_summary_count,
+            "cleared_response_id_count": cleared_response_id_count,
+        }
+
     @staticmethod
     def latest_iteration_tool_message_ids(messages: list[Message]) -> set[int]:
         latest_response_id: int | None = None

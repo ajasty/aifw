@@ -260,6 +260,7 @@ class ManagementCommand:
     action: str
     login_name: str = ""
     display_name: str = ""
+    source_login_name: str = ""
     password: str = ""
     password_env: str = ""
     model: str = ""
@@ -2077,6 +2078,7 @@ class AgentWorker:
         management_response_request = dict(response_request)
         if requester_user_id is not None:
             management_response_request["requested_by_user_id"] = requester_user_id
+            management_response_request["requesting_user_id"] = requester_user_id
         admin_settings = self._manager.store.get_connector_admin_settings()
         can_use_admin_agent = _is_authorized_connector_admin_request(
             acting_agent=self.agent,
@@ -2109,7 +2111,9 @@ class AgentWorker:
                 "admin agent by a backend user with connector admin rights."
             )
         direct_command = parse_management_command_from_request_text(request_text)
-        if direct_command.action == "list_agents":
+        if direct_command.action == "list_agents" or (
+            direct_command.action == "create_agent" and direct_command.source_login_name
+        ):
             self._emit_management_tool_call(trace_callback, direct_command)
             result = self._manager.execute_management_command(
                 acting_agent=self.agent,
@@ -2138,6 +2142,7 @@ class AgentWorker:
                 snapshot=snapshot,
                 event_payload=event_payload,
                 response_request=management_response_request,
+                request_text=request_text,
             ),
             temperature=_agent_temperature(self.agent, _connector_model_settings(self._config)),
             reasoning_effort=_agent_reasoning_effort(self.agent),
@@ -2148,6 +2153,20 @@ class AgentWorker:
             trace_callback=trace_callback,
         ).strip()
         if response_text:
+            fallback_command = parse_management_command(response_text)
+            if fallback_command.action != "none":
+                self._emit_management_tool_call(trace_callback, fallback_command)
+                result = self._manager.execute_management_command(
+                    acting_agent=self.agent,
+                    response_request=management_response_request,
+                    command=fallback_command,
+                )
+                self._emit_management_tool_result(trace_callback, fallback_command, result.message)
+                if result.updated_agent is not None and result.updated_agent.login_name == self.agent.login_name:
+                    self.agent = result.updated_agent
+                return result.message
+            if _looks_like_raw_management_json(response_text):
+                return CONNECTOR_MANAGEMENT_NOOP_TEXT
             return response_text
         if tool_results:
             return tool_results[-1].message
@@ -3049,6 +3068,10 @@ def _connector_management_tools() -> list[ProviderFunctionTool]:
                     "login_name": {"type": "string", "description": "Normalized connector agent login, e.g. linux-dev."},
                     "display_name": {"type": "string", "description": "Human-readable display name."},
                     "model": {"type": "string", "description": "Model id to use for the connector agent."},
+                    "source_login_name": {
+                        "type": "string",
+                        "description": "Existing connector agent login to copy instructions from.",
+                    },
                     "reasoning_effort": {
                         "type": "string",
                         "description": "Optional thinking/reasoning effort: none, minimal, low, medium, high, or xhigh.",
@@ -3137,11 +3160,19 @@ def build_management_tool_messages(
     snapshot: dict[str, object],
     event_payload: dict[str, object],
     response_request: dict[str, object],
+    request_text: str = "",
 ) -> list[dict[str, str]]:
-    requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
+    requester_user_id = _optional_int(
+        response_request.get("requesting_user_id")
+        or response_request.get("authorizing_user_id")
+        or response_request.get("cause_user_id")
+        or response_request.get("requested_by_user_id")
+    )
     authority = (
         f"Acting hosted agent connector_admin={bool(agent.connector_admin)}. "
-        f"Requesting backend user id={requester_user_id if requester_user_id is not None else 'unknown'}."
+        f"Requesting backend user id={requester_user_id if requester_user_id is not None else 'unknown'}. "
+        "Use this requesting_user_id when a credential validation tool is available. "
+        "Do not emit raw get_credentials JSON if get_credentials is not listed as an available tool."
     )
     system_prompt = _agent_system_prompt(
         agent=agent,
@@ -3150,6 +3181,8 @@ def build_management_tool_messages(
             "You are handling a connector administration request. Use the provided connector management tools "
             "for create, list, verify, or update operations. Do not emit raw command JSON. Do not claim that an "
             "agent was created, updated, listed, or verified unless a management tool result says that happened. "
+            "Ignore earlier failed attempts, refusals, or raw JSON in the transcript; this prompt's current "
+            "request details and management tool results are authoritative. "
             "If the request is not connector administration or lacks required details, answer briefly without "
             f"calling a tool. {authority}"
         ),
@@ -3157,7 +3190,9 @@ def build_management_tool_messages(
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(_snapshot_transcript_messages(snapshot, max_messages=agent.max_context_messages))
     reason = str(response_request.get("reason") or "").strip()
-    details = reason or "No explicit request reason was provided."
+    details = str(request_text or "").strip()
+    if not details:
+        details = reason or "No explicit request reason was provided."
     messages.append(
         {
             "role": "user",
@@ -3178,11 +3213,16 @@ def build_management_command_messages(
     event_payload: dict[str, object],
     response_request: dict[str, object],
 ) -> list[dict[str, str]]:
-    requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
+    requester_user_id = _optional_int(
+        response_request.get("requesting_user_id")
+        or response_request.get("authorizing_user_id")
+        or response_request.get("cause_user_id")
+        or response_request.get("requested_by_user_id")
+    )
     supported_actions = (
         "Supported connector management actions are: "
         "none, create_agent, update_instructions, update_agent_settings, list_agents, verify_agent. "
-        "create_agent accepts login_name, display_name, model, password_env or password, instructions, enabled, "
+        "create_agent accepts login_name, display_name, model, source_login_name, password_env or password, instructions, enabled, "
         "temperature, reasoning_effort or thinking_effort, max_context_messages, respond_to_agent_messages, gpu_affinity, owner_user_ids, "
         "modifier_user_ids, and extra_tools. update_instructions accepts login_name and instructions. "
         "update_agent_settings accepts login_name and settings such as reasoning_effort, thinking_effort, respond_to_agent_messages, or gpu_affinity. "
@@ -3291,7 +3331,19 @@ def _management_authorizing_user_id(
     snapshot: dict[str, object],
     response_request: dict[str, object],
 ) -> int | None:
-    requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
+    explicit_requesting_user_id = _optional_int(
+        response_request.get("requesting_user_id")
+        or response_request.get("authorizing_user_id")
+        or response_request.get("cause_user_id")
+    )
+    if explicit_requesting_user_id is not None:
+        return explicit_requesting_user_id
+    requester_user_id = _optional_int(
+        response_request.get("requesting_user_id")
+        or response_request.get("authorizing_user_id")
+        or response_request.get("cause_user_id")
+        or response_request.get("requested_by_user_id")
+    )
     request_kind = str(response_request.get("request_kind") or "").strip().lower()
     target_user_id = _optional_int(response_request.get("target_user_id"))
     if request_kind != "raise_hand" or requester_user_id != target_user_id:
@@ -3327,9 +3379,15 @@ def _looks_like_management_request(text: str) -> bool:
 
 
 def _looks_like_create_agent_request(lowered: str) -> bool:
-    return _contains_agent_word(lowered) and _contains_any_word(
-        lowered,
-        ("create", "add", "new", "make", "provision", "instantiate", "spin up"),
+    return (
+        _contains_agent_word(lowered)
+        and _contains_any_word(
+            lowered,
+            ("create", "add", "new", "make", "provision", "instantiate", "spin up", "copy", "clone", "duplicate"),
+        )
+    ) or (
+        _contains_any_word(lowered, ("copy", "clone", "duplicate"))
+        and re.search(r"\b(?:as|to|into)\s+(?:a\s+|an\s+|new\s+)*(?:agent\s+)?", lowered) is not None
     )
 
 
@@ -3418,6 +3476,28 @@ def parse_management_command(text: str) -> ManagementCommand:
     return parse_management_command_payload(payload)
 
 
+def _looks_like_raw_management_json(text: str) -> bool:
+    payload = _extract_first_json_object(text)
+    if not isinstance(payload, dict):
+        return False
+    keys = {
+        "action",
+        "arguments",
+        "connector_action",
+        "host",
+        "input",
+        "operation",
+        "parameters",
+        "params",
+        "target_host",
+        "tool",
+        "tool_calls",
+        "tool_name",
+        "type",
+    }
+    return any(key in payload for key in keys)
+
+
 def parse_management_command_payload(payload: dict[str, object]) -> ManagementCommand:
     if not isinstance(payload, dict) or not payload:
         return ManagementCommand(action="none")
@@ -3452,6 +3532,14 @@ def parse_management_command_payload(payload: dict[str, object]) -> ManagementCo
         password=_as_text(values.get("password"), ""),
         password_env=_as_text(values.get("password_env"), ""),
         model=_as_text(values.get("model"), ""),
+        source_login_name=_as_text(
+            values.get("source_login_name")
+            or values.get("source_login")
+            or values.get("source_agent")
+            or values.get("from_agent")
+            or values.get("copy_from"),
+            "",
+        ),
         reasoning_effort=(
             _as_text(_first_present(values, ("reasoning_effort", "thinking_effort", "effort")), "")
             if any(key in values for key in ("reasoning_effort", "thinking_effort", "effort"))
@@ -3492,6 +3580,8 @@ def _management_command_host_payload(command: ManagementCommand) -> dict[str, ob
         arguments["password_env"] = command.password_env
     if command.model:
         arguments["model"] = command.model
+    if command.source_login_name:
+        arguments["source_login_name"] = command.source_login_name
     if command.reasoning_effort is not None:
         arguments["reasoning_effort"] = command.reasoning_effort
     if command.gpu_affinity:
@@ -3550,9 +3640,11 @@ def parse_management_command_from_request_text(text: str) -> ManagementCommand:
         return ManagementCommand(action="none")
     lowered = source.lower()
     if _looks_like_create_agent_request(lowered):
+        source_login_name = _extract_clone_source_login_name(source)
         display_name = (
             _extract_named_value(source)
             or _extract_quoted_agent_name_after_new_agent(source)
+            or _extract_clone_target_name(source)
             or _extract_agent_name_after_create(source)
         )
         login_name = _extract_labeled_value(source, ("login_name", "login")) or _login_name_from_display_name(display_name)
@@ -3569,6 +3661,7 @@ def parse_management_command_from_request_text(text: str) -> ManagementCommand:
                 password=password,
                 password_env=password_env,
                 model=model,
+                source_login_name=source_login_name,
                 reasoning_effort=reasoning_effort if reasoning_effort else None,
                 instructions=instructions,
             )
@@ -3622,6 +3715,37 @@ def _extract_named_value(text: str) -> str:
         if match:
             return _clean_extracted_name(match.group(1))
     return ""
+
+
+def _extract_clone_source_login_name(text: str) -> str:
+    patterns = [
+        r"\b(?:copy|clone|duplicate)\s+(?:the\s+)?(?:agent\s+)?['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})['\"]?\s+(?:as|to|into)\b",
+        r"\b(?:copy|clone|duplicate)\s+(?:the\s+)?(?:instructions|settings|configuration|config)\s+(?:from|of)\s+(?:agent\s+)?['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})",
+        r"\b(?:from|source)\s+(?:agent\s+)?['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})['\"]?",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            display_name = _clean_agent_reference(match.group(1))
+            if display_name:
+                return _login_name_from_display_name(display_name)
+    return ""
+
+
+def _extract_clone_target_name(text: str) -> str:
+    match = re.search(
+        (
+            r"\b(?:copy|clone|duplicate)\s+(?:the\s+)?(?:agent\s+)?['\"]?"
+            r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,80}['\"]?\s+(?:as|to|into)\s+"
+            r"(?:a\s+|an\s+|new\s+)*(?:agent\s+)?(?:named\s+|called\s+)?"
+            r"['\"]?([A-Za-z0-9][A-Za-z0-9 _.-]{0,80})"
+        ),
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    return _clean_extracted_name(match.group(1))
 
 
 def _extract_agent_name_after_create(text: str) -> str:
@@ -3792,7 +3916,12 @@ def execute_management_command(
 ) -> ManagementExecutionResult:
     if command.action == "none":
         return ManagementExecutionResult(handled=False, success=True, message="")
-    requester_user_id = _optional_int(response_request.get("requested_by_user_id"))
+    requester_user_id = _optional_int(
+        response_request.get("requesting_user_id")
+        or response_request.get("authorizing_user_id")
+        or response_request.get("cause_user_id")
+        or response_request.get("requested_by_user_id")
+    )
     admin_settings = store.get_connector_admin_settings()
     if not _is_authorized_connector_admin_request(
         acting_agent=acting_agent,
@@ -3882,6 +4011,29 @@ def _execute_create_agent_command(
     if raw_display_name != display_name and login_name == _login_name_from_display_name(raw_display_name):
         login_name = _login_name_from_display_name(display_name)
     login_name = login_name or _login_name_from_display_name(display_name)
+    source_agent: ConnectorAgentRecord | None = None
+    source_login_name = command.source_login_name.strip()
+    if source_login_name:
+        source_agent = store.get_agent_by_login(source_login_name)
+        if source_agent is None:
+            return ManagementExecutionResult(
+                handled=True,
+                success=False,
+                message=f"I did not create connector agent {login_name!r}; source agent {source_login_name!r} was not found.",
+            )
+        if not _is_authorized_connector_admin_request(
+            acting_agent=acting_agent,
+            admin_settings=admin_settings,
+            requester_user_id=requester_user_id,
+        ) and not _requester_can_read_connector_agent(source_agent, requester_user_id=requester_user_id):
+            return ManagementExecutionResult(
+                handled=True,
+                success=False,
+                message=(
+                    f"I did not create connector agent {login_name!r}; the requesting user cannot read "
+                    f"source agent {source_agent.login_name!r}."
+                ),
+            )
     model = command.model.strip()
     if not login_name or not model:
         return ManagementExecutionResult(
@@ -3928,7 +4080,7 @@ def _execute_create_agent_command(
         password_env=password_env,
         model=model,
         reasoning_effort=_normalize_agent_reasoning_effort(command.reasoning_effort),
-        instructions=command.instructions,
+        instructions=command.instructions if command.instructions.strip() or source_agent is None else source_agent.instructions,
         enabled=command.enabled,
         temperature=command.temperature,
         max_context_messages=command.max_context_messages,
@@ -5336,7 +5488,7 @@ def _normalize_management_action(value: object) -> str:
             normalized = normalized[len(prefix) :]
     if normalized in {"", "none", "noop", "no_op", "ordinary", "chat"}:
         return "none"
-    if normalized in {"create", "create_agent", "add_agent", "new_agent"}:
+    if normalized in {"create", "create_agent", "add_agent", "new_agent", "copy_agent", "clone_agent", "duplicate_agent"}:
         return "create_agent"
     if normalized in {"list", "list_agent", "list_agents", "agents", "show_agents", "current_agents"}:
         return "list_agents"

@@ -228,6 +228,7 @@ def serialize_identity(identity: Identity) -> dict[str, object]:
 
 def serialize_message(message: Message) -> dict[str, object]:
     payload = serialize_dataclass(message)
+    payload.pop("hidden", None)
     identity_payload = payload.get("identity")
     link_disclosed = bool(payload.get("identity_link_disclosed"))
     if payload.get("identity_id") is not None and not link_disclosed:
@@ -314,6 +315,8 @@ def agent_response_request_from_dict(data: dict[str, object]) -> AgentResponseRe
     payload.setdefault("cause_request_id", None)
     payload.setdefault("cause_message_id", None)
     payload.setdefault("requested_by_user_id", None)
+    payload.setdefault("requesting_user_id", None)
+    payload.setdefault("cause_user_id", None)
     payload.setdefault("requested_by_client_id", None)
     payload.setdefault("response_message_id", None)
     payload.setdefault("reason", "")
@@ -390,6 +393,7 @@ def message_from_dict(data: dict[str, object]) -> Message:
     payload = dict(data)
     payload.setdefault("user_id", None)
     payload.setdefault("node_id", None)
+    payload.setdefault("hidden", False)
     payload.setdefault("identity_id", None)
     payload.setdefault("identity", None)
     payload.setdefault("identity_display_name_snapshot", "")

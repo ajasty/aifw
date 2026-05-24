@@ -48,6 +48,54 @@ class ChatSessionServiceTests(unittest.TestCase):
             self.assertEqual(history[0].role, "user")
             self.assertEqual(history[0].content_markdown, "Queue this up while the agent is busy.")
 
+    def test_clear_chat_history_hides_messages_and_resets_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")
+
+            _project, root_node = backend.workspace_service.create_project("Linux", "")
+            _, conversation = backend.workspace_service.create_conversation_with_project_defaults(
+                root_node.id,
+                title="shell",
+            )
+            agent = backend.agent_service.ensure_default_agent()
+            instances = backend.conversation_service.replace_agent_roster(
+                conversation.id,
+                ordered_agent_ids=[agent.id],
+                active_agent_id=agent.id,
+            )
+            backend.agent_instance_repository.update_openai_response_id(instances[0].id, "resp_old")
+            first = backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="user",
+                content_markdown="old question",
+                status="complete",
+            )
+            backend.message_repository.create(
+                conversation_id=conversation.id,
+                role="assistant",
+                content_markdown="old answer",
+                status="complete",
+            )
+            backend.conversation_summary_repository.create(
+                conversation_id=conversation.id,
+                summary_markdown="old compact context",
+                through_message_id=first.id,
+                created_by_agent_id=agent.id,
+                created_by_agent_name=agent.name,
+            )
+
+            result = backend.conversation_service.clear_chat_history(conversation.id)
+
+            self.assertEqual(result["hidden_message_count"], 2)
+            self.assertEqual(result["cleared_summary_count"], 1)
+            self.assertEqual(result["cleared_response_id_count"], 1)
+            self.assertEqual(backend.message_repository.list_by_conversation(conversation.id), [])
+            hidden_messages = backend.message_repository.list_by_conversation(conversation.id, include_hidden=True)
+            self.assertEqual(len(hidden_messages), 2)
+            self.assertTrue(all(message.hidden for message in hidden_messages))
+            self.assertIsNone(backend.conversation_summary_repository.get_latest(conversation.id))
+            self.assertIsNone(backend.agent_instance_repository.get(instances[0].id).openai_response_id)
+
     def test_complete_assistant_message_decodes_html_entities(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             backend = build_backend_services(Path(temp_dir) / "workspace.sqlite3")

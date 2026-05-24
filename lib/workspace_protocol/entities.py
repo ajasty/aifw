@@ -157,6 +157,8 @@ class AgentResponseRequest:
     cause_request_id: str | None = None
     cause_message_id: int | None = None
     requested_by_user_id: int | None = None
+    requesting_user_id: int | None = None
+    cause_user_id: int | None = None
     requested_by_client_id: str | None = None
     response_message_id: int | None = None
     reason: str = ""
@@ -253,6 +255,7 @@ class Message:
     role: MessageRole
     content_markdown: str
     node_id: NodeId | None = None
+    hidden: bool = False
     user_id: int | None = None
     identity_id: int | None = None
     identity: dict[str, Any] | None = None

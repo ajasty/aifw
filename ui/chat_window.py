@@ -196,6 +196,16 @@ class ChatWindow(QMainWindow):
         )
         self._export_button.clicked.connect(self._export_transcript)
 
+        trash_icon = self.style().standardIcon(
+            getattr(QStyle.StandardPixmap, "SP_TrashIcon", QStyle.StandardPixmap.SP_DialogDiscardButton)
+        )
+        self._clear_history_button = self._create_icon_button(
+            icon=trash_icon,
+            fallback_text="Clear",
+            tooltip="Clear visible chat history",
+        )
+        self._clear_history_button.clicked.connect(self._clear_chat_history)
+
         self._settings_button = self._create_icon_button(text="Aa", tooltip="Rename conversation")
         self._settings_button.clicked.connect(self._open_conversation_settings)
         self._update_tool_output_button()
@@ -218,6 +228,7 @@ class ChatWindow(QMainWindow):
         header_right.addWidget(self._tool_output_button)
         header_right.addWidget(self._summary_button)
         header_right.addWidget(self._export_button)
+        header_right.addWidget(self._clear_history_button)
         header_right.addWidget(self._settings_button)
         header_right.addWidget(self._status_label)
 
@@ -518,6 +529,7 @@ class ChatWindow(QMainWindow):
             f"Agent: {effective.active_agent_name or 'None'}"
         )
         self._update_summary_button(snapshot)
+        self._update_clear_history_button(snapshot)
         if not self._has_active_response():
             self._set_status("Idle")
         self._update_composer_actions()
@@ -626,6 +638,39 @@ class ChatWindow(QMainWindow):
         content = self._services.conversation_service.export_transcript_markdown(self._conversation_id)
         Path(filename).write_text(content, encoding="utf-8")
         self._set_status("Transcript exported")
+
+    def _clear_chat_history(self) -> None:
+        snapshot = self._latest_snapshot
+        if snapshot is None or self._has_active_response():
+            return
+        if not bool(getattr(snapshot, "can_moderate", False)):
+            QMessageBox.warning(self, "Unable to Clear History", "You do not have permission to clear this conversation.")
+            return
+        visible_count = len(getattr(snapshot, "messages", []) or [])
+        if visible_count <= 0:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Clear Chat History",
+            (
+                "Hide all current chat entries in this conversation? "
+                "The rows stay in the database for debugging, but the visible transcript and model context are cleared."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self._services.chat_session_service.clear_history(self._conversation_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Unable to Clear History", str(exc))
+            return
+        self._known_message_versions.clear()
+        self._pending_messages.clear()
+        self.refresh_from_database(force_full=True)
+        hidden_count = int(result.get("hidden_message_count") or 0)
+        self._set_status(f"Cleared {hidden_count} message{'s' if hidden_count != 1 else ''}")
 
     def _toggle_tool_messages(self, checked: bool) -> None:
         self._show_tool_messages = bool(checked)
@@ -1623,6 +1668,23 @@ class ChatWindow(QMainWindow):
         self._request_button.setEnabled(not busy and can_request_without_text)
         self._stop_button.setEnabled(self._active_stream_id is not None)
         self._update_summary_button(self._latest_snapshot)
+        self._update_clear_history_button(self._latest_snapshot)
+
+    def _update_clear_history_button(self, snapshot: "ConversationSnapshot | None") -> None:
+        can_moderate = bool(getattr(snapshot, "can_moderate", False)) if snapshot is not None else False
+        has_messages = bool(getattr(snapshot, "messages", []) or []) if snapshot is not None else False
+        busy = self._has_active_response()
+        self._clear_history_button.setEnabled(can_moderate and has_messages and not busy)
+        if busy:
+            tooltip = "Stop the active response before clearing chat history"
+        elif not can_moderate:
+            tooltip = "Clearing chat history requires moderator access"
+        elif not has_messages:
+            tooltip = "No visible chat history to clear"
+        else:
+            tooltip = "Clear visible chat history"
+        self._clear_history_button.setToolTip(tooltip)
+        self._clear_history_button.setAccessibleName(tooltip)
 
 
 def _coerce_float(value: object) -> float | None:

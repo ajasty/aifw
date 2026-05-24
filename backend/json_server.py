@@ -1696,7 +1696,7 @@ class WorkspaceJSONServer:
                     for registration in self._list_agent_registrations_for_snapshot(conversation_id)
                 ]
                 snapshot["agent_response_requests"] = [
-                    serialize_agent_response_request(response_request)
+                    self._serialize_agent_response_request(response_request)
                     for response_request in self.backend.agent_response_request_repository.list_by_conversation(
                         conversation_id,
                         statuses={"pending", "accepted"},
@@ -1824,6 +1824,8 @@ class WorkspaceJSONServer:
                 return self._chat_send(client_id, params)
             if method == "chat.append_message":
                 return self._chat_append_message(client_id, params)
+            if method == "chat.clear_history":
+                return self._chat_clear_history(client_id, params)
             if method == "chat.respond_as_agent":
                 return self._chat_respond_as_agent(client_id, params)
             if method == "chat.summarize_agent":
@@ -3586,10 +3588,10 @@ class WorkspaceJSONServer:
             {
                 "conversation_id": conversation_id,
                 "node_id": conversation.tree_node_id,
-                "response_request": serialize_agent_response_request(request),
+                "response_request": self._serialize_agent_response_request(request),
             },
         )
-        return {"response_request": serialize_agent_response_request(request)}
+        return {"response_request": self._serialize_agent_response_request(request)}
 
     def _agent_response_request_accept(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         response_request = self._require_agent_response_request(params)
@@ -3612,7 +3614,7 @@ class WorkspaceJSONServer:
             )
         else:
             raise PermissionError(f"Response request {response_request.id} cannot be accepted from {response_request.status}.")
-        return {"response_request": serialize_agent_response_request(accepted)}
+        return {"response_request": self._serialize_agent_response_request(accepted)}
 
     def _agent_response_request_decline(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         response_request = self._require_agent_response_request(params)
@@ -3627,7 +3629,7 @@ class WorkspaceJSONServer:
             )
         else:
             raise PermissionError(f"Response request {response_request.id} cannot be declined from {response_request.status}.")
-        return {"response_request": serialize_agent_response_request(declined)}
+        return {"response_request": self._serialize_agent_response_request(declined)}
 
     def _agent_speaking_permission_set(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         conversation_id = _require_int(params, "conversation_id")
@@ -3687,7 +3689,7 @@ class WorkspaceJSONServer:
             "can_speak": granted,
             "squelch": squelch,
             "accepted_response_requests": [
-                serialize_agent_response_request(response_request)
+                self._serialize_agent_response_request(response_request)
                 for response_request in accepted_requests
             ],
         }
@@ -3760,7 +3762,7 @@ class WorkspaceJSONServer:
         return {
             **payload,
             "accepted_response_requests": [
-                serialize_agent_response_request(response_request)
+                self._serialize_agent_response_request(response_request)
                 for response_request in accepted_requests
             ],
         }
@@ -3832,7 +3834,7 @@ class WorkspaceJSONServer:
             for response_request in requests
             if self._response_request_visible_to_session(response_request, session)
         ]
-        return {"response_requests": [serialize_agent_response_request(item) for item in requests]}
+        return {"response_requests": [self._serialize_agent_response_request(item) for item in requests]}
 
     def _agent_raise_hand(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         registration = self._require_agent_registration(client_id)
@@ -3872,7 +3874,7 @@ class WorkspaceJSONServer:
         payload = {
             "conversation_id": conversation_id,
             "node_id": conversation.tree_node_id,
-            "response_request": serialize_agent_response_request(request),
+            "response_request": self._serialize_agent_response_request(request),
         }
         if status == "accepted":
             self._cancel_pending_raise_hands_for_agent(
@@ -3901,7 +3903,7 @@ class WorkspaceJSONServer:
                 "target_user_id": request.target_user_id,
             },
         )
-        return {"response_request": serialize_agent_response_request(request)}
+        return {"response_request": self._serialize_agent_response_request(request)}
 
     def _agent_response_submit(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
         self._require_agent_registration(client_id)
@@ -3948,7 +3950,7 @@ class WorkspaceJSONServer:
                 "private": True,
                 "target_user_id": response_request.requested_by_user_id,
                 "agent_user_id": user.id,
-                "response_request": serialize_agent_response_request(completed),
+                "response_request": self._serialize_agent_response_request(completed),
                 "message": private_message,
             }
             delivered_to: set[str] = set()
@@ -3970,7 +3972,7 @@ class WorkspaceJSONServer:
             )
             return {
                 "private": True,
-                "response_request": serialize_agent_response_request(completed),
+                "response_request": self._serialize_agent_response_request(completed),
                 "message": private_message,
             }
         structured = {
@@ -4017,7 +4019,7 @@ class WorkspaceJSONServer:
             {
                 "conversation_id": response_request.conversation_id,
                 "node_id": conversation.tree_node_id,
-                "response_request": serialize_agent_response_request(completed),
+                "response_request": self._serialize_agent_response_request(completed),
                 "message": serialize_message(message),
             },
         )
@@ -4035,7 +4037,7 @@ class WorkspaceJSONServer:
             cause_request_id=response_request.id,
         )
         return {
-            "response_request": serialize_agent_response_request(completed),
+            "response_request": self._serialize_agent_response_request(completed),
             "message": serialize_message(message),
         }
 
@@ -4931,6 +4933,27 @@ class WorkspaceJSONServer:
             host_payload_json=host_payload_json,
         )
 
+    def _serialize_agent_response_request(
+        self,
+        response_request: AgentResponseRequest,
+        *,
+        include_host_payload: bool = False,
+    ) -> dict[str, object]:
+        payload = serialize_agent_response_request(response_request, include_host_payload=include_host_payload)
+        cause_user_id = self._agent_response_request_cause_user_id(response_request)
+        requesting_user_id = cause_user_id if cause_user_id is not None else response_request.requested_by_user_id
+        payload["requesting_user_id"] = requesting_user_id
+        payload["cause_user_id"] = cause_user_id
+        return payload
+
+    def _agent_response_request_cause_user_id(self, response_request: AgentResponseRequest) -> int | None:
+        if response_request.cause_message_id is None:
+            return None
+        message = self.backend.message_repository.get(response_request.cause_message_id)
+        if message is None:
+            return None
+        return _optional_int(getattr(message, "user_id", None))
+
     def _broadcast_agent_response_request_update(
         self,
         response_request: AgentResponseRequest,
@@ -4941,7 +4964,7 @@ class WorkspaceJSONServer:
         payload = {
             "conversation_id": response_request.conversation_id,
             "node_id": conversation.tree_node_id if conversation is not None else None,
-            "response_request": serialize_agent_response_request(response_request),
+            "response_request": self._serialize_agent_response_request(response_request),
         }
         self.broadcast_event("agent.response_request.updated", payload)
         self.broadcast_event(
@@ -4963,7 +4986,7 @@ class WorkspaceJSONServer:
         payload = {
             "conversation_id": request.conversation_id,
             "node_id": conversation.tree_node_id,
-            "response_request": serialize_agent_response_request(request, include_host_payload=True),
+            "response_request": self._serialize_agent_response_request(request, include_host_payload=True),
         }
         sent_client_ids: list[str] = []
         for registration in self._list_agent_registrations():
@@ -5275,6 +5298,22 @@ class WorkspaceJSONServer:
             "user_message": serialize_message(user_message),
         }
 
+    def _chat_clear_history(self, client_id: str, params: dict[str, object]) -> dict[str, object]:
+        conversation_id = _require_int(params, "conversation_id")
+        self._require_session_can_moderate_conversation(client_id, conversation_id)
+        result = self.backend.conversation_service.clear_chat_history(conversation_id)
+        conversation = self.backend.conversation_service.get_conversation(conversation_id)
+        node_id = conversation.tree_node_id if conversation is not None else None
+        payload: dict[str, object] = {
+            "reason": "chat_history_cleared",
+            "conversation_id": conversation_id,
+            **result,
+        }
+        if node_id is not None:
+            payload["node_id"] = node_id
+        self.broadcast_event("conversation.changed", payload)
+        return result
+
     def _chat_invite_agent(self, client_id: str, conversation_id: int, target: str) -> dict[str, object]:
         self._require_session_can_access_conversation(client_id, conversation_id)
         conversation = self.backend.conversation_service.get_conversation(conversation_id)
@@ -5437,7 +5476,7 @@ class WorkspaceJSONServer:
                 "target_user_id": target_user.id,
                 "target_login_name": target_user.login_name,
                 "target_display_name": target_user.display_name or registration.display_name or registration.login_name,
-                "response_request": serialize_agent_response_request(request),
+                "response_request": self._serialize_agent_response_request(request),
                 "message": outgoing_message,
                 "status_message": f"Sent privately to {target_user.display_name or target_user.login_name}.",
             }
@@ -7858,7 +7897,7 @@ class WorkspaceJSONServer:
         payload = {
             "conversation_id": request.conversation_id,
             "node_id": conversation.tree_node_id,
-            "response_request": serialize_agent_response_request(request),
+            "response_request": self._serialize_agent_response_request(request),
         }
         self.broadcast_event("agent.response_request.created", payload)
         self.broadcast_event(
@@ -8449,7 +8488,7 @@ class WorkspaceJSONServer:
         self.broadcast_event("conversation.changed", event_payload)
         return {
             "private": True,
-            "response_request": serialize_agent_response_request(completed),
+            "response_request": self._serialize_agent_response_request(completed),
             "summary": serialize_dataclass(summary),
         }
 

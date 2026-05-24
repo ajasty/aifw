@@ -155,6 +155,30 @@ class ConversationSummaryRepository:
             raise LookupError(f"Conversation summary {summary_id} was not found after update")
         return self._row_to_summary(row)
 
+    def clear_for_conversation(self, conversation_id: int) -> int:
+        timestamp = utc_now()
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE conversation_summaries
+                SET summary_markdown = '',
+                    manual_append_markdown = '',
+                    through_message_id = 0,
+                    status = 'error',
+                    error_text = 'Hidden by chat history clear',
+                    updated_at = ?
+                WHERE conversation_id = ?
+                  AND (
+                    status = 'complete'
+                    OR COALESCE(summary_markdown, '') != ''
+                    OR COALESCE(manual_append_markdown, '') != ''
+                    OR through_message_id != 0
+                  )
+                """,
+                (timestamp, conversation_id),
+            )
+        return int(cursor.rowcount or 0)
+
     def get_state_summary(self, conversation_id: int) -> tuple[int, str, int, int]:
         with self._database.connection() as conn:
             row = conn.execute(

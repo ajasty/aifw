@@ -12,6 +12,7 @@ from executors.agent_connector import (
     AgentConnectorConfig,
     AgentConnectorStore,
     AgentWorker,
+    CONNECTOR_MANAGEMENT_NOOP_TEXT,
     ConnectorAdminSettings,
     ConnectorAgentRecord,
     ConnectorAgentSeed,
@@ -1174,6 +1175,9 @@ agents:
             self.assertIn("create_agent", fake_ollama.tool_names)
             self.assertIn("verify_agent", fake_ollama.tool_names)
             self.assertIn("calling the appropriate management tool", fake_ollama.messages[0][-1]["content"])
+            self.assertIn("Use this requesting_user_id", fake_ollama.messages[0][0]["content"])
+            self.assertIn("Do not emit raw get_credentials JSON", fake_ollama.messages[0][0]["content"])
+            self.assertIn("admin: create a new agent named Research using gpt-oss:120b", fake_ollama.messages[0][-1]["content"])
             self.assertIsNotNone(natural)
             self.assertIsNotNone(structured)
             assert natural is not None
@@ -1186,6 +1190,162 @@ agents:
             )
             self.assertEqual(trace_events[0]["tool_name"], "verify_agent")
             self.assertEqual(trace_events[2]["tool_name"], "agent_connector.verify_agent")
+
+    def test_worker_executes_raw_supported_management_json_from_model(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                return json.dumps(
+                    {
+                        "host": "agent_connector",
+                        "tool": "verify_agent",
+                        "arguments": {"login_name": "helper"},
+                    }
+                )
+
+        class Runtime:
+            def __init__(self, store: AgentConnectorStore) -> None:
+                self.store = store
+                self.commands: list[ManagementCommand] = []
+
+            def execute_management_command(
+                self,
+                *,
+                acting_agent: ConnectorAgentRecord,
+                response_request: dict[str, object],
+                command: ManagementCommand,
+            ):
+                self.commands.append(command)
+                return execute_management_command(
+                    self.store,
+                    acting_agent=acting_agent,
+                    response_request=response_request,
+                    command=command,
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "agents.db")
+            store.initialize()
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="adminbot",
+                        display_name="Admin Bot",
+                        model="llama3.1:8b",
+                        connector_admin=True,
+                    ),
+                    ConnectorAgentSeed(
+                        login_name="helper",
+                        display_name="Helper",
+                        model="llama3.1:8b",
+                        owner_user_ids=(99,),
+                    ),
+                ]
+            )
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            admin_agent = store.get_agent_by_login("adminbot")
+            assert admin_agent is not None
+            runtime = Runtime(store)
+            worker = AgentWorker(
+                agent=admin_agent,
+                config=AgentConnectorConfig(),
+                ollama=FakeOllama(),
+                stop_event=threading.Event(),
+                manager=runtime,
+            )
+
+            result = worker._maybe_handle_management_request(
+                snapshot={
+                    "messages": [
+                        {
+                            "id": 1,
+                            "role": "user",
+                            "user_id": 99,
+                            "content_markdown": "admin: verify agent helper",
+                        }
+                    ]
+                },
+                event_payload={},
+                response_request={"requested_by_user_id": 99, "cause_message_id": 1},
+            )
+
+            self.assertEqual([command.action for command in runtime.commands], ["verify_agent"])
+            assert result is not None
+            self.assertIn("Connector agent verified", result)
+            self.assertNotIn('"host"', result)
+
+    def test_worker_suppresses_raw_unsupported_management_json_from_model(self) -> None:
+        class FakeOllama:
+            def chat(self, **_kwargs: object) -> str:
+                return json.dumps(
+                    {
+                        "host": "agent_connector",
+                        "tool": "get_credentials",
+                        "arguments": {"user_id": 99, "credentials": ["agent-admin"]},
+                    }
+                )
+
+        class Runtime:
+            def __init__(self, store: AgentConnectorStore) -> None:
+                self.store = store
+                self.commands: list[ManagementCommand] = []
+
+            def execute_management_command(
+                self,
+                *,
+                acting_agent: ConnectorAgentRecord,
+                response_request: dict[str, object],
+                command: ManagementCommand,
+            ):
+                del acting_agent, response_request
+                self.commands.append(command)
+                raise AssertionError("unsupported raw JSON should not run a management command")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = AgentConnectorStore(Path(temp_dir) / "agents.db")
+            store.initialize()
+            store.upsert_agents(
+                [
+                    ConnectorAgentSeed(
+                        login_name="adminbot",
+                        display_name="Admin Bot",
+                        model="llama3.1:8b",
+                        connector_admin=True,
+                    ),
+                ]
+            )
+            store.set_connector_admin_settings(
+                ConnectorAdminSettings(admin_agent_login="adminbot", admin_user_ids=(99,))
+            )
+            admin_agent = store.get_agent_by_login("adminbot")
+            assert admin_agent is not None
+            runtime = Runtime(store)
+            worker = AgentWorker(
+                agent=admin_agent,
+                config=AgentConnectorConfig(),
+                ollama=FakeOllama(),
+                stop_event=threading.Event(),
+                manager=runtime,
+            )
+
+            result = worker._maybe_handle_management_request(
+                snapshot={
+                    "messages": [
+                        {
+                            "id": 1,
+                            "role": "user",
+                            "user_id": 99,
+                            "content_markdown": "admin: create a new agent named Research using gpt20",
+                        }
+                    ]
+                },
+                event_payload={},
+                response_request={"requested_by_user_id": 99, "cause_message_id": 1},
+            )
+
+            self.assertEqual(runtime.commands, [])
+            self.assertEqual(result, CONNECTOR_MANAGEMENT_NOOP_TEXT)
 
     def test_worker_executes_authorized_list_agents_without_model_roundtrip(self) -> None:
         class ExplodingOllama:
@@ -1398,6 +1558,10 @@ agents:
             'new agent, "lyrics", model qwen3:1.7b, instructions '
             '"You are an agent tasked to search and display lyrics for the provided song titles."'
         )
+        cloned = parse_management_command_from_request_text(
+            "copy linux-dev as a new agent named qwob with the same instructions but model=qwen36 "
+            "and reasoning effort = high"
+        )
 
         self.assertEqual(create.action, "create_agent")
         self.assertEqual(create.login_name, "research")
@@ -1439,6 +1603,12 @@ agents:
             quoted_new_agent.instructions,
             "You are an agent tasked to search and display lyrics for the provided song titles.",
         )
+        self.assertEqual(cloned.action, "create_agent")
+        self.assertEqual(cloned.source_login_name, "linux-dev")
+        self.assertEqual(cloned.login_name, "qwob")
+        self.assertEqual(cloned.display_name, "qwob")
+        self.assertEqual(cloned.model, "qwen36")
+        self.assertEqual(cloned.reasoning_effort, "high")
 
     def test_management_request_text_keeps_context_for_create_followup(self) -> None:
         snapshot = {
@@ -1569,6 +1739,19 @@ agents:
                 response_request={"requested_by_user_id": 42},
                 command=ManagementCommand(action="create_agent", login_name="blocked2", model="llama3.1:8b"),
             )
+            cloned = execute_management_command(
+                store,
+                acting_agent=admin_agent,
+                response_request={"requested_by_user_id": 1, "requesting_user_id": 99},
+                command=ManagementCommand(
+                    action="create_agent",
+                    login_name="qwob",
+                    display_name="qwob",
+                    source_login_name="helper",
+                    model="qwen36",
+                    reasoning_effort="high",
+                ),
+            )
             denied_owner_update = execute_management_command(
                 store,
                 acting_agent=helper_agent,
@@ -1654,6 +1837,14 @@ agents:
 
             self.assertFalse(denied_create.success)
             self.assertFalse(denied_unprivileged_admin_agent.success)
+            self.assertTrue(cloned.success)
+            cloned_agent = store.get_agent_by_login("qwob")
+            self.assertIsNotNone(cloned_agent)
+            assert cloned_agent is not None
+            self.assertEqual(cloned_agent.owner_user_ids, (99,))
+            self.assertEqual(cloned_agent.instructions, "Old instructions.")
+            self.assertEqual(cloned_agent.model, "qwen36")
+            self.assertEqual(cloned_agent.reasoning_effort, "high")
             self.assertFalse(denied_owner_update.success)
             self.assertFalse(denied_owner_flag_update.success)
             self.assertTrue(admin_update.success)

@@ -127,7 +127,7 @@ Two wire transports are available on the same backend port:
 Shared basics:
 
 - Encoding: UTF-8 JSON
-- Current protocol version: `24`
+- Current protocol version: `26`
 - Default bind: `127.0.0.1:8765`
 - Request/response correlation: client-generated `id`
 - The request, response, and event JSON envelopes are the same on both
@@ -146,7 +146,7 @@ HTTP endpoints:
 
 WebSocket endpoint:
 
-- `ws://127.0.0.1:8765/ws?protocol_version=24`
+- `ws://127.0.0.1:8765/ws?protocol_version=26`
 - after the initial `server.ready` event, send request envelopes as text frames
 - responses and async events are returned as text frames
 
@@ -176,13 +176,13 @@ HTTP mode opens a client session first:
 Request:
 
 ```json
-{"protocol_version":22}
+{"protocol_version":26}
 ```
 
 Successful result:
 
 ```json
-{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":22}}
+{"ok":true,"result":{"client_id":"<server-generated-id>","protocol_version":26}}
 ```
 
 After session creation, the first event returned from `/events` is:
@@ -193,7 +193,7 @@ After session creation, the first event returned from `/events` is:
   "event": "server.ready",
   "data": {
     "client_id": "<server-generated-id>",
-    "protocol_version": 24,
+    "protocol_version": 26,
     "authenticated": false,
     "guest": false,
     "auth_required": true,
@@ -214,11 +214,11 @@ Clients should close the session with `POST /session/close` when they are done,
 although the backend will also reap idle sessions automatically.
 
 WebSocket mode does not require a separate `session.open` request. Connecting to
-`/ws?protocol_version=24` implicitly creates a client session, and the first text
+`/ws?protocol_version=26` implicitly creates a client session, and the first text
 frame sent by the server is still:
 
 ```json
-{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":22}}
+{"type":"event","event":"server.ready","data":{"client_id":"<server-generated-id>","protocol_version":26}}
 ```
 
 Important behavior:
@@ -261,13 +261,13 @@ Dial-in workspace connectors use the same transports, envelopes, authentication
 flow, and `WORKSPACE_PROTOCOL_VERSION` as normal backend clients. There is no
 separate connector-only protocol version.
 
-Current connector protocol version: `24`
+Current connector protocol version: `26`
 
 Connector startup flow:
 
-1. Open a session with `{"protocol_version": 24}` or connect to
-   `/ws?protocol_version=24`.
-2. Authenticate with `auth.login`, also carrying `"protocol_version": 24`.
+1. Open a session with `{"protocol_version": 26}` or connect to
+   `/ws?protocol_version=26`.
+2. Authenticate with `auth.login`, also carrying `"protocol_version": 26`.
 3. Register the connector with `connector.register`.
 4. Receive backend-routed `connector.request` events on the same session.
 5. Answer each routed request with `connector.reply`.
@@ -908,6 +908,8 @@ Durable request for a role-agent account to answer in a conversation.
   "cause_request_id": null,
   "cause_message_id": 240,
   "requested_by_user_id": 1,
+  "requesting_user_id": 1,
+  "cause_user_id": 1,
   "requested_by_client_id": "client-id",
   "response_message_id": null,
   "reason": "Please answer.",
@@ -919,6 +921,14 @@ Durable request for a role-agent account to answer in a conversation.
 `request_kind` is one of `direct`, `raise_hand`, `default_invite`, or `system`.
 `status` is one of `pending`, `accepted`, `declined`, `completed`, `expired`, or
 `cancelled`.
+
+`requested_by_user_id` is the immediate backend user that created or accepted the
+request. `requesting_user_id` is the user id an agent should use when validating
+the authority behind the request. For ordinary direct requests it usually matches
+`requested_by_user_id`; for response requests caused by a message, it is derived
+from the author of `cause_message_id` when available. `cause_user_id` is that
+derived message author id, or `null` when the request was not caused by a
+message.
 
 ### `Message`
 
@@ -1287,14 +1297,14 @@ Returns the current authentication state for the client session.
 Params:
 
 ```json
-{"protocol_version":24}
+{"protocol_version":26}
 ```
 
 Result:
 
 ```json
 {
-  "protocol_version": 24,
+  "protocol_version": 26,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -1333,7 +1343,7 @@ Params:
 
 ```json
 {
-  "protocol_version": 24,
+  "protocol_version": 26,
   "login_name": "builder",
   "password": "secret"
 }
@@ -1343,7 +1353,7 @@ Result:
 
 ```json
 {
-  "protocol_version": 24,
+  "protocol_version": 26,
   "authenticated": true,
   "guest": false,
   "auth_required": true,
@@ -4072,6 +4082,40 @@ Broadcasts:
 - `conversation.changed` with `reason = "summary_updated"` and
   `source = "manual_append"`
 
+### `chat.clear_history`
+
+Debug/maintenance action that hides all currently visible message rows for a
+conversation instead of deleting them. Hidden rows remain in the database with
+`messages.hidden = 1`, but ordinary snapshots and prompt construction omit them.
+The backend also clears stored remote response ids for the conversation's agent
+instances and disables stored conversation summaries so future turns do not
+continue prior hidden context.
+
+The caller must be able to moderate the conversation.
+
+Params:
+
+```json
+{
+  "conversation_id": 100
+}
+```
+
+Result:
+
+```json
+{
+  "conversation_id": 100,
+  "hidden_message_count": 12,
+  "cleared_summary_count": 1,
+  "cleared_response_id_count": 1
+}
+```
+
+Broadcasts:
+
+- `conversation.changed` with `reason = "chat_history_cleared"`
+
 ### `chat.stop`
 
 Params:
@@ -4266,12 +4310,12 @@ Failure semantics:
 
 Returned once when a client session starts. In HTTP mode that means after
 `POST /session/open`; in WebSocket mode it is the first text frame sent by the
-server after connecting to `/ws?protocol_version=24`.
+server after connecting to `/ws?protocol_version=26`.
 
 Data:
 
 ```json
-{"client_id":"server-generated-id","protocol_version":22}
+{"client_id":"server-generated-id","protocol_version":26}
 ```
 
 ### `connector.request`
@@ -4988,7 +5032,7 @@ contract.
 
 HTTP:
 
-1. `POST /session/open` with `{"protocol_version":22}`
+1. `POST /session/open` with `{"protocol_version":26}`
 2. start polling `/events`
 3. wait for or ignore `server.ready`
 4. call `settings.get`
@@ -4997,7 +5041,7 @@ HTTP:
 
 WebSocket:
 
-1. connect `ws://127.0.0.1:8765/ws?protocol_version=24`
+1. connect `ws://127.0.0.1:8765/ws?protocol_version=26`
 2. wait for `server.ready`
 3. send `settings.get`
 4. send `workspace.load`

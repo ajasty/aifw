@@ -585,6 +585,14 @@ class RemoteChatSessionService:
             payload["agent_id"] = agent_id
         return dict(self._connection.request("chat.generate_summary", payload))
 
+    def clear_history(self, conversation_id: int) -> dict[str, object]:
+        return dict(
+            self._connection.request(
+                "chat.clear_history",
+                {"conversation_id": conversation_id},
+            )
+        )
+
     def update_conversation_summary_append(
         self,
         conversation_id: int,

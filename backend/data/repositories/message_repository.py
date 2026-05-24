@@ -63,14 +63,16 @@ class MessageRepository:
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
         return self._row_to_message(row)
 
-    def list_by_conversation(self, conversation_id: int) -> list[Message]:
+    def list_by_conversation(self, conversation_id: int, *, include_hidden: bool = False) -> list[Message]:
         node_id = self._node_id_for_conversation(conversation_id)
+        hidden_clause = "" if include_hidden else "AND COALESCE(hidden, 0) = 0"
         with self._database.connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM messages
-                WHERE node_id = ?
-                   OR (node_id IS NULL AND conversation_id = ?)
+                WHERE (node_id = ?
+                   OR (node_id IS NULL AND conversation_id = ?))
+                  {hidden_clause}
                 ORDER BY created_at ASC, id ASC
                 """,
                 (node_id, conversation_id),
@@ -82,12 +84,28 @@ class MessageRepository:
             rows = conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE role = 'assistant' AND created_at >= ?
+                WHERE role = 'assistant' AND created_at >= ? AND COALESCE(hidden, 0) = 0
                 ORDER BY created_at ASC, id ASC
                 """,
                 (created_at,),
             ).fetchall()
         return [self._row_to_message(row) for row in rows]
+
+    def hide_by_conversation(self, conversation_id: int) -> int:
+        timestamp = utc_now()
+        node_id = self._node_id_for_conversation(conversation_id)
+        with self._database.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE messages
+                SET hidden = 1, updated_at = ?
+                WHERE (node_id = ?
+                   OR (node_id IS NULL AND conversation_id = ?))
+                  AND COALESCE(hidden, 0) = 0
+                """,
+                (timestamp, node_id, conversation_id),
+            )
+        return int(cursor.rowcount or 0)
 
     def get(self, message_id: int) -> Message | None:
         with self._database.connection() as conn:
@@ -175,8 +193,9 @@ class MessageRepository:
                     COALESCE(MAX(updated_at), '') AS max_updated_at,
                     COALESCE(MAX(id), 0) AS max_id
                 FROM messages
-                WHERE node_id = ?
-                   OR (node_id IS NULL AND conversation_id = ?)
+                WHERE (node_id = ?
+                   OR (node_id IS NULL AND conversation_id = ?))
+                  AND COALESCE(hidden, 0) = 0
                 """,
                 (node_id, conversation_id),
             ).fetchone()
@@ -197,6 +216,7 @@ class MessageRepository:
             node_id=int(row["node_id"]) if _row_get(row, "node_id") is not None else None,
             role=str(row["role"]),
             content_markdown=str(row["content_markdown"] or ""),
+            hidden=bool(_row_get(row, "hidden") or False),
             user_id=int(row["user_id"]) if row["user_id"] is not None else None,
             identity_id=int(row["identity_id"]) if _row_get(row, "identity_id") is not None else None,
             identity=_identity_payload_from_message_row(row),

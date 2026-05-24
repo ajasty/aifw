@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS messages (
     node_id INTEGER NULL,
     role TEXT NOT NULL CHECK(role IN ('system', 'user', 'agent', 'assistant', 'tool')),
     content_markdown TEXT NOT NULL DEFAULT '',
+    hidden INTEGER NOT NULL DEFAULT 0,
     user_id INTEGER NULL,
     identity_id INTEGER NULL,
     identity_display_name_snapshot TEXT NOT NULL DEFAULT '',
@@ -703,6 +704,7 @@ MYSQL_SCHEMA_STATEMENTS = [
         node_id BIGINT NULL,
         role VARCHAR(32) NOT NULL,
         content_markdown LONGTEXT NULL,
+        hidden TINYINT(1) NOT NULL DEFAULT 0,
         user_id BIGINT NULL,
         identity_id BIGINT NULL,
         identity_display_name_snapshot VARCHAR(255) NOT NULL DEFAULT '',
@@ -1021,6 +1023,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_sqlite_column(conn, "messages", "identity_public_id_snapshot", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "messages", "identity_kind_snapshot", "TEXT NOT NULL DEFAULT ''")
         _ensure_sqlite_column(conn, "messages", "identity_link_disclosed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_sqlite_column(conn, "messages", "hidden", "INTEGER NOT NULL DEFAULT 0")
         _ensure_sqlite_column(conn, "messages", "node_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_instance_id", "INTEGER NULL")
         _ensure_sqlite_column(conn, "messages", "agent_name_snapshot", "TEXT NULL")
@@ -1125,6 +1128,7 @@ def migrate_schema(conn: object, *, backend: str) -> None:
         _ensure_mysql_column(conn, "messages", "identity_public_id_snapshot", "VARCHAR(96) NOT NULL DEFAULT ''")
         _ensure_mysql_column(conn, "messages", "identity_kind_snapshot", "VARCHAR(32) NOT NULL DEFAULT ''")
         _ensure_mysql_column(conn, "messages", "identity_link_disclosed", "TINYINT(1) NOT NULL DEFAULT 0")
+        _ensure_mysql_column(conn, "messages", "hidden", "TINYINT(1) NOT NULL DEFAULT 0")
         _ensure_mysql_column(conn, "messages", "node_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_instance_id", "BIGINT NULL")
         _ensure_mysql_column(conn, "messages", "agent_name_snapshot", "VARCHAR(255) NULL")
