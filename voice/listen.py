@@ -19,7 +19,11 @@ import numpy as np
 import sounddevice as sd
 import queue
 import threading
+import os
 from vosk import KaldiRecognizer, Model
+import onnxruntime as ort
+from vosk import KaldiRecognizer, Model
+import onnxruntime as ort
 
 from .common import (
     SAMPLE_RATE_IN,
@@ -71,37 +75,80 @@ def main() -> None:
     # Only instantiate webrtcvad if it was successfully imported.
     vad = webrtcvad.Vad(3) if VAD_ENABLED else None  # Aggressive detection
     def audio_capture() -> None:
+        """Capture audio from the microphone, apply VAD, and enqueue speech.
+
+        The original implementation enqueued *any* frame that VAD marked as
+        speech.  In practice, ``webrtcvad.is_speech`` can return ``True`` for
+        very short noise bursts, causing the recognizer to receive a lot of
+        isolated silence frames.  Those fragments often get turned into the
+        word "the" by Vosk because the neural net tries to fill the gap.
+
+        To mitigate this we:
+        * Require *N* consecutive speech frames before starting to enqueue.
+        * After speech has started, keep enqueuing until we see *M*
+          consecutive non‑speech frames (a hang‑over period).
+        * Discard any isolated speech frames that do not meet the criteria.
+        * Keep the previous fallback RMS VAD logic for environments where
+          ``webrtcvad`` is unavailable.
+        """
+
+        # Tune these numbers based on the expected frame size (128 samples ≈ 2.7 ms).
+        MIN_CONSECUTIVE_SPEECH = 2   # ~5 ms of confirmed speech before we trust it
+        MAX_CONSECUTIVE_SILENCE = 4  # ~10 ms of silence tolerated after speech
+
+        speech_counter = 0
+        silence_counter = 0
+        speech_active = False
+
         def callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            nonlocal speech_counter, silence_counter, speech_active
             if status:
                 logging.error("Audio status %s", status)
             # ``indata`` contains 48 kHz samples from the hardware.
-            # If the stream is float, convert to int16.
             if indata.dtype.kind in {"f", "d"}:
                 samp = (indata * 32767).astype(np.int16)
             else:
                 samp = indata
             raw_bytes = samp.tobytes()
-            # Voice‑activity detection – only push when speech is detected.
+
+            # Voice‑activity detection – decide if this short chunk contains speech.
             if VAD_ENABLED:
                 is_speech = webrtcvad.is_speech(raw_bytes, SAMPLE_RATE_IN)
             else:
-                # Basic RMS check: very lightweight fallback
                 audio = np.frombuffer(raw_bytes, dtype=np.int16)
                 rms = np.sqrt(np.mean(audio.astype(np.float32) ** 2))
-                is_speech = rms > 300  # same threshold as earlier
-            if not is_speech:
-                return
-            # Down‑sample to 16 kHz by taking every third sample.
-            downsampled_bytes = samp[::3].tobytes()
-            # Drop the oldest samples if the queue is too large.
-            if audio_queue.qsize() >= MAX_QUEUE_SIZE:
-                logging.warning("queue exceeded %d – dropping incoming audio", MAX_QUEUE_SIZE)
-                # Skip putting this batch; next callback will try again.
+                is_speech = rms > 300
+
+            # State machine handling
+            if is_speech:
+                speech_counter += 1
+                silence_counter = 0
+                if not speech_active and speech_counter >= MIN_CONSECUTIVE_SPEECH:
+                    # Speech just became active – reset counters and start enqueuing.
+                    speech_active = True
+                # If we are already in speech mode, enqueue the frame.
+                if speech_active:
+                    downsampled_bytes = samp[::3].tobytes()
+                    if audio_queue.qsize() >= MAX_QUEUE_SIZE:
+                        logging.warning("queue exceeded %d – dropping incoming audio", MAX_QUEUE_SIZE)
+                    else:
+                        try:
+                            audio_queue.put(downsampled_bytes, timeout=0.05)
+                        except queue.Full:
+                            logging.warning("queue full – dropping audio")
             else:
-                try:
-                    audio_queue.put(downsampled_bytes, timeout=0.05)
-                except queue.Full:
-                    logging.warning("queue full – dropping audio")
+                # Non‑speech frame
+                if speech_active:
+                    silence_counter += 1
+                    # If we have enough consecutive silence, consider speech ended.
+                    if silence_counter >= MAX_CONSECUTIVE_SILENCE:
+                        speech_active = False
+                        speech_counter = 0
+                        silence_counter = 0
+                else:
+                    # Not yet in speech – just keep resetting counters.
+                    speech_counter = 0
+                    silence_counter = 0
 
         try:
             # Use a smaller blocksize to reduce latency and avoid
